@@ -40,7 +40,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test library crates + server (with PostgreSQL)
-        run: cargo test -p noter-storage -p noter-sync-engine -p noter-markdown -p noter-sync-client -p noter-ai -p noter-sync-executor -p noter-server
+        # Use --manifest-path per crate: `cargo test -p` at the repo root
+        # resolves the whole workspace, and crates/app depends on the local
+        # .verify/rune path dependency which does not exist in CI.
+        run: |
+          for crate in storage sync-engine markdown sync-client ai sync-executor; do
+            cargo test --manifest-path "crates/$crate/Cargo.toml"
+          done
+          cargo test --manifest-path crates/server/Cargo.toml
 
   # Experimental: app check. rune is pinned to a local .verify/ clone
   # (commit 02cee232); CI reproduces it by a shallow clone, but upstream
@@ -53,10 +60,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Clone rune into .verify/ (pinned)
+        # Fetch-by-SHA fails ("couldn't find remote ref 02cee232"): GitHub
+        # does not advertise arbitrary commit SHAs unless allow-any-commit
+        # style upload is enabled on the server. A blobless clone still gets
+        # the full commit/tag graph, so any pinned SHA is checkout-able,
+        # while staying much smaller than a full clone.
         run: |
-          git init .verify
-          git -C .verify remote add origin https://github.com/anomalyco/rune.git
-          git -C .verify fetch --depth 1 origin 02cee232
-          git -C .verify checkout FETCH_HEAD
+          git clone --filter=blob:none https://github.com/anomalyco/rune .verify
+          git -C .verify checkout 02cee232
       - name: Check app crate
         run: cargo check -p noter-app
