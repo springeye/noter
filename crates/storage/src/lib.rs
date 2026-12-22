@@ -8,8 +8,10 @@
 
 use async_trait::async_trait;
 
+pub mod disk;
 pub mod memory;
 
+pub use disk::DiskBackend;
 pub use memory::MemoryBackend;
 
 /// Metadata for a single file entry.
