@@ -1,37 +1,46 @@
-//! 桌面 Tantivy 后端（本地磁盘索引）。
+//! Desktop Tantivy backend (local disk index).
 //!
 //! # Schema
-//! - `path`:  `STRING | STORED` —— 文档主键。用不分词的 STRING 以便
-//!   `delete_term` 按精确 term 删除/去重（分词字段无法精确删）。
-//! - `title`: `TEXT | STORED` —— 分词全文索引 + 存储（结果需展示标题）。
-//! - `body`:  `TEXT | STORED` —— 分词全文索引 + 存储（SnippetGenerator
-//!   从存储字段生成片段）。
+//! - `path`:  `STRING | STORED` — document primary key. Uses the non-tokenized
+//!   STRING type so `delete_term` can delete/deduplicate by exact term
+//!   (tokenized fields cannot be deleted precisely).
+//! - `title`: `TEXT | STORED` — tokenized full-text index + stored (results need the title displayed).
+//! - `body`:  `TEXT | STORED` — tokenized full-text index + stored (SnippetGenerator
+//!   builds fragments from the stored field).
 //!
-//! # 中文分词（CJK uni-gram）
-//! 自定义 [`CjkUnigramTokenizer`]（tantivy-tokenizer-api `Tokenizer` trait）：
-//! 连续 CJK 字符按**单字**产出 token（uni-gram）；西文仍按连续字母数字
-//! 聚合成词并小写化；其余字符视为分隔符。索引（title/body 字段的
-//! schema tokenizer）与查询侧共用同一套分词逻辑。
+//! # CJK tokenization (uni-gram)
+//! Custom [`CjkUnigramTokenizer`] (implementing the tantivy-tokenizer-api
+//! `Tokenizer` trait): consecutive CJK characters produce **single-character**
+//! tokens (uni-gram); Latin text is still aggregated from consecutive
+//! alphanumerics into words and lowercased; all other characters are treated
+//! as separators. Indexing (the schema tokenizer of the title/body fields) and
+//! the query side share the same tokenization logic.
 //!
-//! 单字粒度下，中文子串查询天然可召回：查询「笔记」切为 `笔`+`记`
-//! 两个 term，文档含「笔记」则两 term 均命中。选 uni-gram 而非 bi-gram：
-//! 召回相当但 bi-gram 索引 term 数翻倍，且 AND 语义下重叠 bi-gram
-//! （公园+园散+散步）要求跨字边界 term 全命中，更脆弱。
+//! At single-character granularity, Chinese substring queries naturally recall:
+//! a two-character query splits into one term per character, and a document
+//! containing that phrase hits both terms. Uni-gram is chosen over bi-gram because:
+//! recall is comparable, but bi-gram doubles the index term count, and under
+//! AND semantics overlapping bi-grams (each pair of adjacent characters as a
+//! term) require every cross-character-boundary term to hit, which is more fragile.
 //!
-//! # 查询多词语义（AND）
-//! 查询按空白分组；每组内所有 token 必须（Must）命中（每个 token 在
-//! title 或 body 任一字段命中即可），组与组之间也是 Must。即「会议 记录」
-//! 要求两组 token 全部出现，中英文行为一致（西文从 OR 收紧为 AND，
-//! 换来更符合笔记搜索直觉的精确率；相关性排序仍由 BM25 打分）。
+//! # Multi-word query semantics (AND)
+//! The query is grouped by whitespace; every token within each group must
+//! (Must) hit (each token may hit either the title or the body field), and
+//! groups are Must relative to each other. That is, a query like "foo bar"
+//! requires all tokens of both groups to appear, with consistent behavior for
+//! Chinese and Latin (Latin is tightened from OR to AND, trading recall for
+//! precision that better matches note-search intuition; relevance ranking is
+//! still scored by BM25).
 //!
-//! 注意：索引分词规则变更后旧索引不兼容，需重建索引（当前处于开发期，
-//! 索引目录随数据目录生成，不做迁移）。
+//! Note: changing index tokenization rules makes old indexes incompatible and
+//! requires a rebuild (we are in the development phase; the index directory is
+//! generated alongside the data directory, no migration).
 //!
-//! # Commit 策略
-//! - 每累计 [`COMMIT_EVERY_DOCS`] 个文档自动 commit（增量索引）。
-//! - `flush()` 显式 commit。
-//! - `search()` 前 reload reader，保证已 commit 的变更可见；未 commit 的
-//!   挂起文档不可搜。
+//! # Commit strategy
+//! - Auto-commit after every [`COMMIT_EVERY_DOCS`] accumulated documents (incremental indexing).
+//! - `flush()` commits explicitly.
+//! - `search()` reloads the reader first so committed changes are visible;
+//!   uncommitted pending documents are not searchable.
 
 use std::path::Path;
 
@@ -46,9 +55,9 @@ use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocumen
 
 use crate::{SearchError, SearchHit, SearchIndex};
 
-/// 每累积多少个索引操作后自动 commit。
+/// Auto-commit after this many accumulated index operations.
 const COMMIT_EVERY_DOCS: usize = 64;
-/// IndexWriter 内存预算（50 MB，官方示例默认量级）。
+/// IndexWriter memory budget (50 MB, the order of magnitude of the official example default).
 const WRITER_MEMORY_BUDGET: usize = 50_000_000;
 
 pub struct TantivyIndex {
@@ -59,17 +68,17 @@ pub struct TantivyIndex {
     field_path: Field,
     field_title: Field,
     field_body: Field,
-    /// 查询分词器（与索引字段默认分词一致，保证查询项按同样规则切分）。
+    /// Query tokenizer (matches the indexed fields' default tokenization so query terms are split by the same rules).
     query_analyzer: TextAnalyzer,
-    /// 自上次 commit 以来的索引操作计数。
+    /// Index operations count since the last commit.
     pending_ops: usize,
 }
 
 impl TantivyIndex {
-    /// 打开（或创建）`dir` 下的索引。
+    /// Opens (or creates) the index under `dir`.
     pub fn open(dir: &Path) -> Result<Self, SearchError> {
         let mut schema_builder = Schema::builder();
-        // title/body 都挂自定义 CJK uni-gram 分词器（索引与查询共用）。
+        // Attach the custom CJK uni-gram tokenizer to title/body (shared by indexing and queries).
         let text_opts = || {
             TextOptions::default()
                 .set_indexing_options(
@@ -90,8 +99,9 @@ impl TantivyIndex {
             std::fs::create_dir_all(dir)?;
             Index::create_in_dir(dir, schema.clone()).map_err(|e| SearchError::Backend(e.to_string()))?
         };
-        // 无论新旧索引都必须注册分词器，schema 中按名字引用；同时保证
-        // SnippetGenerator 内部从 index.tokenizers() 取分词器时能取到。
+        // The tokenizer must be registered whether the index is new or old, since the schema
+        // references it by name; this also ensures SnippetGenerator finds it when it
+        // internally fetches tokenizers from index.tokenizers().
         index
             .tokenizers()
             .register(CJK_UNIGRAM_TOKENIZER, CjkUnigramTokenizer);
@@ -137,12 +147,12 @@ impl TantivyIndex {
         Ok(())
     }
 
-    /// 查询分组分词 + AND 语义构造 title/body 布尔查询：
-    /// - 先按空白把查询切组；
-    /// - 每组用与索引相同的分词器切 token，组内每个 token 构造
-    ///   `Must(Should[title-term, body-term])`（任一字段命中即可）；
-    /// - 组与组之间 Must，即「会议 记录」要求两组 token 全部出现。
-    /// 相比 QueryParser，这样对用户输入中的特殊字符天然免疫。
+    /// Builds a title/body boolean query with per-group tokenization and AND semantics:
+    /// - first split the query into groups by whitespace;
+    /// - tokenize each group with the same tokenizer as the index; every token in
+    ///   a group becomes `Must(Should[title-term, body-term])` (either field hitting is enough);
+    /// - groups are Must relative to each other, i.e. "foo bar" requires all tokens of both groups.
+    /// Compared to QueryParser, this is naturally immune to special characters in user input.
     fn build_query(&self, query: &str) -> Box<dyn Query> {
         let mut analyzer = self.query_analyzer.clone();
         let mut group_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
@@ -173,8 +183,9 @@ impl TantivyIndex {
 
 impl SearchIndex for TantivyIndex {
     fn index_doc(&mut self, path: &str, title: &str, body: &str) -> Result<(), SearchError> {
-        // 更新 = 按主键删旧 + 加新（同一 commit 内删除对先前同 commit 添加也生效，
-        // 保证不产生重复结果）。
+        // Update = delete the old version by primary key + add the new one (within the same
+        // commit, a deletion also applies to earlier additions in that same commit,
+        // guaranteeing no duplicate results).
         self.writer.delete_term(Term::from_field_text(self.field_path, path));
         let d = doc!(
             self.field_path => path,
@@ -196,7 +207,7 @@ impl SearchIndex for TantivyIndex {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        // 保证看到最新已提交内容。
+        // Make sure we see the latest committed content.
         self.reader.reload().map_err(|e| SearchError::Backend(e.to_string()))?;
         let searcher = self.reader.searcher();
         let q = self.build_query(query);
@@ -236,41 +247,42 @@ impl SearchIndex for TantivyIndex {
     }
 }
 
-// 抑制未直接使用字段的 lint（schema 保留在 self 上供后续扩展）。
+// Silence the lint on fields not directly used (the schema stays on self for future extensions).
 impl TantivyIndex {
-    /// 暴露 schema（调试/测试用）。
+    /// Exposes the schema (for debugging/tests).
     pub fn schema(&self) -> &Schema {
         &self.schema
     }
-    /// 暴露 Index（供调用方自建高级查询）。
+    /// Exposes the Index (for callers building advanced queries themselves).
     pub fn index(&self) -> &Index {
         &self.index
     }
 }
 
-/// 自定义分词器在 index.tokenizers() / schema 中注册的名字。
+/// The name under which the custom tokenizer is registered in index.tokenizers() / the schema.
 pub const CJK_UNIGRAM_TOKENIZER: &str = "noter_cjk_unigram";
 
-/// 判断是否 CJK 表意文字/假名/谚文（按码点范围，够用即可，不追求完备）。
+/// Whether the char is a CJK ideograph / kana / hangul (by code point ranges; sufficient here, not exhaustive).
 fn is_cjk(c: char) -> bool {
     matches!(
         c as u32,
-        0x3400..=0x4DBF          // CJK 扩展 A
-            | 0x4E00..=0x9FFF    // CJK 基本
-            | 0xF900..=0xFAFF    // CJK 兼容表意
-            | 0x20000..=0x2EBEF  // CJK 扩展 B..F
-            | 0x3040..=0x30FF    // 平假名 + 片假名
-            | 0xAC00..=0xD7AF    // 谚文音节
+        0x3400..=0x4DBF          // CJK Extension A
+            | 0x4E00..=0x9FFF    // CJK Unified Ideographs
+            | 0xF900..=0xFAFF    // CJK Compatibility Ideographs
+            | 0x20000..=0x2EBEF  // CJK Extensions B..F
+            | 0x3040..=0x30FF    // Hiragana + Katakana
+            | 0xAC00..=0xD7AF    // Hangul syllables
     )
 }
 
-/// CJK uni-gram 分词器：
-/// - 每个 CJK 字符产出单字 token（uni-gram，位置连续递增）；
-/// - 非 CJK 的连续字母数字字符聚合为一个词并小写化；
-/// - 其余字符（标点、空白等）视为分隔符。
+/// CJK uni-gram tokenizer:
+/// - every CJK character produces a single-character token (uni-gram, positions increase continuously);
+/// - consecutive non-CJK alphanumeric characters aggregate into one word, lowercased;
+/// - all other characters (punctuation, whitespace, etc.) act as separators.
 ///
-/// 选 uni-gram 而非 bi-gram：子串召回能力相当，但 bi-gram 索引 term
-/// 数量翻倍，且 AND 语义下重叠 bi-gram 要求跨字边界 term 全命中，更脆弱。
+/// Uni-gram over bi-gram: substring recall is comparable, but bi-gram doubles
+/// the index term count, and under AND semantics overlapping bi-grams require
+/// every cross-character-boundary term to hit, which is more fragile.
 #[derive(Clone, Default)]
 pub struct CjkUnigramTokenizer;
 
@@ -286,7 +298,7 @@ impl Tokenizer for CjkUnigramTokenizer {
     }
 }
 
-/// 物化好的 token 序列流（分词一次性完成，流只做迭代）。
+/// A fully materialized token sequence stream (tokenization happens once; the stream only iterates).
 pub struct VecTokenStream<'a> {
     tokens: Vec<Token>,
     cursor: usize,
@@ -312,11 +324,11 @@ impl TantivyTokenStream for VecTokenStream<'_> {
     }
 }
 
-/// 把文本按 uni-gram 规则切成 token 序列（含字节偏移与位置）。
+/// Splits text into a token sequence per the uni-gram rules (with byte offsets and positions).
 fn tokenize_into(text: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut position = 0usize;
-    let mut run: Option<(usize, usize)> = None; // 非 CJK 字母数字 run 的 (起始, 结束) 字节偏移
+    let mut run: Option<(usize, usize)> = None; // (start, end) byte offsets of a non-CJK alphanumeric run
 
     let flush_run = |tokens: &mut Vec<Token>,
                      position: &mut usize,
@@ -398,7 +410,7 @@ mod tokenizer_tests {
             let t = stream.token();
             got.push((t.offset_from, t.offset_to, t.text.clone()));
         }
-        // 0..3 笔, 3..6 记, 6..9 abc（每汉字 3 字节）
+        // 0..3, 3..6, 6..9 (each CJK char is 3 bytes)
         assert_eq!(got, [(0, 3, "笔".to_string()), (3, 6, "记".to_string()), (6, 9, "abc".to_string())]);
     }
 }

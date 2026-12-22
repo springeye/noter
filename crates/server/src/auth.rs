@@ -2,7 +2,7 @@
 //!
 //! The JWT secret comes from `NOTER_JWT_SECRET` (dev default in `run`);
 //! tokens carry `sub` = user id and a short-lived `exp`.
-//! Wire contract: see README "API 一览" (register 201 `{id,email}`,
+//! Wire contract: see README "API Overview" (register 201 `{id,email}`,
 //! errors `{error}`, login `{token}`, me `{id,email}`).
 
 #![forbid(unsafe_code)]

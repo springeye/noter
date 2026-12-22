@@ -1,23 +1,24 @@
-//! 便携内存搜索后端（wasm 可用）。
+//! Portable in-memory search backend (wasm-capable).
 //!
-//! 规范化（小写折叠）后的子串匹配；命中词在正文中的前后各取约 40 字符
-//! 生成 snippet。为保证大小写折叠后字节偏移安全，snippet 取自折叠后的
-//! 文本（命中片段可能显示为小写），这是有意的取舍。
+//! Substring matching over normalized (lowercase-folded) text; the snippet
+//! takes roughly 40 characters before and after the hit in the body. To keep
+//! byte offsets safe after case folding, the snippet is taken from the folded
+//! text (the hit fragment may display as lowercase) — an intentional trade-off.
 
 use std::collections::HashMap;
 
 use crate::{SearchError, SearchHit, SearchIndex};
 
-/// snippet 中命中词前后的上下文字符数。
+/// Number of context characters around the hit in a snippet.
 const SNIPPET_CONTEXT_CHARS: usize = 40;
 
 #[derive(Default)]
 pub struct MemSearch {
-    /// path -> (title, body)，body 存折叠后的小写形式。
+    /// path -> (title, body); the body is stored in folded lowercase form.
     docs: HashMap<String, (String, String)>,
 }
 
-/// 大小写折叠规范化（按 char，避免字符串切片踩多字节边界）。
+/// Case-folding normalization (per char, avoiding string slicing on multibyte boundaries).
 fn normalize(text: &str) -> String {
     text.to_lowercase()
 }
@@ -28,8 +29,8 @@ fn make_snippet(lower_body: &str, needle: &str) -> String {
     };
     let chars: Vec<char> = lower_body.chars().collect();
     let needle_len = needle.chars().count();
-    // 大小写折叠可能改变字节长度，必须先把字节偏移换算成 char 偏移，
-    // 再按 char 切片，保证多字节字符（中文）不被切断。
+    // Case folding can change byte lengths, so byte offsets must first be converted
+    // to char offsets, then sliced by char, ensuring multibyte characters (CJK) are not cut in half.
     let hit = lower_body[..pos].chars().count();
     let start = hit.saturating_sub(SNIPPET_CONTEXT_CHARS);
     let end = (hit + needle_len + SNIPPET_CONTEXT_CHARS).min(chars.len());
@@ -83,7 +84,7 @@ impl SearchIndex for MemSearch {
                 if !(in_title || in_body) {
                     return None;
                 }
-                // 启发式得分：正文命中计数为主，标题命中加权。
+                // Heuristic score: body hit count is primary; title hits are weighted.
                 let mut score = count_occurrences(lower_body, &needle) as f32;
                 if in_title {
                     score += 10.0;
@@ -102,7 +103,7 @@ impl SearchIndex for MemSearch {
     }
 
     fn flush(&mut self) -> Result<(), SearchError> {
-        Ok(()) // 纯内存，无需持久化
+        Ok(()) // Purely in-memory, nothing to persist
     }
 }
 
@@ -115,7 +116,7 @@ mod tests {
         let mut idx = MemSearch::new();
         idx.index_doc("a.md", "Rust Notes", "The quick brown fox").unwrap();
         idx.index_doc("b.md", "Cookbook", "红狐狸 Fox 的食谱").unwrap();
-        // 大小写折叠 + 子串。
+        // Case folding + substring matching.
         let hits = idx.search("Quick", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "a.md");
@@ -125,7 +126,7 @@ mod tests {
     #[test]
     fn chinese_substring_search() {
         let mut idx = MemSearch::new();
-        // 命中词放在长正文中部，验证前后 40 字符上下文 + 省略号。
+        // Place the hit in the middle of a long body to verify the 40-char context + ellipses.
         idx.index_doc("c.md", "日记", &format!("{}公园{}", "前".repeat(50), "后".repeat(50)))
             .unwrap();
         let hits = idx.search("公园", 10).unwrap();
@@ -133,7 +134,7 @@ mod tests {
         assert!(hits[0].snippet.contains("公园"));
         assert!(hits[0].snippet.starts_with("…"));
         assert!(hits[0].snippet.ends_with("…"));
-        // 短正文：子串（非整段）也能命中。
+        // Short body: a substring (not the whole text) still matches.
         idx.index_doc("d.md", "随笔", "今天天气很好，我们去公园散步。").unwrap();
         assert_eq!(idx.search("散步", 10).unwrap().len(), 1);
     }
@@ -145,7 +146,7 @@ mod tests {
         assert_eq!(idx.search("body", 10).unwrap().len(), 1);
         idx.remove_doc("a.md").unwrap();
         assert_eq!(idx.search("body", 10).unwrap().len(), 0);
-        // 删除不存在的 path 静默成功。
+        // Removing a non-existent path succeeds silently.
         idx.remove_doc("missing.md").unwrap();
     }
 
@@ -176,6 +177,6 @@ mod tests {
         idx.index_doc("top.md", "needle title", "unrelated").unwrap();
         let hits = idx.search("needle", 3).unwrap();
         assert_eq!(hits.len(), 3);
-        assert_eq!(hits[0].path, "top.md"); // 标题加权应排第一
+        assert_eq!(hits[0].path, "top.md"); // Title weighting should rank it first
     }
 }

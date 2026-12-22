@@ -1,7 +1,7 @@
 //! Sync API: push (change list -> verify/write/notify), pull (snapshot diff
 //! via the shared sync-engine core), SSE change signals.
 //!
-//! Wire contract (see README "API 一览"):
+//! Wire contract (see README "API Overview"):
 //! - push entry: {path, hash, size, content_base64, deleted}
 //! - push result: {path, ok, reason?}   (reason only on reject, extra field)
 //! - pull request: {snapshots: [{path, hash}]}

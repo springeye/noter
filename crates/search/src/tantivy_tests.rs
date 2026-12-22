@@ -1,7 +1,8 @@
-//! Tantivy 后端集成测试（仅桌面 + feature `tantivy` 下编译执行）。
+//! Tantivy backend integration tests (compiled and run on desktop only, with feature `tantivy`).
 //!
-//! 注意可见性语义：只有 flush/commit（或攒满自动 commit 阈值）之后的
-//! 内容才可搜，每个用例搜索前都显式 `flush()`。
+//! Note the visibility semantics: content is only searchable after flush/commit
+//! (or once the auto-commit threshold accumulates); every case calls `flush()`
+//! explicitly before searching.
 
 use std::path::Path;
 
@@ -32,7 +33,7 @@ fn index_and_search() {
     assert_eq!(hits[0].title, "The Old Man");
     assert!(!hits[0].snippet.is_empty());
 
-    // 空查询返回空。
+    // An empty query returns nothing.
     assert!(idx.search("", 10).unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -50,7 +51,7 @@ fn delete_then_not_searchable() {
     idx.flush().unwrap();
     assert_eq!(idx.search("searchable", 10).unwrap().len(), 0);
 
-    // 删除不存在的 path 静默成功。
+    // Removing a non-existent path succeeds silently.
     idx.remove_doc("missing.md").unwrap();
     idx.flush().unwrap();
 
@@ -63,7 +64,7 @@ fn update_same_path_dedups() {
     let mut idx = open_at(&dir);
     idx.index_doc("a.md", "V1", "first version content").unwrap();
     idx.flush().unwrap();
-    // 同 path 重索引 = 更新，不产生重复命中。
+    // Re-indexing the same path = update, no duplicate hits.
     idx.index_doc("a.md", "V2", "second version content").unwrap();
     idx.flush().unwrap();
 
@@ -81,7 +82,7 @@ fn unflushed_pending_docs_not_visible() {
     let dir = tmp_index_dir("pending");
     let mut idx = open_at(&dir);
     idx.index_doc("a.md", "T", "flush visibility check").unwrap();
-    // 未 flush：不可搜。
+    // Not flushed: not searchable.
     assert_eq!(idx.search("visibility", 10).unwrap().len(), 0);
     idx.flush().unwrap();
     assert_eq!(idx.search("visibility", 10).unwrap().len(), 1);
@@ -97,18 +98,19 @@ fn chinese_unigram_substring_query() {
     idx.index_doc("d.md", "读书笔记", "用 Rust 编写的笔记应用设计文档。").unwrap();
     idx.flush().unwrap();
 
-    // uni-gram 分词后查询「笔记」切为 笔+记，AND 即可召回含「笔记」的文档。
+    // After uni-gram tokenization the two-character query splits into one term per
+    // character; AND is enough to recall documents containing the phrase.
     let hits = idx.search("笔记", 10).unwrap();
     assert_eq!(hits.len(), 1, "uni-gram substring query should match");
     assert_eq!(hits[0].path, "d.md");
 
-    // 单字查询也可命中（仅含该字的文档）。
+    // A single-character query also hits (documents containing that character only).
     assert_eq!(idx.search("散", 10).unwrap().len(), 1);
 
-    // 原整段查询依然命中（uni-gram 是它的超集）。
+    // The original whole-phrase query still hits (uni-gram is its superset).
     assert_eq!(idx.search("公园散步", 10).unwrap().len(), 1);
 
-    // 不含任何查询字的文档不命中。
+    // Documents containing none of the query characters do not hit.
     assert!(idx.search("咖啡", 10).unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -122,15 +124,16 @@ fn chinese_multiword_and_query() {
     idx.index_doc("b.md", "纪要", "会议纪要要点整理。").unwrap();
     idx.flush().unwrap();
 
-    // 「会议 记录」= (会 AND 议) AND (记 AND 录)：只有 a.md 同时满足。
+    // The two-word query = (char1 AND char2) AND (char3 AND char4): only a.md satisfies both groups.
     let hits = idx.search("会议 记录", 10).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].path, "a.md");
 
-    // 单词「会议」两篇都命中。
+    // The first word alone hits both documents.
     assert_eq!(idx.search("会议", 10).unwrap().len(), 2);
 
-    // AND 语义：查询含不存在字（录 只在 a.md，茶 哪都没有）不命中。
+    // AND semantics: a query containing a character that exists in only one document
+    // (or nowhere) does not hit.
     assert!(idx.search("会议 茶水", 10).unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -144,12 +147,12 @@ fn mixed_zh_en_query() {
     idx.index_doc("b.md", "Go", "用 Go 实现的命令行工具。").unwrap();
     idx.flush().unwrap();
 
-    // 中英混合查询，分组 AND。
+    // Mixed CJK/Latin query, grouped AND.
     let hits = idx.search("rust 笔记", 10).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].path, "a.md");
 
-    // 大小写折叠对西文生效。
+    // Case folding applies to Latin text.
     assert_eq!(idx.search("RUST", 10).unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn extract_basic_tasks() {
-    let md = "- [ ] 未完成任务 #work\n- [x] 已完成任务 #work #urgent\n- 普通项\n";
+    let md = "- [ ] open task #work\n- [x] finished task #work #urgent\n- plain item\n";
     let tasks = extract_tasks(md);
     assert_eq!(tasks.len(), 2);
     assert!(!tasks[0].checked);
@@ -15,12 +15,12 @@ fn extract_basic_tasks() {
 
 #[test]
 fn extract_tasks_nested_lists() {
-    let md = "- 顶层\n  - [ ] 嵌套一 #a\n  - [X] 嵌套二\n- [ ] 顶层任务\n";
+    let md = "- top level\n  - [ ] nested one #a\n  - [X] nested two\n- [ ] top-level task\n";
     let tasks = extract_tasks(md);
     assert_eq!(tasks.len(), 3);
     assert_eq!(tasks[0].line, 2);
     assert!(!tasks[0].checked);
-    // [X] 也算勾选
+    // [X] also counts as checked
     assert!(tasks[1].checked);
     assert_eq!(tasks[1].line, 3);
     assert_eq!(tasks[2].line, 4);
@@ -28,25 +28,25 @@ fn extract_tasks_nested_lists() {
 
 #[test]
 fn extract_tasks_tags_unicode_and_punctuation() {
-    let md = "- [ ] 买菜 #购物 #tag-with-dash。#not_tag\n";
+    let md = "- [ ] buy groceries #café #tag-with-dash.#not_tag\n";
     let tasks = extract_tasks(md);
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].tags, vec!["购物", "tag-with-dash"]);
+    assert_eq!(tasks[0].tags, vec!["café", "tag-with-dash"]);
 }
 
 #[test]
 fn extract_tasks_task_with_inline_markup() {
-    let md = "- [ ] **加粗** 与 `代码` [链接](https://example.com)\n";
+    let md = "- [ ] **bold** and `code` [link](https://example.com)\n";
     let tasks = extract_tasks(md);
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].text, "加粗 与 代码 链接");
+    assert_eq!(tasks[0].text, "bold and code link");
 }
 
 #[test]
 fn toggle_roundtrip() {
-    let md = "- [ ] 任务一\n- [x] 任务二\n";
+    let md = "- [ ] task one\n- [x] task two\n";
     let after = toggle_task_at_line(md, 1);
-    assert_eq!(after, "- [x] 任务一\n- [x] 任务二\n");
+    assert_eq!(after, "- [x] task one\n- [x] task two\n");
     let back = toggle_task_at_line(&after, 1);
     assert_eq!(back, md);
 }
@@ -68,14 +68,14 @@ fn toggle_last_line_without_trailing_newline() {
 
 #[test]
 fn toggle_non_task_line_is_noop() {
-    let md = "# 标题 [ ] 看起来像\n- 普通项\n";
+    let md = "# Heading [ ] looks like\n- plain item\n";
     assert_eq!(toggle_task_at_line(md, 1), md);
     assert_eq!(toggle_task_at_line(md, 2), md);
 }
 
 #[test]
 fn toggle_matches_extract_line_numbers() {
-    let md = "前言\n\n- [ ] 待办 #tag\n\n## 小节\n\n- [x] 完成\n";
+    let md = "Intro\n\n- [ ] todo #tag\n\n## Section\n\n- [x] done\n";
     let tasks = extract_tasks(md);
     assert_eq!(tasks.len(), 2);
     for t in &tasks {
@@ -88,7 +88,7 @@ fn toggle_matches_extract_line_numbers() {
 
 #[test]
 fn parse_heading_paragraph() {
-    let doc = parse_document_tree("# 主标题\n\n正文 *斜体* **粗体** ~~删~~ `code`\n");
+    let doc = parse_document_tree("# Main Title\n\nBody *italic* **bold** ~~gone~~ `code`\n");
     assert_eq!(doc.blocks.len(), 2);
     assert!(matches!(
         &doc.blocks[0],
@@ -96,19 +96,19 @@ fn parse_heading_paragraph() {
     ));
     match &doc.blocks[1] {
         Block::Paragraph { inlines } => {
-            // 相同样式合并：Text("正文 "), Text("斜体", italic), Text(" "), Text("粗体", bold)...
+            // Same-style merging: Text("Body "), Text("italic", italic), Text(" "), Text("bold", bold)...
             let texts: Vec<&Inline> = inlines.iter().collect();
             assert!(texts.iter().any(|i| matches!(
                 i,
-                Inline::Text { text, italic: true, .. } if text == "斜体"
+                Inline::Text { text, italic: true, .. } if text == "italic"
             )));
             assert!(texts.iter().any(|i| matches!(
                 i,
-                Inline::Text { text, bold: true, .. } if text == "粗体"
+                Inline::Text { text, bold: true, .. } if text == "bold"
             )));
             assert!(texts.iter().any(|i| matches!(
                 i,
-                Inline::Text { text, strikethrough: true, .. } if text == "删"
+                Inline::Text { text, strikethrough: true, .. } if text == "gone"
             )));
             assert!(texts.iter().any(|i| matches!(
                 i,
@@ -155,7 +155,7 @@ fn parse_table() {
 
 #[test]
 fn parse_blockquote_and_list() {
-    let doc = parse_document_tree("> 引用文字\n\n1. 第一\n2. 第二\n");
+    let doc = parse_document_tree("> quoted text\n\n1. first\n2. second\n");
     assert_eq!(doc.blocks.len(), 2);
     assert!(matches!(&doc.blocks[0], Block::BlockQuote { .. }));
     match &doc.blocks[1] {
@@ -175,7 +175,7 @@ fn parse_blockquote_and_list() {
 
 #[test]
 fn parse_list_task_flag() {
-    let doc = parse_document_tree("- [ ] 未做\n- [x] 已做\n- 普通\n");
+    let doc = parse_document_tree("- [ ] not done\n- [x] done\n- plain\n");
     match &doc.blocks[0] {
         Block::List { items, .. } => {
             assert_eq!(items[0].task, Some(false));
@@ -188,7 +188,7 @@ fn parse_list_task_flag() {
 
 #[test]
 fn inline_link_and_image() {
-    let doc = parse_document_tree("[链接](https://a.b) 与 ![图](img.png)\n");
+    let doc = parse_document_tree("[link](https://a.b) and ![img](img.png)\n");
     match &doc.blocks[0] {
         Block::Paragraph { inlines } => {
             assert!(inlines.iter().any(|i| matches!(
@@ -198,7 +198,7 @@ fn inline_link_and_image() {
             )));
             assert!(inlines
                 .iter()
-                .any(|i| matches!(i, Inline::Image { url, alt } if url == "img.png" && alt == "图")));
+                .any(|i| matches!(i, Inline::Image { url, alt } if url == "img.png" && alt == "img")));
         }
         _ => panic!("expected paragraph"),
     }
@@ -210,7 +210,7 @@ fn empty_document() {
     assert!(doc.blocks.is_empty());
     assert!(extract_tasks("").is_empty());
     assert_eq!(toggle_task_at_line("", 1), "");
-    // 空白文档
+    // Blank document
     let doc2 = parse_document_tree("\n\n\n");
     assert!(doc2.blocks.is_empty());
     assert_eq!(toggle_task_at_line("a\n\n", 5), "a\n\n");
@@ -225,7 +225,7 @@ fn document_serializes_to_json() {
 }
 
 impl Inline {
-    /// 测试便捷：取 Text 的内容。
+    /// Test helper: get the content of a Text variant.
     fn text_repr(&self) -> &str {
         match self {
             Inline::Text { text, .. } => text,

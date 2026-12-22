@@ -1,18 +1,22 @@
-//! noter-search: M1 全文搜索层。
+//! noter-search: the M1 full-text search layer.
 //!
-//! 双后端设计（见 docs/design.md）：
-//! - 桌面：`TantivyIndex`（本地磁盘索引，feature `tantivy`，默认开启）。
-//! - Web/wasm：`MemSearch`（纯内存子串匹配的便携回退，无文件系统依赖）。
+//! Dual-backend design (see docs/design.md):
+//! - Desktop: `TantivyIndex` (local disk index, feature `tantivy`, enabled by default).
+//! - Web/wasm: `MemSearch` (pure in-memory substring matching as the portable
+//!   fallback, no filesystem dependency).
 //!
-//! 统一抽象是 [`SearchIndex`] trait；[`for_target()`] 按编译目标自动选择后端。
+//! The unified abstraction is the [`SearchIndex`] trait; [`for_target()`]
+//! picks the backend automatically based on the compilation target.
 //!
-//! # 中文搜索
-//! - `TantivyIndex` 使用自定义 CJK uni-gram 分词器（`CjkUnigramTokenizer`）：
-//!   连续 CJK 字符按单字切分，西文按词切分并小写化；索引与查询共用同一
-//!   分词规则，中文子串查询可召回。查询多词按空白分组、组内/组间均为
-//!   AND 语义（详见 `tantivy_backend` 模块文档）。
-//! - `MemSearch` 提供大小写折叠后的**子串匹配**，中文子串查询有保证；
-//!   wasm 端的中文搜索体验由它兜底。
+//! # CJK (Chinese) search
+//! - `TantivyIndex` uses a custom CJK uni-gram tokenizer (`CjkUnigramTokenizer`):
+//!   consecutive CJK characters are split per character, Latin text is split
+//!   into words and lowercased; indexing and querying share the same tokenization
+//!   rules, so Chinese substring queries can recall. Multi-word queries are
+//!   grouped by whitespace with AND semantics both within and across groups
+//!   (see the `tantivy_backend` module docs for details).
+//! - `MemSearch` provides case-folded **substring matching**, guaranteeing
+//!   Chinese substring queries; it backs the Chinese search experience on wasm.
 
 pub mod mem;
 #[cfg(all(feature = "tantivy", not(target_arch = "wasm32")))]
@@ -22,16 +26,16 @@ use std::path::Path;
 
 use thiserror::Error;
 
-/// 单条搜索结果。
+/// A single search result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
-    /// 文档唯一路径（调用方的主键）。
+    /// Unique document path (the caller's primary key).
     pub path: String,
-    /// 文档标题。
+    /// Document title.
     pub title: String,
-    /// BM25（Tantivy）或启发式（MemSearch）相关性得分，越大越相关。
+    /// Relevance score: BM25 (Tantivy) or heuristic (MemSearch); higher is more relevant.
     pub score: f32,
-    /// 命中上下文摘要（Tantivy: SnippetGenerator 片段；MemSearch: 命中词前后各 40 字符）。
+    /// Snippet of the hit context (Tantivy: SnippetGenerator fragment; MemSearch: ~40 chars around the hit).
     pub snippet: String,
 }
 
@@ -43,26 +47,28 @@ pub enum SearchError {
     Io(#[from] std::io::Error),
 }
 
-/// 全文搜索索引的统一接口（同步 API）。
+/// Unified interface for full-text search indexes (synchronous API).
 ///
-/// `path` 是文档主键：对同一 `path` 重复 `index_doc` 等价于更新（旧版本
-/// 先删后加，不会产生重复结果）；`remove_doc` 后文档立即不可搜（对
-/// Tantivy 后端指 flush/commit 之后；`search` 内部会 reload 最新提交）。
+/// `path` is the document primary key: calling `index_doc` again with the same
+/// `path` is equivalent to an update (the old version is deleted before the new
+/// one is added, so no duplicate results are produced); after `remove_doc` the
+/// document immediately becomes unsearchable (for the Tantivy backend this means
+/// after flush/commit; `search` reloads the latest commit internally).
 pub trait SearchIndex: Send + Sync {
-    /// 索引（新增或更新）一个文档。
+    /// Indexes (adds or updates) a document.
     fn index_doc(&mut self, path: &str, title: &str, body: &str) -> Result<(), SearchError>;
-    /// 从索引中删除一个文档。不存在时静默成功。
+    /// Removes a document from the index. Succeeds silently if it does not exist.
     fn remove_doc(&mut self, path: &str) -> Result<(), SearchError>;
-    /// 搜索，按相关性降序返回至多 `limit` 条。
+    /// Searches, returning at most `limit` hits sorted by descending relevance.
     fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, SearchError>;
-    /// 显式提交/持久化挂起的索引变更。`search` 只能看到已 flush 的内容。
+    /// Explicitly commits/persists pending index changes. `search` only sees flushed content.
     fn flush(&mut self) -> Result<(), SearchError>;
 }
 
-/// 按编译目标选择搜索后端：
-/// - `wasm32`：[`MemSearch`]（便携回退）。
-/// - 桌面 + feature `tantivy`：[`tantivy_backend::TantivyIndex`]（`index_dir` 为索引目录）。
-/// - 桌面但关闭 feature：退化为 [`MemSearch`]。
+/// Picks a search backend by compilation target:
+/// - `wasm32`: [`MemSearch`] (portable fallback).
+/// - Desktop + feature `tantivy`: [`tantivy_backend::TantivyIndex`] (`index_dir` is the index directory).
+/// - Desktop without the feature: degrades to [`MemSearch`].
 pub fn for_target(index_dir: &Path) -> Result<Box<dyn SearchIndex>, SearchError> {
     #[cfg(target_arch = "wasm32")]
     {

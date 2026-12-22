@@ -1,21 +1,25 @@
-//! noter-markdown: comrak 封装，为编辑器预览与 Todo 聚合提供解析层。
+//! noter-markdown: a comrak wrapper providing the parsing layer for editor
+//! preview and Todo aggregation.
 //!
-//! - [`parse_document`]：把 Markdown 解析为可序列化的块级结构树 [`Document`]，
-//!   行内内容扁平化为带样式的文本段 [`Inline`]。
-//! - [`extract_tasks`]：提取 `- [ ]` / `- [x]` 任务行（含 `#tag`），供 Todo 聚合视图消费。
-//! - [`toggle_task_at_line`]：按行号勾选/取消勾选任务并回写文本。
+//! - [`parse_document`]: parses Markdown into a serializable block-level tree
+//!   ([`Document`]), with inline content flattened into styled text segments
+//!   ([`Inline`]).
+//! - [`extract_tasks`]: extracts `- [ ]` / `- [x]` task lines (including
+//!   `#tag`) for the Todo aggregate view.
+//! - [`toggle_task_at_line`]: checks/unchecks a task by line number and
+//!   returns the updated text.
 
 use comrak::nodes::{NodeValue, TableAlignment};
 use comrak::{parse_document, Arena, Options};
 use serde::Serialize;
 
-/// 块级结构树。
+/// Block-level structure tree.
 #[derive(Debug, Clone, Serialize)]
 pub struct Document {
     pub blocks: Vec<Block>,
 }
 
-/// 块级节点。行内内容统一扁平化为 [`Inline`] 样式文本段。
+/// Block-level node. Inline content is uniformly flattened into styled [`Inline`] text segments.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum Block {
@@ -38,7 +42,7 @@ pub enum Block {
     },
     Table {
         alignments: Vec<TableAlign>,
-        /// 每行是若干单元格，每单元格是行内段序列。
+        /// Each row is a list of cells; each cell is a sequence of inline segments.
         rows: Vec<TableRow>,
     },
     BlockQuote {
@@ -47,20 +51,20 @@ pub enum Block {
     ThematicBreak,
 }
 
-/// 列表项。`task` 为 `Some(checked)` 表示 GFM 任务列表项。
+/// List item. `task` being `Some(checked)` marks a GFM task list item.
 #[derive(Debug, Clone, Serialize)]
 pub struct ListItem {
     pub blocks: Vec<Block>,
     pub task: Option<bool>,
 }
 
-/// 表格单元格。
+/// Table cell.
 #[derive(Debug, Clone, Serialize)]
 pub struct TableCell {
     pub inlines: Vec<Inline>,
 }
 
-/// 表格行。
+/// Table row.
 #[derive(Debug, Clone, Serialize)]
 pub struct TableRow {
     pub header: bool,
@@ -76,7 +80,7 @@ pub enum TableAlign {
     Right,
 }
 
-/// 行内文本段。相邻同样式文本已合并。
+/// Inline text segment. Adjacent text with identical styling has been merged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", content = "value")]
 pub enum Inline {
@@ -98,12 +102,12 @@ pub enum Inline {
     },
 }
 
-/// 从 Markdown 中提取的任务项，Todo 聚合视图直接消费。
+/// Task item extracted from Markdown, consumed directly by the Todo aggregate view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TaskItem {
     pub text: String,
     pub checked: bool,
-    /// 1-based 源文件行号。
+    /// 1-based line number in the source file.
     pub line: usize,
     pub tags: Vec<String>,
 }
@@ -117,7 +121,7 @@ fn comrak_options() -> Options<'static> {
     opts
 }
 
-/// 解析 Markdown 为块级结构树。
+/// Parses Markdown into a block-level structure tree.
 pub fn parse_document_tree(md: &str) -> Document {
     let arena = Arena::new();
     let root = parse_document(&arena, md, &comrak_options());
@@ -162,7 +166,7 @@ fn block_of(node: comrak::nodes::Node) -> Option<Block> {
             let mut items = Vec::new();
             let mut child = node.first_child();
             while let Some(li) = child {
-                // comrak 1.x：普通项是 Item，GFM 任务项直接以 TaskItem 节点充当列表项。
+                // comrak 1.x: plain items are Item; GFM task items appear directly as TaskItem nodes in place of list items.
                 let task_flag = match &li.data().value {
                     NodeValue::Item(_) => li.first_child().and_then(|c| match &c.data().value {
                         NodeValue::TaskItem(item) => Some(item.symbol.is_some()),
@@ -188,7 +192,7 @@ fn block_of(node: comrak::nodes::Node) -> Option<Block> {
             })
         }
         NodeValue::TaskItem(_) => {
-            // 顶层散落的 TaskItem（不在 List 下）：按段落处理。
+            // Top-level stray TaskItem (not under a List): treat as a paragraph.
             Some(Block::Paragraph {
                 inlines: inlines_of_children(node),
             })
@@ -319,7 +323,7 @@ fn collect_inline(node: comrak::nodes::Node, style: &InlineStyle, out: &mut Vec<
     }
 }
 
-/// Image alt 以纯文本计。
+/// Image alt text is taken as plain text.
 fn collect_alt(node: comrak::nodes::Node, alt: &mut String) {
     match &node.data().value {
         NodeValue::Text(t) => alt.push_str(t),
@@ -352,7 +356,8 @@ fn collect_children(node: comrak::nodes::Node, style: &InlineStyle, out: &mut Ve
     }
 }
 
-/// 提取文档中的全部任务项（含嵌套列表）。`line` 为 1-based 源文件行号。
+/// Extracts all task items from the document (including nested lists).
+/// `line` is the 1-based line number in the source file.
 pub fn extract_tasks(md: &str) -> Vec<TaskItem> {
     let arena = Arena::new();
     let root = parse_document(&arena, md, &comrak_options());
@@ -378,7 +383,7 @@ fn collect_tasks(node: comrak::nodes::Node, out: &mut Vec<TaskItem>) {
     }
 }
 
-/// 任务文本 = 后代 Text/Code/HtmlInline 的纯文本拼接（保留链接文字）。
+/// Task text = plain-text concatenation of descendant Text/Code/HtmlInline (link text is kept).
 fn plain_text(node: comrak::nodes::Node) -> String {
     let mut s = String::new();
     let mut d = node.descendants();
@@ -395,7 +400,7 @@ fn plain_text(node: comrak::nodes::Node) -> String {
     s.trim().to_string()
 }
 
-/// 解析 `#tag`：`#` 后跟字母/数字/下划线/连字符，按空白分隔取词。
+/// Parses `#tag`: `#` followed by alphanumerics/underscores/hyphens, split on whitespace.
 fn parse_tags(text: &str) -> Vec<String> {
     let mut tags = Vec::new();
     for token in text.split_whitespace() {
@@ -415,8 +420,8 @@ fn parse_tags(text: &str) -> Vec<String> {
     tags
 }
 
-/// 把指定行（1-based）的任务在 `[ ]` / `[x]` 间切换并返回新文本。
-/// 该行不含任务标记时原样返回。
+/// Toggles the task on the given line (1-based) between `[ ]` / `[x]` and
+/// returns the new text. Returns the input unchanged if the line has no task marker.
 pub fn toggle_task_at_line(md: &str, line: usize) -> String {
     let mut out = String::with_capacity(md.len());
     for (i, l) in split_lines(md).iter().enumerate() {
@@ -444,14 +449,15 @@ fn split_lines(md: &str) -> Vec<&str> {
 }
 
 fn toggle_in_line(line: &str) -> String {
-    // 仅当该行形如 `- [ ] ` / `1. [x] `（可选缩进、可选 `\r`）时才切换任务标记。
+    // Only toggle the task marker when the line looks like `- [ ] ` / `1. [x] `
+    // (optional indentation, optional `\r`).
     let bytes = line.as_bytes();
     let mut i = 0;
-    // 跳过前导空白
+    // Skip leading whitespace
     while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
         i += 1;
     }
-    // 列表标记：[-*+] 或 数字+['.'/')']
+    // List marker: [-*+] or digits + ['.'/')']
     if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+' || bytes[i] == b'*') {
         i += 1;
     } else {
@@ -464,14 +470,14 @@ fn toggle_in_line(line: &str) -> String {
         }
         i += 1;
     }
-    // 标记后必须有空白
+    // Whitespace must follow the marker
     if i >= bytes.len() || bytes[i] != b' ' {
         return line.to_string();
     }
     while i < bytes.len() && bytes[i] == b' ' {
         i += 1;
     }
-    // 任务括号
+    // Task brackets
     if i + 2 < bytes.len()
         && bytes[i] == b'['
         && (bytes[i + 1] == b' ' || bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
