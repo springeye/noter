@@ -1,28 +1,28 @@
-# ADR-0003：纯 Markdown 文件作为数据载体
+# ADR-0003: Plain Markdown Files as the Data Carrier
 
-状态：已接受 · 日期：2026-12-22
+Status: Accepted · Date: 2026-12-22
 
-## 背景
+## Background
 
-noter 是笔记 + Todo 应用。数据载体可选专用数据库、自造富格式、或纯文件。noter 的定位（本地优先、离线可用、数据归属用户、无锁定）要求：用户不用 noter 也能用任何编辑器读写自己的数据；Todo 不需要独立的任务数据库。
+noter is a notes + Todo app. The data carrier could be a dedicated database, a homegrown rich format, or plain files. noter's positioning (local-first, offline-capable, user owns the data, no lock-in) demands that users can read and write their data with any editor even without noter, and that Todo needs no separate task database.
 
-## 决策
+## Decision
 
-- **纯 Markdown 文件**是唯一数据载体，无自造格式、无数据库包裹。
-- **目录结构即笔记的多级目录**：文件夹嵌套直接对应层级，无需额外索引文件作为结构真源（索引/搜索是派生物，可重建）。
-- **Todo = Markdown 任务复选框**（`- [ ]` / `- [x]`），解析用 comrak（GFM 任务列表 AST），全库聚合视图由扫描派生，Todo 没有独立存储。
-- **删除 = 软删除**：移入 `.trash/` 目录，30 天后自动清理；同步协议将 `.trash/` 视为普通目录（见 ADR-0002）。
+- **Plain Markdown files** are the sole data carrier — no homegrown format, no database wrapper.
+- **The directory structure is the notes' multi-level folder tree**: nested folders map directly to hierarchy, with no extra index file as the structural source of truth (index/search are derivatives and can be rebuilt).
+- **Todo = Markdown task checkboxes** (`- [ ]` / `- [x]`), parsed with comrak (GFM task-list AST); the vault-wide aggregated view is derived by scanning, and Todo has no independent storage.
+- **Delete = soft delete**: move into the `.trash/` directory, auto-purged after 30 days; the sync protocol treats `.trash/` as a regular directory (see ADR-0002).
 
-## 后果
+## Consequences
 
-- 数据完全可移植，可用任意编辑器/git 管理；用户误删有 30 天缓冲。
-- Todo 聚合视图、全文搜索（Tantivy）等都是文件之上的派生索引，必须处理「索引落后于文件」的一致性窗口（同步后增量重建）。
-- 文件级真源使同步协议天然收敛到文件级快照比对（ADR-0002）。
-- Markdown 之外的富内容（如表格布局、自定义块）受 GFM 能力约束，需扩展时优先采用标准 GFM/常见方言，不自造语法。
-- `.trash/` 中的文件不进 Todo 聚合与全文搜索结果（排除规则需明确实现）。
+- Data is fully portable and can be managed with any editor/git; accidental deletions have a 30-day buffer.
+- Todo aggregation, full-text search (Tantivy), and the like are derivative indexes over files; a consistency window where "the index lags behind the files" must be handled (incremental rebuild after sync).
+- File-level source of truth naturally converges the sync protocol onto file-level snapshot comparison (ADR-0002).
+- Rich content beyond Markdown (e.g. table layouts, custom blocks) is constrained by GFM; when extension is needed, prefer standard GFM/common dialects rather than homegrown syntax.
+- Files in `.trash/` are excluded from Todo aggregation and full-text search results (the exclusion rule must be implemented explicitly).
 
-## 备选方案
+## Alternatives
 
-- **SQLite/内嵌数据库**：查询强，但数据被格式锁定，违背可移植定位。
-- **自造 JSON/富格式**：同上，且无法用第三方编辑器直接读写。
-- **独立 Todo 服务/表**：Todo 与笔记割裂，双真源带来额外同步复杂度。
+- **SQLite/embedded database**: strong queries, but the data becomes format-locked, contradicting the portability positioning.
+- **Homegrown JSON/rich format**: same problem, plus no third-party editor can read or write it directly.
+- **A separate Todo service/table**: splits Todo from notes, and the dual source of truth adds sync complexity.

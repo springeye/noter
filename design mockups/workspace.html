@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>noter — 主工作区</title>
+<title>noter — Workspace</title>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
 
@@ -64,7 +64,7 @@ button { cursor: pointer; transition: all 200ms ease; }
   * { transition: none !important; animation: none !important; }
 }
 
-/* ===== App Shell (CSS Grid 三栏) ===== */
+/* ===== App Shell (CSS Grid three columns) ===== */
 .shell {
   display: grid;
   grid-template-columns: 260px 1fr 1fr;
@@ -75,7 +75,7 @@ button { cursor: pointer; transition: all 200ms ease; }
   height: 100vh;
 }
 
-/* ===== 顶部工具条 ===== */
+/* ===== Top toolbar ===== */
 .topbar {
   grid-area: topbar;
   display: flex;
@@ -137,7 +137,7 @@ button { cursor: pointer; transition: all 200ms ease; }
 }
 .icon-btn:hover { background: var(--color-muted); color: var(--color-foreground); }
 
-/* ===== 左侧栏 ===== */
+/* ===== Sidebar ===== */
 .sidebar {
   grid-area: sidebar;
   background: var(--color-card);
@@ -212,7 +212,7 @@ button { cursor: pointer; transition: all 200ms ease; }
   color: var(--color-secondary);
 }
 
-/* ===== 编辑区 ===== */
+/* ===== Editor pane ===== */
 .pane { display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
 .pane-editor { grid-area: editor; border-right: 1px solid var(--color-border); background: var(--editor-bg); }
 .pane-preview { grid-area: preview; background: var(--preview-bg); }
@@ -250,7 +250,7 @@ button { cursor: pointer; transition: all 200ms ease; }
 .shell.editor-only .pane-preview,
 .shell.preview-only .pane-editor { display: none; }
 
-/* ===== 预览渲染 ===== */
+/* ===== Preview rendering ===== */
 .preview-area { flex: 1; overflow-y: auto; padding: var(--space-lg) var(--space-xl); }
 .preview-area h1 { font-size: 26px; font-weight: 700; margin-bottom: var(--space-md); }
 .preview-area h2 { font-size: 20px; font-weight: 600; margin: var(--space-lg) 0 var(--space-sm); }
@@ -307,35 +307,35 @@ button { cursor: pointer; transition: all 200ms ease; }
 <body>
 <div class="shell" id="shell">
 
-  <!-- 顶部工具条 -->
+  <!-- Top toolbar -->
   <header class="topbar">
     <div class="brand">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
       noter
     </div>
 
-    <div class="tool-group" role="group" aria-label="视图切换">
+    <div class="tool-group" role="group" aria-label="View mode">
       <button class="tool-btn" id="btn-both" aria-pressed="true">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
-        分屏
+        Split
       </button>
       <button class="tool-btn" id="btn-editor" aria-pressed="false">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
-        编辑
+        Edit
       </button>
       <button class="tool-btn" id="btn-preview" aria-pressed="false">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-        预览
+        Preview
       </button>
     </div>
 
-    <button class="icon-btn" id="btn-sync" title="手动同步" aria-label="手动同步">
+    <button class="icon-btn" id="btn-sync" title="Sync now" aria-label="Sync now">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
     </button>
 
     <div class="sync-status live" id="sync-status" role="status" aria-live="polite">
       <span class="sync-dot" aria-hidden="true"></span>
-      <span id="sync-text">SSE 实时</span>
+      <span id="sync-text">SSE live</span>
     </div>
 
     <div class="topbar-spacer"></div>
@@ -345,35 +345,35 @@ button { cursor: pointer; transition: all 200ms ease; }
       Todo
     </a>
 
-    <button class="icon-btn" id="btn-theme" title="切换深浅色主题" aria-label="切换深浅色主题">
+    <button class="icon-btn" id="btn-theme" title="Toggle dark/light theme" aria-label="Toggle dark/light theme">
       <svg id="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
     </button>
   </header>
 
-  <!-- 左侧栏：目录树 -->
-  <aside class="sidebar" aria-label="目录树">
+  <!-- Sidebar: folder tree -->
+  <aside class="sidebar" aria-label="Folder tree">
     <div class="search-box">
-      <input type="search" class="search-input" placeholder="搜索标题或路径…" aria-label="搜索笔记标题或路径">
-      <div class="search-hint">支持标题、路径全文匹配</div>
+      <input type="search" class="search-input" placeholder="Search title or path…" aria-label="Search note titles or paths">
+      <div class="search-hint">Matches titles and paths</div>
     </div>
     <div class="sidebar-actions">
       <button class="btn-new primary">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-        新建笔记
+        New note
       </button>
       <button class="btn-new ghost">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-        目录
+        Folder
       </button>
     </div>
 
-    <nav class="tree" aria-label="笔记目录树">
+    <nav class="tree" aria-label="Note folder tree">
       <ul>
         <li class="tree-node">
           <button class="tree-row" aria-expanded="true">
             <span class="tree-caret open" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21"/></svg></span>
             <span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
-            工作
+            Work
             <span class="count-badge">3</span>
           </button>
           <ul>
@@ -381,15 +381,15 @@ button { cursor: pointer; transition: all 200ms ease; }
               <button class="tree-row" aria-expanded="true">
                 <span class="tree-caret open" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21"/></svg></span>
                 <span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
-                项目 A
+                Project A
                 <span class="count-badge">2</span>
               </button>
               <ul>
-                <li><button class="tree-row active"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>周计划.md</button></li>
-                <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>需求整理.md</button></li>
+                <li><button class="tree-row active"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>Weekly Plan.md</button></li>
+                <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>Requirements.md</button></li>
               </ul>
             </li>
-            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>会议记录.md</button></li>
+            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>Meeting Notes.md</button></li>
           </ul>
         </li>
 
@@ -397,12 +397,12 @@ button { cursor: pointer; transition: all 200ms ease; }
           <button class="tree-row" aria-expanded="true">
             <span class="tree-caret open" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21"/></svg></span>
             <span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
-            生活
+            Life
             <span class="count-badge">2</span>
           </button>
           <ul>
-            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>购物清单.md</button></li>
-            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>读书笔记.md</button></li>
+            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>Shopping List.md</button></li>
+            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>Reading Notes.md</button></li>
           </ul>
         </li>
 
@@ -410,89 +410,89 @@ button { cursor: pointer; transition: all 200ms ease; }
           <button class="tree-row" aria-expanded="false">
             <span class="tree-caret" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21"/></svg></span>
             <span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></span>
-            回收站
+            Trash
             <span class="count-badge">2</span>
           </button>
           <ul>
-            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>旧草稿.md</button></li>
-            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>废弃方案.md</button></li>
+            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>Old Draft.md</button></li>
+            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>Archived Idea.md</button></li>
           </ul>
         </li>
       </ul>
     </nav>
   </aside>
 
-  <!-- 中间：Markdown 编辑区 -->
-  <section class="pane pane-editor" aria-label="Markdown 编辑区">
+  <!-- Middle: Markdown editor -->
+  <section class="pane pane-editor" aria-label="Markdown editor">
     <div class="pane-header">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
-      编辑
-      <span class="path">工作 / 项目 A / 周计划.md</span>
+      Edit
+      <span class="path">Work / Project A / Weekly Plan.md</span>
     </div>
-    <textarea class="editor-area" id="editor" spellcheck="false" aria-label="Markdown 源码"># 周计划
+    <textarea class="editor-area" id="editor" spellcheck="false" aria-label="Markdown source"># Weekly Plan
 
-> 本周目标：完成 noter 原型评审
+> This week's goal: finish the noter prototype review
 
-## 重点任务
+## Key tasks
 
-- [ ] 完成 Markdown 编辑器分屏布局
-- [x] 确定设计系统配色（暖墨 + 琥珀点缀）
-- [ ] 实现 SSE 实时同步状态指示
-- [ ] 回收站支持恢复与彻底删除
+- [ ] Finish the Markdown editor split-pane layout
+- [x] Decide the design system palette (warm ink + amber accents)
+- [ ] Implement SSE realtime sync status indicator
+- [ ] Trash supports restore and permanent delete
 
-## 时间安排
+## Schedule
 
-| 事项 | 周一 | 周三 | 周五 |
+| Item | Mon | Wed | Fri |
 |------|------|------|------|
-| 原型评审 | ✅ | | |
-| 接口联调 | | ✅ | |
-| 提测 | | | ✅ |
+| Prototype review | ✅ | | |
+| API integration | | ✅ | |
+| QA handoff | | | ✅ |
 
-## 备注
+## Notes
 
-相关聚合视图见 **Todo 页面**，代码片段 `const x = 1` 仅作演示。</textarea>
+See the aggregated view in the **Todo page**; the code snippet `const x = 1` is demo-only.</textarea>
   </section>
 
-  <!-- 右侧：预览 -->
-  <section class="pane pane-preview" aria-label="预览区">
+  <!-- Right: preview -->
+  <section class="pane pane-preview" aria-label="Preview">
     <div class="pane-header">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-      预览
-      <span class="path">实时渲染</span>
+      Preview
+      <span class="path">Live rendering</span>
     </div>
     <div class="preview-area">
-      <h1>周计划</h1>
-      <blockquote>本周目标：完成 noter 原型评审</blockquote>
-      <h2>重点任务</h2>
-      <div class="task"><input type="checkbox" aria-label="完成 Markdown 编辑器分屏布局"><span>完成 Markdown 编辑器分屏布局</span></div>
-      <div class="task done"><input type="checkbox" checked aria-label="确定设计系统配色"><span>确定设计系统配色（暖墨 + 琥珀点缀）</span></div>
-      <div class="task"><input type="checkbox" aria-label="实现 SSE 实时同步状态指示"><span>实现 SSE 实时同步状态指示</span></div>
-      <div class="task"><input type="checkbox" aria-label="回收站支持恢复与彻底删除"><span>回收站支持恢复与彻底删除</span></div>
-      <h2>时间安排</h2>
+      <h1>Weekly Plan</h1>
+      <blockquote>This week's goal: finish the noter prototype review</blockquote>
+      <h2>Key tasks</h2>
+      <div class="task"><input type="checkbox" aria-label="Finish the Markdown editor split-pane layout"><span>Finish the Markdown editor split-pane layout</span></div>
+      <div class="task done"><input type="checkbox" checked aria-label="Decide the design system palette"><span>Decide the design system palette (warm ink + amber accents)</span></div>
+      <div class="task"><input type="checkbox" aria-label="Implement SSE realtime sync status indicator"><span>Implement SSE realtime sync status indicator</span></div>
+      <div class="task"><input type="checkbox" aria-label="Trash supports restore and permanent delete"><span>Trash supports restore and permanent delete</span></div>
+      <h2>Schedule</h2>
       <table>
-        <thead><tr><th>事项</th><th>周一</th><th>周三</th><th>周五</th></tr></thead>
+        <thead><tr><th>Item</th><th>Mon</th><th>Wed</th><th>Fri</th></tr></thead>
         <tbody>
-          <tr><td>原型评审</td><td>✅</td><td></td><td></td></tr>
-          <tr><td>接口联调</td><td></td><td>✅</td><td></td></tr>
-          <tr><td>提测</td><td></td><td></td><td>✅</td></tr>
+          <tr><td>Prototype review</td><td>✅</td><td></td><td></td></tr>
+          <tr><td>API integration</td><td></td><td>✅</td><td></td></tr>
+          <tr><td>QA handoff</td><td></td><td></td><td>✅</td></tr>
         </tbody>
       </table>
-      <h2>备注</h2>
-      <p>相关聚合视图见 <strong>Todo 页面</strong>，代码片段 <code>const x = 1</code> 仅作演示。</p>
+      <h2>Notes</h2>
+      <p>See the aggregated view in the <strong>Todo page</strong>; the code snippet <code>const x = 1</code> is demo-only.</p>
     </div>
   </section>
 </div>
 
 <script>
-// 深浅色切换
+// Theme toggle
 const themeBtn = document.getElementById('btn-theme');
 themeBtn.addEventListener('click', () => {
   document.documentElement.classList.toggle('dark');
   themeBtn.setAttribute('aria-label',
-    document.documentElement.classList.contains('dark') ? '切换到浅色主题' : '切换到深色主题');
+    document.documentElement.classList.contains('dark') ? 'Switch to light theme' : 'Switch to dark theme');
 });
 
-// 分屏切换
+// Split-pane mode toggle
 const shell = document.getElementById('shell');
 const modes = {
   'btn-both':   { cls: '', both: true },
@@ -508,7 +508,7 @@ for (const [id, m] of Object.entries(modes)) {
   });
 }
 
-// 目录树折叠 + 选中
+// Folder tree collapse + selection
 document.querySelectorAll('.tree-node > .tree-row').forEach(row => {
   row.addEventListener('click', () => {
     const node = row.parentElement;
@@ -518,7 +518,7 @@ document.querySelectorAll('.tree-node > .tree-row').forEach(row => {
     row.setAttribute('aria-expanded', String(!open));
   });
 });
-// 叶子选中（单选高亮，不含折叠行）
+// Leaf selection (single-select highlight, excluding collapsible rows)
 document.querySelectorAll('.tree .tree-row:not(.tree-node > .tree-row)').forEach(row => {
   row.addEventListener('click', () => {
     document.querySelectorAll('.tree-row.active').forEach(r => r.classList.remove('active'));
@@ -526,13 +526,13 @@ document.querySelectorAll('.tree .tree-row:not(.tree-node > .tree-row)').forEach
   });
 });
 
-// 同步状态循环演示：已同步 → 同步中 → SSE 实时
+// Sync status loop demo: synced → syncing → SSE live
 const statusEl = document.getElementById('sync-status');
 const statusText = document.getElementById('sync-text');
 const states = [
-  { cls: '', text: '已同步' },
-  { cls: 'syncing', text: '同步中…' },
-  { cls: 'live', text: 'SSE 实时' },
+  { cls: '', text: 'Synced' },
+  { cls: 'syncing', text: 'Syncing…' },
+  { cls: 'live', text: 'SSE live' },
 ];
 let si = 2;
 setInterval(() => {
@@ -541,19 +541,19 @@ setInterval(() => {
   statusText.textContent = states[si].text;
 }, 3000);
 
-// 手动同步按钮触发"同步中"
+// Manual sync button triggers "syncing"
 document.getElementById('btn-sync').addEventListener('click', () => {
   si = 1;
   statusEl.className = 'sync-status syncing';
-  statusText.textContent = '同步中…';
+  statusText.textContent = 'Syncing…';
   setTimeout(() => {
     si = 0;
     statusEl.className = 'sync-status';
-    statusText.textContent = '已同步';
+    statusText.textContent = 'Synced';
   }, 1500);
 });
 
-// 编辑区任务语法实时同步预览复选框（演示级）
+// Live-sync editor task checkboxes to the preview (demo-level)
 document.querySelectorAll('.preview-area .task input').forEach(cb => {
   cb.addEventListener('change', () => cb.parentElement.classList.toggle('done', cb.checked));
 });

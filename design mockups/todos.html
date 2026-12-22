@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>noter — Todo 聚合视图</title>
+<title>noter — Vault Todo</title>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
 
@@ -184,9 +184,9 @@ a { cursor: pointer; }
   <div class="topbar-spacer"></div>
   <a href="workspace.html" class="topbar-link">
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-    工作区
+    Workspace
   </a>
-  <button class="icon-btn" id="btn-theme" title="切换深浅色主题" aria-label="切换深浅色主题">
+  <button class="icon-btn" id="btn-theme" title="Toggle dark/light theme" aria-label="Toggle dark/light theme">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
   </button>
 </header>
@@ -195,77 +195,77 @@ a { cursor: pointer; }
   <div class="page-header">
     <h1>
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-      全库 Todo
+      Vault Todo
     </h1>
-    <p>汇总所有笔记中的任务项，按来源文件分组</p>
+    <p>Aggregate task items from all notes, grouped by source file</p>
   </div>
 
-  <div class="filter-bar" role="group" aria-label="任务筛选">
+  <div class="filter-bar" role="group" aria-label="Task filter">
     <div class="filter-group">
-      <button class="filter-btn" data-filter="all" aria-pressed="true">全部</button>
-      <button class="filter-btn" data-filter="open" aria-pressed="false">未完成</button>
-      <button class="filter-btn" data-filter="done" aria-pressed="false">已完成</button>
+      <button class="filter-btn" data-filter="all" aria-pressed="true">All</button>
+      <button class="filter-btn" data-filter="open" aria-pressed="false">Open</button>
+      <button class="filter-btn" data-filter="done" aria-pressed="false">Done</button>
     </div>
     <span class="filter-count" id="filter-count" role="status" aria-live="polite"></span>
   </div>
 
   <div id="groups">
 
-    <section class="group" data-file="工作/项目A/周计划.md">
+    <section class="group" data-file="Work/Project A/Weekly Plan.md">
       <div class="group-header">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-        <span class="path">工作 / 项目A / 周计划.md</span>
+        <span class="path">Work / Project A / Weekly Plan.md</span>
         <span class="badge" data-badge></span>
       </div>
-      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="完成 Markdown 编辑器分屏布局"><span class="todo-text">完成 Markdown 编辑器分屏布局</span><span class="todo-src">L5</span></div>
-      <div class="todo-row" data-state="done"><input type="checkbox" checked aria-label="确定设计系统配色"><span class="todo-text">确定设计系统配色（暖墨 + 琥珀点缀）</span><span class="todo-src">L6</span></div>
-      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="实现 SSE 实时同步状态指示"><span class="todo-text">实现 SSE 实时同步状态指示</span><span class="todo-src">L7</span></div>
-      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="回收站支持恢复与彻底删除"><span class="todo-text">回收站支持恢复与彻底删除</span><span class="todo-src">L8</span></div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="Finish the Markdown editor split-pane layout"><span class="todo-text">Finish the Markdown editor split-pane layout</span><span class="todo-src">L5</span></div>
+      <div class="todo-row" data-state="done"><input type="checkbox" checked aria-label="Decide the design system palette"><span class="todo-text">Decide the design system palette (warm ink + amber accents)</span><span class="todo-src">L6</span></div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="Implement SSE realtime sync status indicator"><span class="todo-text">Implement SSE realtime sync status indicator</span><span class="todo-src">L7</span></div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="Trash supports restore and permanent delete"><span class="todo-text">Trash supports restore and permanent delete</span><span class="todo-src">L8</span></div>
     </section>
 
-    <section class="group" data-file="工作/项目A/需求整理.md">
+    <section class="group" data-file="Work/Project A/Requirements.md">
       <div class="group-header">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-        <span class="path">工作 / 项目A / 需求整理.md</span>
+        <span class="path">Work / Project A / Requirements.md</span>
         <span class="badge" data-badge></span>
       </div>
-      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="梳理多级目录树数据结构"><span class="todo-text">梳理多级目录树数据结构</span><span class="todo-src">L12</span></div>
-      <div class="todo-row" data-state="done"><input type="checkbox" checked aria-label="确认登录页自部署服务器字段"><span class="todo-text">确认登录页自部署服务器字段</span><span class="todo-src">L13</span></div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="Map out the multi-level directory tree data structure"><span class="todo-text">Map out the multi-level directory tree data structure</span><span class="todo-src">L12</span></div>
+      <div class="todo-row" data-state="done"><input type="checkbox" checked aria-label="Confirm the self-hosted server field on the login page"><span class="todo-text">Confirm the self-hosted server field on the login page</span><span class="todo-src">L13</span></div>
     </section>
 
-    <section class="group" data-file="生活/购物清单.md">
+    <section class="group" data-file="Life/Shopping List.md">
       <div class="group-header">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-        <span class="path">生活 / 购物清单.md</span>
+        <span class="path">Life / Shopping List.md</span>
         <span class="badge" data-badge></span>
       </div>
-      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="采购周末食材"><span class="todo-text">采购周末食材</span><span class="todo-src">L3</span></div>
-      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="更换台灯灯泡"><span class="todo-text">更换台灯灯泡</span><span class="todo-src">L4</span></div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="Buy groceries for the weekend"><span class="todo-text">Buy groceries for the weekend</span><span class="todo-src">L3</span></div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="Replace the desk lamp bulb"><span class="todo-text">Replace the desk lamp bulb</span><span class="todo-src">L4</span></div>
     </section>
 
-    <section class="group" data-file="生活/读书笔记.md">
+    <section class="group" data-file="Life/Reading Notes.md">
       <div class="group-header">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-        <span class="path">生活 / 读书笔记.md</span>
+        <span class="path">Life / Reading Notes.md</span>
         <span class="badge" data-badge></span>
       </div>
-      <div class="todo-row" data-state="done"><input type="checkbox" checked aria-label="读完《卡片笔记写作法》第 3 章"><span class="todo-text">读完《卡片笔记写作法》第 3 章</span><span class="todo-src">L8</span></div>
+      <div class="todo-row" data-state="done"><input type="checkbox" checked aria-label="Finish chapter 3 of How to Take Smart Notes"><span class="todo-text">Finish chapter 3 of How to Take Smart Notes</span><span class="todo-src">L8</span></div>
     </section>
 
   </div>
 
   <div class="empty" id="empty">
-    当前筛选条件下没有任务。
+    No tasks match the current filter.
   </div>
 </main>
 
 <script>
-// 深浅色切换
+// Theme toggle
 document.getElementById('btn-theme').addEventListener('click', () => {
   document.documentElement.classList.toggle('dark');
 });
 
-// 复选框切换状态
+// Checkbox state toggle
 document.querySelectorAll('.todo-row input[type="checkbox"]').forEach(cb => {
   cb.addEventListener('change', () => {
     const row = cb.closest('.todo-row');
@@ -274,7 +274,7 @@ document.querySelectorAll('.todo-row input[type="checkbox"]').forEach(cb => {
   });
 });
 
-// 筛选
+// Filter
 let currentFilter = 'all';
 document.querySelectorAll('.filter-btn').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -305,12 +305,12 @@ function updateCounts() {
     if (row.dataset.state === 'open') open++;
   });
   document.getElementById('filter-count').textContent =
-    '共 ' + total + ' 项 · 未完成 ' + open + ' 项';
-  // 每组徽标：未完成/总数
+    total + ' items total · ' + open + ' open';
+  // Per-group badge: open/total
   document.querySelectorAll('.group').forEach(group => {
     const rows = group.querySelectorAll('.todo-row');
     const gOpen = Array.from(rows).filter(r => r.dataset.state === 'open').length;
-    group.querySelector('[data-badge]').textContent = gOpen + ' / ' + rows.length + ' 未完成';
+    group.querySelector('[data-badge]').textContent = gOpen + ' / ' + rows.length + ' open';
   });
   document.getElementById('empty').style.display =
     total === 0 || document.querySelectorAll('.group [style*="display: \'\'"]').length === 0

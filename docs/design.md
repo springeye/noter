@@ -1,77 +1,77 @@
-# noter 设计共识
+# noter Design Consensus
 
-## 定位
+## Positioning
 
-基于 anomalyco/rune（Rust UI 框架，自研 GPU 渲染 + Taffy 布局）的笔记+Todo 应用，一套 Rust 代码覆盖桌面（Windows/macOS/Linux）与 Web（wasm32 + WebGPU，旧浏览器回退 CPU 渲染）。项目代号 noter。
+A notes + Todo app built on anomalyco/rune (a Rust UI framework with in-house GPU rendering + Taffy layout), with one Rust codebase covering desktop (Windows/macOS/Linux) and Web (wasm32 + WebGPU, CPU-render fallback for older browsers). Project codename: noter.
 
-## 数据模型
+## Data Model
 
-- 纯 Markdown 文件，目录结构即多级目录
-- Todo = Markdown 任务复选框（`- [ ]` / `- [x]`），全库聚合视图（comrak 任务列表 AST）
-- 删除 = 软删除进 `.trash/` 目录，30 天自动清理
+- Plain Markdown files; the directory structure is the multi-level folder tree
+- Todo = Markdown task checkboxes (`- [ ]` / `- [x]`), with a vault-wide aggregated view (comrak task-list AST)
+- Delete = soft delete into the `.trash/` directory, auto-purged after 30 days
 
-## 同步（自研 Server API，无 WebDAV/S3）
+## Sync (In-house Server API, no WebDAV/S3)
 
-- 协议：文件级快照比对 + 服务器持久哈希元数据索引（PostgreSQL），请求只传变更清单
-- 实时性：SSE 推送变更信号触发客户端比对拉取，内容不走推送
-- 触发：编辑防抖自动上传 + SSE 信号 + 启动/窗口聚焦强制同步 + 手动按钮
-- 冲突：保留两版 `xxx.conflict.md`，用户手动处理，绝不丢数据
-- 离线：桌面本地文件副本；Web 端 IndexedDB 文件副本级离线
-- 存储后端 trait：本地磁盘 / 内存 / IndexedDB 三个实现，同步引擎双端复用
+- Protocol: file-level snapshot comparison + a server-persisted hash metadata index (PostgreSQL); requests only carry the change list
+- Realtime: SSE pushes change signals that trigger client-side comparison pulls; content is never pushed
+- Triggers: debounced auto-upload on edit + SSE signal + forced sync on startup/window focus + manual button
+- Conflicts: keep both versions as `xxx.conflict.md` for the user to resolve manually; never lose data
+- Offline: desktop keeps a local file copy; Web achieves file-copy-level offline via IndexedDB
+- Storage backend trait: three implementations — local disk / in-memory / IndexedDB — with the sync engine reused on both ends
 
-## 服务端
+## Server
 
-- Rust (Axum + PostgreSQL + sqlx)；托管 + Docker Compose 自部署双形态
-- 账号：邮箱+密码（argon2），JWT；Web 端 httpOnly+SameSite Cookie，桌面端 keyring crate 接系统凭据库
-- 存储：文件存服务器磁盘，PG 只存账号+元数据（路径/哈希/mtime/大小）
-- 同步引擎独立 crate，客户端与服务端共用比对/冲突逻辑
+- Rust (Axum + PostgreSQL + sqlx); two delivery forms: official hosting and self-hosting via Docker Compose
+- Accounts: email + password (argon2), JWT; Web uses httpOnly+SameSite cookies, desktop uses the keyring crate to access the OS credential store
+- Storage: files live on the server's disk; PG stores only accounts + metadata (path/hash/mtime/size)
+- The sync engine is a standalone crate shared by client and server for comparison/conflict logic
 
-## AI 功能（M1）
+## AI Features (M1)
 
-- 内联：选中改写/续写/总结/翻译 + 斜杠命令；侧边栏对话（引用当前笔记/全库检索上下文）
-- 提供方：BYOK 多提供商（OpenAI 兼容协议 + Anthropic + Ollama 本地），Key 存系统凭据库；官方托管代理 M2
-- ACP（Agent Client Protocol）：noter 作为宿主接入外部 AI agent，进阶能力
+- Inline: rewrite/continue/summarize/translate on selection + slash commands; sidebar chat (quoting the current note / vault-wide retrieval context)
+- Providers: BYOK multi-provider (OpenAI-compatible protocol + Anthropic + local Ollama), keys stored in the OS credential store; official hosted proxy in M2
+- ACP (Agent Client Protocol): noter acts as a host integrating external AI agents — advanced capability
 
-## 插件系统（M2）
+## Plugin System (M2)
 
-- WASM 沙箱（wasmtime/extism）；M1 只预留命令/面板扩展点
-- 受限能力模型：manifest 声明式权限清单；UI 扩展点+内容读写+事件订阅；任意网络走宿主代理
-- 主题插件是标准插件类型之一（见 Theming）
+- WASM sandbox (wasmtime/extism); M1 only reserves command/panel extension points
+- Restricted capability model: declarative permission list in the manifest; UI extension points + content read/write + event subscription; all network access goes through the host proxy
+- Theme plugins are one of the standard plugin types (see Theming)
 
-## 主题系统（Theming）
+## Theming
 
-- 主题 = 设计 token 包；UI 全部消费语义 token，禁止硬编码颜色（M1 第一天按此实现）
-- M1 内置：浅色/深色/跟随系统
-- M2 主题插件：WASM 插件声明 token 覆盖表（无代码逻辑），需通过可访问性校验（对比度 4.5:1 等）
-- 注：Rune 无浏览器 CSS，token 表是 Rust/WASM 侧数据结构，HTML 原型的 CSS 变量仅为设计阶段等价表达
+- Theme = a bundle of design tokens; all UI consumes semantic tokens, hardcoded colors are forbidden (implement this from day one of M1)
+- Built-in in M1: light / dark / follow system
+- M2 theme plugins: a WASM plugin declares a token override table (no code logic), must pass accessibility validation (contrast 4.5:1, etc.)
+- Note: Rune has no browser CSS; the token table is a Rust/WASM-side data structure — the CSS variables in the HTML prototypes are only an equivalent expression for the design phase
 
-## 技术选型清单
+## Technology Choices
 
-| 层 | 选择 |
+| Layer | Choice |
 |---|---|
-| UI | Rune + rune-kit，渲染器按平台默认（Metal/wgpu/WebGPU） |
-| Markdown 解析 | comrak（GFM 兼容） |
-| 编辑器 | 源码+预览分屏（可切单栏）；WYSIWYG M2 |
-| 全文搜索 | 客户端本地 Tantivy 索引（离线可搜，同步后增量重建），M1 含 |
-| 网络 | reqwest + reqwest-eventsource；Web 经 wasm 兼容层 |
-| 序列化 | serde / serde_json；文件哈希 blake3 |
+| UI | Rune + rune-kit, platform-default renderer (Metal/wgpu/WebGPU) |
+| Markdown parsing | comrak (GFM compatible) |
+| Editor | Source + preview split pane (switchable to single pane); WYSIWYG in M2 |
+| Full-text search | Client-side local Tantivy index (searchable offline, incrementally rebuilt after sync), included in M1 |
+| Networking | reqwest + reqwest-eventsource; Web via a wasm compatibility layer |
+| Serialization | serde / serde_json; file hashing with blake3 |
 
-## 设置页（M1 全套八组）
+## Settings Page (full set of eight groups in M1)
 
-外观 / 编辑器 / 同步 / 账号 / AI / 插件（占位）/ 快捷键 / 关于
+Appearance / Editor / Sync / Account / AI / Plugins (placeholder) / Shortcuts / About
 
-## UI 设计资产
+## UI Design Assets
 
-- `design-system/noter/MASTER.md` — 设计规范（Minimalism & Swiss、暖墨 #78716C + 琥珀 #D97706、Inter、App Shell 三栏、密度档 7）
-- design mockups `workspace.html`、`todos.html`、`login.html` — 可交互 HTML 原型（已评审通过）
+- `design-system/noter/MASTER.md` — design spec (Minimalism & Swiss, warm ink #78716C + amber #D97706, Inter, three-column App Shell, density step 7)
+- Design mockups `workspace.html`, `todos.html`, `login.html` — interactive HTML prototypes (review-approved)
 
-## M1 边界总表
+## M1 Boundary Summary
 
-- **M1** = 多级目录 + Markdown 编辑器（分屏）+ Todo 聚合 + 账号 + 自研同步 API（含 SSE + 全文搜索 + AI 内联/对话 + 全套设置）+ 桌面/Web
-- **M2** = iOS/Android、WYSIWYG、插件系统（WASM+主题插件）、官方托管 AI 代理、实时协作、变更游标协议、OAuth/魔法链接、Web 离线增强
+- **M1** = multi-level folders + Markdown editor (split pane) + Todo aggregation + accounts + in-house sync API (incl. SSE + full-text search + AI inline/chat + full settings) + desktop/Web
+- **M2** = iOS/Android, WYSIWYG, plugin system (WASM + theme plugins), official hosted AI proxy, realtime collaboration, change-cursor protocol, OAuth/magic links, enhanced Web offline
 
-## 落地前必须验证的风险
+## Risks That Must Be Validated Before Implementation
 
-- Rune wasm/WebGPU 目标成熟度（Web 路线前提，第一件事做渲染冒烟验证）
-- Rune 早期 API 变动风险
-- 各 crate（comrak/Tantivy/keyring/reqwest-eventsource/blake3）版本与 wasm 兼容性未核实
+- Maturity of Rune's wasm/WebGPU target (prerequisite of the Web route; the rendering smoke test is the first thing to do)
+- Risk of early Rune API changes
+- Version and wasm compatibility of each crate (comrak/Tantivy/keyring/reqwest-eventsource/blake3) not yet verified

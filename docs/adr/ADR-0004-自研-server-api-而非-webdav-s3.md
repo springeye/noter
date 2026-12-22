@@ -1,29 +1,29 @@
-# ADR-0004：自研 Server API 而非 WebDAV/S3
+# ADR-0004: In-House Server API Instead of WebDAV/S3
 
-状态：已接受 · 日期：2026-12-22
+Status: Accepted · Date: 2026-12-22
 
-## 背景
+## Background
 
-用户原始需求是「笔记 + Todo + 多端同步」，最初设想直接兼容 WebDAV（可对接坚果云等现成网盘）或对象存储（S3），以省去自建服务端。但需求在讨论中演变：用户实际要的是**开箱即用的同步体验**——账号登录即同步、多设备实时感知变更、冲突自动检出、离线可用，而非「提供一个任意客户端都能挂的存储协议」。
+The user's original requirement was "notes + Todo + multi-device sync," initially imagined as direct compatibility with WebDAV (to hook into existing cloud drives like Jianguoyun) or object storage (S3), saving the effort of building a server. But the requirement evolved during discussion: what the user actually wants is an **out-of-the-box sync experience** — sign in and sync, multi-device realtime change awareness, automatic conflict detection, offline availability — not "provide a storage protocol any client can mount."
 
-## 决策
+## Decision
 
-自研 Server API（Rust: Axum + PostgreSQL + sqlx），不复用 WebDAV/S3 协议：
+Build an in-house Server API (Rust: Axum + PostgreSQL + sqlx); do not reuse WebDAV/S3:
 
-- 协议按 noter 数据模型定制（文件级快照比对 + SSE 变更信号，见 ADR-0002），服务器持久哈希元数据索引。
-- 双形态交付：官方托管 + Docker Compose 自部署。
-- 账号体系：邮箱+密码（argon2）+ JWT；Web 端 httpOnly+SameSite Cookie，桌面端 keyring 接系统凭据库。
-- BYOK AI 采用同理决策：不迁就统一网关协议，直接支持多提供商（OpenAI 兼容协议 + Anthropic + Ollama 本地），Key 存系统凭据库——按「用户体验优先、按实际需要定制」的同一原则，而非套现成通用协议。
+- The protocol is tailored to noter's data model (file-level snapshot comparison + SSE change signals, see ADR-0002) with a server-persisted hash metadata index.
+- Two delivery forms: official hosting + self-hosting via Docker Compose.
+- Accounts: email + password (argon2) + JWT; Web uses httpOnly+SameSite cookies, desktop uses keyring to access the OS credential store.
+- BYOK AI follows the same reasoning: rather than conforming to a unified gateway protocol, support multiple providers directly (OpenAI-compatible protocol + Anthropic + local Ollama) with keys in the OS credential store — the same principle of "user experience first, tailor to actual needs" instead of adopting an off-the-shelf generic protocol.
 
-## 后果
+## Consequences
 
-- 体验可完整控制：SSE 实时性、冲突检出、离线副本、全文搜索联动都能按需设计。
-- 代价是必须自建并运维服务端（托管 + 自部署双形态），多设备生态锁定在 noter 客户端内，与其他应用无互操作。
-- 用户原有的 WebDAV 网盘资产不能直接当 noter 后端；若未来需要，可作为「导入/导出适配器」而非同步后端另立 ADR。
-- 服务端与客户端共用 sync-engine crate，比对/冲突逻辑单点维护。
+- The experience is fully controllable: SSE realtime-ness, conflict detection, offline copies, and full-text search integration can all be designed as needed.
+- The cost is having to build and operate the server (hosted + self-hosted dual forms), and the multi-device ecosystem is locked inside the noter client with no interop with other apps.
+- Users' existing WebDAV cloud-drive assets cannot serve directly as a noter backend; if needed in the future, they could become an "import/export adapter" rather than a sync backend, with a new ADR at that point.
+- Server and client share the sync-engine crate; comparison/conflict logic is maintained in a single place.
 
-## 备选方案
+## Alternatives
 
-- **WebDAV**：现成服务多，但无变更通知（只能轮询）、无元数据索引、冲突语义缺失（覆盖或靠客户端 guess），体验上限低。
-- **S3 对象存储**：按对象非按文件树语义，目录/原子重命名/列举成本高，同样无实时信号。
-- **CouchDB/PouchDB 式复制协议**：引入整套文档数据库心智，与纯 Markdown 文件模型（ADR-0003）冲突。
+- **WebDAV**: plenty of existing services, but no change notifications (polling only), no metadata index, missing conflict semantics (overwrite or client-side guess) — low experience ceiling.
+- **S3 object storage**: object- rather than file-tree-oriented semantics; directories/atomic renames/listing are costly, and likewise no realtime signals.
+- **CouchDB/PouchDB-style replication protocol**: introduces a whole document-database mindset, conflicting with the plain-Markdown file model (ADR-0003).

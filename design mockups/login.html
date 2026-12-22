@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>noter — 登录 / 注册</title>
+<title>noter — Sign in / Register</title>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
 
@@ -96,7 +96,7 @@ button { cursor: pointer; transition: all 200ms ease; }
   margin-bottom: var(--space-lg);
 }
 
-/* Tab 切换 */
+/* Tab switching */
 .tabs {
   display: flex;
   background: var(--color-muted);
@@ -194,7 +194,7 @@ button { cursor: pointer; transition: all 200ms ease; }
 </head>
 <body>
 
-<button class="theme-toggle" id="btn-theme" title="切换深浅色主题" aria-label="切换深浅色主题">
+<button class="theme-toggle" id="btn-theme" title="Toggle dark/light theme" aria-label="Toggle dark/light theme">
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
 </button>
 
@@ -203,70 +203,70 @@ button { cursor: pointer; transition: all 200ms ease; }
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
     noter
   </div>
-  <p class="tagline">笔记与任务，端到端同步</p>
+  <p class="tagline">Notes &amp; tasks, synced end to end</p>
 
-  <div class="tabs" role="tablist" aria-label="登录或注册">
-    <button class="tab" id="tab-login" role="tab" aria-selected="true" aria-controls="panel-login">登录</button>
-    <button class="tab" id="tab-register" role="tab" aria-selected="false" aria-controls="panel-register">注册</button>
+  <div class="tabs" role="tablist" aria-label="Sign in or register">
+    <button class="tab" id="tab-login" role="tab" aria-selected="true" aria-controls="panel-login">Sign in</button>
+    <button class="tab" id="tab-register" role="tab" aria-selected="false" aria-controls="panel-register">Register</button>
   </div>
 
-  <!-- 登录面板 -->
+  <!-- Sign-in panel -->
   <form class="form-panel active" id="panel-login" role="tabpanel" aria-labelledby="tab-login">
     <div class="field">
-      <label for="login-email">邮箱</label>
+      <label for="login-email">Email</label>
       <input class="input" type="email" id="login-email" placeholder="you@example.com" autocomplete="email" required>
     </div>
     <div class="field">
-      <label for="login-password">密码</label>
-      <input class="input" type="password" id="login-password" placeholder="输入密码" autocomplete="current-password" required>
+      <label for="login-password">Password</label>
+      <input class="input" type="password" id="login-password" placeholder="Enter your password" autocomplete="current-password" required>
     </div>
     <div class="server-field">
       <label for="login-server">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
-        服务器地址
+        Server address
       </label>
       <input class="input" type="url" id="login-server" value="https://cloud.noter.app" placeholder="https://your-server.example.com">
-      <div class="field-hint">默认使用官方托管；自部署请填入你的服务器地址</div>
+      <div class="field-hint">Uses official hosting by default; for self-hosting, enter your server address</div>
     </div>
-    <button type="submit" class="btn-primary">登录</button>
-    <p class="footnote">还没有账号？<a id="link-to-register">立即注册</a></p>
+    <button type="submit" class="btn-primary">Sign in</button>
+    <p class="footnote">No account yet? <a id="link-to-register">Register now</a></p>
   </form>
 
-  <!-- 注册面板 -->
+  <!-- Registration panel -->
   <form class="form-panel" id="panel-register" role="tabpanel" aria-labelledby="tab-register">
     <div class="field">
-      <label for="reg-email">邮箱</label>
+      <label for="reg-email">Email</label>
       <input class="input" type="email" id="reg-email" placeholder="you@example.com" autocomplete="email" required>
     </div>
     <div class="field">
-      <label for="reg-password">密码</label>
-      <input class="input" type="password" id="reg-password" placeholder="至少 8 位，含字母与数字" autocomplete="new-password" minlength="8" required>
-      <div class="field-hint">密码用于端到端加密派生，强度不足会提示</div>
+      <label for="reg-password">Password</label>
+      <input class="input" type="password" id="reg-password" placeholder="At least 8 characters, letters and digits" autocomplete="new-password" minlength="8" required>
+      <div class="field-hint">The password derives end-to-end encryption keys; weak passwords will be flagged</div>
     </div>
     <div class="field">
-      <label for="reg-confirm">确认密码</label>
-      <input class="input" type="password" id="reg-confirm" placeholder="再次输入密码" autocomplete="new-password" required>
+      <label for="reg-confirm">Confirm password</label>
+      <input class="input" type="password" id="reg-confirm" placeholder="Re-enter your password" autocomplete="new-password" required>
     </div>
     <div class="server-field">
       <label for="reg-server">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
-        服务器地址
+        Server address
       </label>
       <input class="input" type="url" id="reg-server" value="https://cloud.noter.app" placeholder="https://your-server.example.com">
-      <div class="field-hint">默认使用官方托管；自部署请填入你的服务器地址</div>
+      <div class="field-hint">Uses official hosting by default; for self-hosting, enter your server address</div>
     </div>
-    <button type="submit" class="btn-primary">创建账号</button>
-    <p class="footnote">已有账号？<a id="link-to-login">直接登录</a></p>
+    <button type="submit" class="btn-primary">Create account</button>
+    <p class="footnote">Already have an account? <a id="link-to-login">Sign in</a></p>
   </form>
 </main>
 
 <script>
-// 深浅色切换
+// Theme toggle
 document.getElementById('btn-theme').addEventListener('click', () => {
   document.documentElement.classList.toggle('dark');
 });
 
-// Tab 切换
+// Tab switching
 const tabLogin = document.getElementById('tab-login');
 const tabRegister = document.getElementById('tab-register');
 const panelLogin = document.getElementById('panel-login');
@@ -284,7 +284,7 @@ tabRegister.addEventListener('click', () => showTab('register'));
 document.getElementById('link-to-register').addEventListener('click', () => showTab('register'));
 document.getElementById('link-to-login').addEventListener('click', () => showTab('login'));
 
-// 表单提交演示：阻止刷新
+// Form submit demo: prevent refresh
 for (const form of [panelLogin, panelRegister]) {
   form.addEventListener('submit', e => e.preventDefault());
 }
