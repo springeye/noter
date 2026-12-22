@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>noter — 主工作区</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+
+:root {
+  --color-primary: #78716C;
+  --color-on-primary: #FFFFFF;
+  --color-secondary: #A8A29E;
+  --color-accent: #D97706;
+  --color-on-accent: #000000;
+  --color-background: #FFFBEB;
+  --color-foreground: #0F172A;
+  --color-card: #FFFFFF;
+  --color-card-foreground: #0F172A;
+  --color-muted: #F6F6F6;
+  --color-muted-foreground: #475569;
+  --color-border: #EEEDED;
+  --color-destructive: #DC2626;
+  --color-ring: #78716C;
+  --space-xs: 4px; --space-sm: 8px; --space-md: 16px;
+  --space-lg: 24px; --space-xl: 32px;
+  --shadow-sm: 0 1px 2px rgba(0,0,0,0.05);
+  --shadow-md: 0 4px 6px rgba(0,0,0,0.1);
+  --editor-bg: #FFFFFF;
+  --preview-bg: #FFFFFF;
+}
+html.dark {
+  --color-primary: #A8A29E;
+  --color-on-primary: #0F172A;
+  --color-accent: #F59E0B;
+  --color-on-accent: #0F172A;
+  --color-background: #1C1917;
+  --color-foreground: #F5F5F4;
+  --color-card: #292524;
+  --color-card-foreground: #F5F5F4;
+  --color-muted: #292524;
+  --color-muted-foreground: #A8A29E;
+  --color-border: #44403C;
+  --color-ring: #A8A29E;
+  --shadow-sm: 0 1px 2px rgba(0,0,0,0.4);
+  --shadow-md: 0 4px 6px rgba(0,0,0,0.4);
+  --editor-bg: #292524;
+  --preview-bg: #292524;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  font-family: 'Inter', system-ui, sans-serif;
+  background: var(--color-background);
+  color: var(--color-foreground);
+  font-size: 14px;
+  line-height: 1.5;
+}
+button, input { font-family: inherit; font-size: inherit; }
+button { cursor: pointer; transition: all 200ms ease; }
+:focus-visible { outline: 2px solid var(--color-ring); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+
+/* ===== App Shell (CSS Grid 三栏) ===== */
+.shell {
+  display: grid;
+  grid-template-columns: 260px 1fr 1fr;
+  grid-template-rows: 52px 1fr;
+  grid-template-areas:
+    "topbar topbar topbar"
+    "sidebar editor preview";
+  height: 100vh;
+}
+
+/* ===== 顶部工具条 ===== */
+.topbar {
+  grid-area: topbar;
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  padding: 0 var(--space-md);
+  background: var(--color-card);
+  border-bottom: 1px solid var(--color-border);
+}
+.topbar .brand {
+  font-weight: 700;
+  font-size: 16px;
+  display: flex; align-items: center; gap: var(--space-sm);
+}
+.brand svg { color: var(--color-accent); }
+.topbar-spacer { flex: 1; }
+
+.tool-group {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.tool-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 12px;
+  background: transparent;
+  border: none;
+  color: var(--color-muted-foreground);
+}
+.tool-btn:hover { background: var(--color-muted); color: var(--color-foreground); }
+.tool-btn[aria-pressed="true"] {
+  background: var(--color-primary);
+  color: var(--color-on-primary);
+}
+
+.sync-status {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--color-muted-foreground);
+  background: var(--color-muted);
+  border: 1px solid var(--color-border);
+}
+.sync-dot { width: 8px; height: 8px; border-radius: 50%; background: #16A34A; }
+.sync-status.syncing .sync-dot { background: var(--color-accent); animation: pulse 1.2s infinite; }
+.sync-status.live .sync-dot { background: #2563EB; }
+@keyframes pulse { 50% { opacity: 0.35; } }
+
+.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 34px; height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-muted-foreground);
+}
+.icon-btn:hover { background: var(--color-muted); color: var(--color-foreground); }
+
+/* ===== 左侧栏 ===== */
+.sidebar {
+  grid-area: sidebar;
+  background: var(--color-card);
+  border-right: 1px solid var(--color-border);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+}
+.search-box { padding: var(--space-md); border-bottom: 1px solid var(--color-border); }
+.search-input {
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-muted);
+  color: var(--color-foreground);
+  transition: border-color 200ms ease, box-shadow 200ms ease;
+}
+.search-input:focus {
+  border-color: var(--color-primary);
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 20%, transparent);
+}
+.search-hint { font-size: 12px; color: var(--color-secondary); margin-top: 6px; }
+
+.sidebar-actions {
+  display: flex; gap: var(--space-sm);
+  padding: var(--space-md);
+  border-bottom: 1px solid var(--color-border);
+}
+.btn-new {
+  flex: 1;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-weight: 600;
+}
+.btn-new.primary { background: var(--color-accent); color: var(--color-on-accent); border: none; }
+.btn-new.primary:hover { opacity: 0.9; }
+.btn-new.ghost { background: transparent; color: var(--color-primary); border: 1px solid var(--color-primary); }
+.btn-new.ghost:hover { background: color-mix(in srgb, var(--color-primary) 10%, transparent); }
+
+.tree { flex: 1; overflow-y: auto; padding: var(--space-sm); }
+.tree ul { list-style: none; padding-left: var(--space-md); }
+.tree-node { border-radius: 6px; }
+.tree-row {
+  display: flex; align-items: center; gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none; background: transparent;
+  border-radius: 6px;
+  text-align: left;
+  color: var(--color-foreground);
+}
+.tree-row:hover { background: var(--color-muted); }
+.tree-row.active { background: color-mix(in srgb, var(--color-accent) 14%, transparent); color: var(--color-foreground); font-weight: 600; }
+.tree-caret {
+  width: 16px; height: 16px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--color-secondary);
+  transition: transform 200ms ease;
+  flex-shrink: 0;
+}
+.tree-caret.open { transform: rotate(90deg); }
+.tree-caret.hidden { visibility: hidden; }
+.tree-icon { color: var(--color-secondary); flex-shrink: 0; display: inline-flex; }
+.tree-row.active .tree-icon { color: var(--color-accent); }
+.tree-node.trash > .tree-row { color: var(--color-secondary); }
+.tree-node.collapsed > ul { display: none; }
+.count-badge {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--color-secondary);
+}
+
+/* ===== 编辑区 ===== */
+.pane { display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
+.pane-editor { grid-area: editor; border-right: 1px solid var(--color-border); background: var(--editor-bg); }
+.pane-preview { grid-area: preview; background: var(--preview-bg); }
+.pane-header {
+  display: flex; align-items: center; gap: var(--space-sm);
+  padding: var(--space-sm) var(--space-md);
+  border-bottom: 1px solid var(--color-border);
+  font-size: 12px; font-weight: 600;
+  color: var(--color-muted-foreground);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  background: var(--color-card);
+}
+.pane-header .path {
+  margin-left: auto; font-weight: 400;
+  text-transform: none; letter-spacing: 0;
+  color: var(--color-secondary);
+}
+.editor-area {
+  flex: 1;
+  width: 100%;
+  border: none;
+  resize: none;
+  padding: var(--space-lg);
+  background: transparent;
+  color: var(--color-foreground);
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 13.5px;
+  line-height: 1.7;
+}
+.editor-area:focus { outline: none; }
+.pane.hidden-pane { display: none; }
+.shell.editor-only { grid-template-columns: 260px 1fr 0; }
+.shell.preview-only { grid-template-columns: 260px 0 1fr; }
+.shell.editor-only .pane-preview,
+.shell.preview-only .pane-editor { display: none; }
+
+/* ===== 预览渲染 ===== */
+.preview-area { flex: 1; overflow-y: auto; padding: var(--space-lg) var(--space-xl); }
+.preview-area h1 { font-size: 26px; font-weight: 700; margin-bottom: var(--space-md); }
+.preview-area h2 { font-size: 20px; font-weight: 600; margin: var(--space-lg) 0 var(--space-sm); }
+.preview-area h3 { font-size: 16px; font-weight: 600; margin: var(--space-md) 0 var(--space-sm); }
+.preview-area p { margin-bottom: var(--space-md); color: var(--color-foreground); }
+.preview-area ul, .preview-area ol { margin: 0 0 var(--space-md) 0; padding-left: var(--space-lg); }
+.preview-area li { margin-bottom: 4px; }
+.preview-area blockquote {
+  border-left: 3px solid var(--color-accent);
+  padding: var(--space-sm) var(--space-md);
+  margin-bottom: var(--space-md);
+  color: var(--color-muted-foreground);
+  background: var(--color-muted);
+  border-radius: 0 8px 8px 0;
+}
+.preview-area code {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 13px;
+  background: var(--color-muted);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.preview-area table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: var(--space-md);
+  font-size: 13.5px;
+}
+.preview-area th, .preview-area td {
+  border: 1px solid var(--color-border);
+  padding: 8px 12px;
+  text-align: left;
+}
+.preview-area th { background: var(--color-muted); font-weight: 600; }
+.task { display: flex; align-items: flex-start; gap: var(--space-sm); margin-bottom: 4px; }
+.task input[type="checkbox"] {
+  accent-color: var(--color-accent);
+  width: 16px; height: 16px; margin-top: 3px;
+  cursor: pointer;
+}
+.task.done { color: var(--color-secondary); text-decoration: line-through; }
+
+@media (max-width: 1024px) {
+  .shell { grid-template-columns: 220px 1fr 1fr; }
+}
+@media (max-width: 768px) {
+  .shell { grid-template-columns: 1fr; grid-template-rows: 52px auto auto;
+    grid-template-areas: "topbar" "editor" "preview"; }
+  .sidebar { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="shell" id="shell">
+
+  <!-- 顶部工具条 -->
+  <header class="topbar">
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+      noter
+    </div>
+
+    <div class="tool-group" role="group" aria-label="视图切换">
+      <button class="tool-btn" id="btn-both" aria-pressed="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
+        分屏
+      </button>
+      <button class="tool-btn" id="btn-editor" aria-pressed="false">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
+        编辑
+      </button>
+      <button class="tool-btn" id="btn-preview" aria-pressed="false">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        预览
+      </button>
+    </div>
+
+    <button class="icon-btn" id="btn-sync" title="手动同步" aria-label="手动同步">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+    </button>
+
+    <div class="sync-status live" id="sync-status" role="status" aria-live="polite">
+      <span class="sync-dot" aria-hidden="true"></span>
+      <span id="sync-text">SSE 实时</span>
+    </div>
+
+    <div class="topbar-spacer"></div>
+
+    <a href="todos.html" class="tool-btn" style="text-decoration:none;border:1px solid var(--color-border);border-radius:8px;">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+      Todo
+    </a>
+
+    <button class="icon-btn" id="btn-theme" title="切换深浅色主题" aria-label="切换深浅色主题">
+      <svg id="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+    </button>
+  </header>
+
+  <!-- 左侧栏：目录树 -->
+  <aside class="sidebar" aria-label="目录树">
+    <div class="search-box">
+      <input type="search" class="search-input" placeholder="搜索标题或路径…" aria-label="搜索笔记标题或路径">
+      <div class="search-hint">支持标题、路径全文匹配</div>
+    </div>
+    <div class="sidebar-actions">
+      <button class="btn-new primary">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        新建笔记
+      </button>
+      <button class="btn-new ghost">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        目录
+      </button>
+    </div>
+
+    <nav class="tree" aria-label="笔记目录树">
+      <ul>
+        <li class="tree-node">
+          <button class="tree-row" aria-expanded="true">
+            <span class="tree-caret open" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21"/></svg></span>
+            <span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
+            工作
+            <span class="count-badge">3</span>
+          </button>
+          <ul>
+            <li class="tree-node">
+              <button class="tree-row" aria-expanded="true">
+                <span class="tree-caret open" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21"/></svg></span>
+                <span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
+                项目 A
+                <span class="count-badge">2</span>
+              </button>
+              <ul>
+                <li><button class="tree-row active"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>周计划.md</button></li>
+                <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>需求整理.md</button></li>
+              </ul>
+            </li>
+            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>会议记录.md</button></li>
+          </ul>
+        </li>
+
+        <li class="tree-node">
+          <button class="tree-row" aria-expanded="true">
+            <span class="tree-caret open" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21"/></svg></span>
+            <span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
+            生活
+            <span class="count-badge">2</span>
+          </button>
+          <ul>
+            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>购物清单.md</button></li>
+            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>读书笔记.md</button></li>
+          </ul>
+        </li>
+
+        <li class="tree-node trash collapsed">
+          <button class="tree-row" aria-expanded="false">
+            <span class="tree-caret" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21"/></svg></span>
+            <span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></span>
+            回收站
+            <span class="count-badge">2</span>
+          </button>
+          <ul>
+            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>旧草稿.md</button></li>
+            <li><button class="tree-row"><span class="tree-caret hidden"></span><span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>废弃方案.md</button></li>
+          </ul>
+        </li>
+      </ul>
+    </nav>
+  </aside>
+
+  <!-- 中间：Markdown 编辑区 -->
+  <section class="pane pane-editor" aria-label="Markdown 编辑区">
+    <div class="pane-header">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
+      编辑
+      <span class="path">工作 / 项目 A / 周计划.md</span>
+    </div>
+    <textarea class="editor-area" id="editor" spellcheck="false" aria-label="Markdown 源码"># 周计划
+
+> 本周目标：完成 noter 原型评审
+
+## 重点任务
+
+- [ ] 完成 Markdown 编辑器分屏布局
+- [x] 确定设计系统配色（暖墨 + 琥珀点缀）
+- [ ] 实现 SSE 实时同步状态指示
+- [ ] 回收站支持恢复与彻底删除
+
+## 时间安排
+
+| 事项 | 周一 | 周三 | 周五 |
+|------|------|------|------|
+| 原型评审 | ✅ | | |
+| 接口联调 | | ✅ | |
+| 提测 | | | ✅ |
+
+## 备注
+
+相关聚合视图见 **Todo 页面**，代码片段 `const x = 1` 仅作演示。</textarea>
+  </section>
+
+  <!-- 右侧：预览 -->
+  <section class="pane pane-preview" aria-label="预览区">
+    <div class="pane-header">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+      预览
+      <span class="path">实时渲染</span>
+    </div>
+    <div class="preview-area">
+      <h1>周计划</h1>
+      <blockquote>本周目标：完成 noter 原型评审</blockquote>
+      <h2>重点任务</h2>
+      <div class="task"><input type="checkbox" aria-label="完成 Markdown 编辑器分屏布局"><span>完成 Markdown 编辑器分屏布局</span></div>
+      <div class="task done"><input type="checkbox" checked aria-label="确定设计系统配色"><span>确定设计系统配色（暖墨 + 琥珀点缀）</span></div>
+      <div class="task"><input type="checkbox" aria-label="实现 SSE 实时同步状态指示"><span>实现 SSE 实时同步状态指示</span></div>
+      <div class="task"><input type="checkbox" aria-label="回收站支持恢复与彻底删除"><span>回收站支持恢复与彻底删除</span></div>
+      <h2>时间安排</h2>
+      <table>
+        <thead><tr><th>事项</th><th>周一</th><th>周三</th><th>周五</th></tr></thead>
+        <tbody>
+          <tr><td>原型评审</td><td>✅</td><td></td><td></td></tr>
+          <tr><td>接口联调</td><td></td><td>✅</td><td></td></tr>
+          <tr><td>提测</td><td></td><td></td><td>✅</td></tr>
+        </tbody>
+      </table>
+      <h2>备注</h2>
+      <p>相关聚合视图见 <strong>Todo 页面</strong>，代码片段 <code>const x = 1</code> 仅作演示。</p>
+    </div>
+  </section>
+</div>
+
+<script>
+// 深浅色切换
+const themeBtn = document.getElementById('btn-theme');
+themeBtn.addEventListener('click', () => {
+  document.documentElement.classList.toggle('dark');
+  themeBtn.setAttribute('aria-label',
+    document.documentElement.classList.contains('dark') ? '切换到浅色主题' : '切换到深色主题');
+});
+
+// 分屏切换
+const shell = document.getElementById('shell');
+const modes = {
+  'btn-both':   { cls: '', both: true },
+  'btn-editor': { cls: 'editor-only', both: false },
+  'btn-preview':{ cls: 'preview-only', both: false },
+};
+for (const [id, m] of Object.entries(modes)) {
+  document.getElementById(id).addEventListener('click', () => {
+    shell.className = 'shell ' + m.cls;
+    for (const [id2] of Object.entries(modes)) {
+      document.getElementById(id2).setAttribute('aria-pressed', String(id2 === id));
+    }
+  });
+}
+
+// 目录树折叠 + 选中
+document.querySelectorAll('.tree-node > .tree-row').forEach(row => {
+  row.addEventListener('click', () => {
+    const node = row.parentElement;
+    const caret = row.querySelector('.tree-caret');
+    const open = node.classList.toggle('collapsed');
+    caret.classList.toggle('open', !open);
+    row.setAttribute('aria-expanded', String(!open));
+  });
+});
+// 叶子选中（单选高亮，不含折叠行）
+document.querySelectorAll('.tree .tree-row:not(.tree-node > .tree-row)').forEach(row => {
+  row.addEventListener('click', () => {
+    document.querySelectorAll('.tree-row.active').forEach(r => r.classList.remove('active'));
+    row.classList.add('active');
+  });
+});
+
+// 同步状态循环演示：已同步 → 同步中 → SSE 实时
+const statusEl = document.getElementById('sync-status');
+const statusText = document.getElementById('sync-text');
+const states = [
+  { cls: '', text: '已同步' },
+  { cls: 'syncing', text: '同步中…' },
+  { cls: 'live', text: 'SSE 实时' },
+];
+let si = 2;
+setInterval(() => {
+  si = (si + 1) % states.length;
+  statusEl.className = 'sync-status ' + states[si].cls;
+  statusText.textContent = states[si].text;
+}, 3000);
+
+// 手动同步按钮触发"同步中"
+document.getElementById('btn-sync').addEventListener('click', () => {
+  si = 1;
+  statusEl.className = 'sync-status syncing';
+  statusText.textContent = '同步中…';
+  setTimeout(() => {
+    si = 0;
+    statusEl.className = 'sync-status';
+    statusText.textContent = '已同步';
+  }, 1500);
+});
+
+// 编辑区任务语法实时同步预览复选框（演示级）
+document.querySelectorAll('.preview-area .task input').forEach(cb => {
+  cb.addEventListener('change', () => cb.parentElement.classList.toggle('done', cb.checked));
+});
+</script>
+</body>
+</html>

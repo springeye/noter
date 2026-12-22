@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>noter — Todo 聚合视图</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+
+:root {
+  --color-primary: #78716C;
+  --color-on-primary: #FFFFFF;
+  --color-accent: #D97706;
+  --color-on-accent: #000000;
+  --color-background: #FFFBEB;
+  --color-foreground: #0F172A;
+  --color-card: #FFFFFF;
+  --color-muted: #F6F6F6;
+  --color-muted-foreground: #475569;
+  --color-border: #EEEDED;
+  --color-destructive: #DC2626;
+  --color-ring: #78716C;
+  --space-xs: 4px; --space-sm: 8px; --space-md: 16px; --space-lg: 24px; --space-xl: 32px;
+  --shadow-sm: 0 1px 2px rgba(0,0,0,0.05);
+  --shadow-md: 0 4px 6px rgba(0,0,0,0.1);
+}
+html.dark {
+  --color-primary: #A8A29E;
+  --color-on-primary: #0F172A;
+  --color-accent: #F59E0B;
+  --color-on-accent: #0F172A;
+  --color-background: #1C1917;
+  --color-foreground: #F5F5F4;
+  --color-card: #292524;
+  --color-muted: #292524;
+  --color-muted-foreground: #A8A29E;
+  --color-border: #44403C;
+  --color-ring: #A8A29E;
+  --shadow-sm: 0 1px 2px rgba(0,0,0,0.4);
+  --shadow-md: 0 4px 6px rgba(0,0,0,0.4);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: 'Inter', system-ui, sans-serif;
+  background: var(--color-background);
+  color: var(--color-foreground);
+  font-size: 14px;
+  line-height: 1.5;
+  min-height: 100vh;
+}
+button, input { font-family: inherit; font-size: inherit; }
+button { cursor: pointer; transition: all 200ms ease; }
+a { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--color-ring); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+
+.topbar {
+  display: flex; align-items: center; gap: var(--space-md);
+  padding: 0 var(--space-lg);
+  height: 52px;
+  background: var(--color-card);
+  border-bottom: 1px solid var(--color-border);
+}
+.brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: var(--space-sm); }
+.brand svg { color: var(--color-accent); }
+.topbar-spacer { flex: 1; }
+.topbar-link {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  color: var(--color-muted-foreground);
+  text-decoration: none;
+  transition: all 200ms ease;
+}
+.topbar-link:hover { background: var(--color-muted); color: var(--color-foreground); }
+.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 34px; height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-muted-foreground);
+}
+.icon-btn:hover { background: var(--color-muted); color: var(--color-foreground); }
+
+.page {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: var(--space-xl) var(--space-md) var(--space-2xl, 48px);
+}
+.page-header { margin-bottom: var(--space-lg); }
+.page-header h1 {
+  font-size: 22px; font-weight: 700;
+  display: flex; align-items: center; gap: var(--space-sm);
+}
+.page-header h1 svg { color: var(--color-accent); }
+.page-header p { color: var(--color-muted-foreground); margin-top: 4px; }
+
+.filter-bar {
+  display: flex; align-items: center; gap: var(--space-sm);
+  margin-bottom: var(--space-lg);
+}
+.filter-group { display: flex; border: 1px solid var(--color-border); border-radius: 8px; overflow: hidden; background: var(--color-card); }
+.filter-btn {
+  padding: 8px 16px;
+  border: none; background: transparent;
+  color: var(--color-muted-foreground);
+}
+.filter-btn:hover { background: var(--color-muted); color: var(--color-foreground); }
+.filter-btn[aria-pressed="true"] { background: var(--color-primary); color: var(--color-on-primary); font-weight: 600; }
+.filter-count { margin-left: auto; font-size: 13px; color: var(--color-muted-foreground); }
+
+.group {
+  background: var(--color-card);
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  margin-bottom: var(--space-md);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+}
+.group-header {
+  display: flex; align-items: center; gap: var(--space-sm);
+  padding: var(--space-sm) var(--space-md);
+  background: var(--color-muted);
+  border-bottom: 1px solid var(--color-border);
+  font-size: 13px;
+}
+.group-header svg { color: var(--color-secondary); flex-shrink: 0; }
+.group-header .path { color: var(--color-muted-foreground); font-family: ui-monospace, Consolas, monospace; }
+.group-header .badge {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--color-muted-foreground);
+  background: var(--color-card);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
+.todo-row {
+  display: flex; align-items: flex-start; gap: var(--space-sm);
+  padding: 10px var(--space-md);
+  border-bottom: 1px solid var(--color-border);
+  transition: background 200ms ease;
+}
+.todo-row:last-child { border-bottom: none; }
+.todo-row:hover { background: var(--color-muted); }
+.todo-row input[type="checkbox"] {
+  accent-color: var(--color-accent);
+  width: 16px; height: 16px; margin-top: 3px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.todo-text { transition: color 200ms ease; }
+.todo-row.done .todo-text { color: var(--color-secondary); text-decoration: line-through; }
+.todo-src {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--color-secondary);
+  white-space: nowrap;
+  display: flex; align-items: center; gap: 4px;
+  flex-shrink: 0;
+}
+
+.empty {
+  text-align: center;
+  padding: var(--space-xl);
+  color: var(--color-muted-foreground);
+  display: none;
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+    noter
+  </div>
+  <div class="topbar-spacer"></div>
+  <a href="workspace.html" class="topbar-link">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+    工作区
+  </a>
+  <button class="icon-btn" id="btn-theme" title="切换深浅色主题" aria-label="切换深浅色主题">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+  </button>
+</header>
+
+<main class="page">
+  <div class="page-header">
+    <h1>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+      全库 Todo
+    </h1>
+    <p>汇总所有笔记中的任务项，按来源文件分组</p>
+  </div>
+
+  <div class="filter-bar" role="group" aria-label="任务筛选">
+    <div class="filter-group">
+      <button class="filter-btn" data-filter="all" aria-pressed="true">全部</button>
+      <button class="filter-btn" data-filter="open" aria-pressed="false">未完成</button>
+      <button class="filter-btn" data-filter="done" aria-pressed="false">已完成</button>
+    </div>
+    <span class="filter-count" id="filter-count" role="status" aria-live="polite"></span>
+  </div>
+
+  <div id="groups">
+
+    <section class="group" data-file="工作/项目A/周计划.md">
+      <div class="group-header">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+        <span class="path">工作 / 项目A / 周计划.md</span>
+        <span class="badge" data-badge></span>
+      </div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="完成 Markdown 编辑器分屏布局"><span class="todo-text">完成 Markdown 编辑器分屏布局</span><span class="todo-src">L5</span></div>
+      <div class="todo-row" data-state="done"><input type="checkbox" checked aria-label="确定设计系统配色"><span class="todo-text">确定设计系统配色（暖墨 + 琥珀点缀）</span><span class="todo-src">L6</span></div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="实现 SSE 实时同步状态指示"><span class="todo-text">实现 SSE 实时同步状态指示</span><span class="todo-src">L7</span></div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="回收站支持恢复与彻底删除"><span class="todo-text">回收站支持恢复与彻底删除</span><span class="todo-src">L8</span></div>
+    </section>
+
+    <section class="group" data-file="工作/项目A/需求整理.md">
+      <div class="group-header">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+        <span class="path">工作 / 项目A / 需求整理.md</span>
+        <span class="badge" data-badge></span>
+      </div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="梳理多级目录树数据结构"><span class="todo-text">梳理多级目录树数据结构</span><span class="todo-src">L12</span></div>
+      <div class="todo-row" data-state="done"><input type="checkbox" checked aria-label="确认登录页自部署服务器字段"><span class="todo-text">确认登录页自部署服务器字段</span><span class="todo-src">L13</span></div>
+    </section>
+
+    <section class="group" data-file="生活/购物清单.md">
+      <div class="group-header">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+        <span class="path">生活 / 购物清单.md</span>
+        <span class="badge" data-badge></span>
+      </div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="采购周末食材"><span class="todo-text">采购周末食材</span><span class="todo-src">L3</span></div>
+      <div class="todo-row" data-state="open"><input type="checkbox" aria-label="更换台灯灯泡"><span class="todo-text">更换台灯灯泡</span><span class="todo-src">L4</span></div>
+    </section>
+
+    <section class="group" data-file="生活/读书笔记.md">
+      <div class="group-header">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+        <span class="path">生活 / 读书笔记.md</span>
+        <span class="badge" data-badge></span>
+      </div>
+      <div class="todo-row" data-state="done"><input type="checkbox" checked aria-label="读完《卡片笔记写作法》第 3 章"><span class="todo-text">读完《卡片笔记写作法》第 3 章</span><span class="todo-src">L8</span></div>
+    </section>
+
+  </div>
+
+  <div class="empty" id="empty">
+    当前筛选条件下没有任务。
+  </div>
+</main>
+
+<script>
+// 深浅色切换
+document.getElementById('btn-theme').addEventListener('click', () => {
+  document.documentElement.classList.toggle('dark');
+});
+
+// 复选框切换状态
+document.querySelectorAll('.todo-row input[type="checkbox"]').forEach(cb => {
+  cb.addEventListener('change', () => {
+    const row = cb.closest('.todo-row');
+    row.dataset.state = cb.checked ? 'done' : 'open';
+    updateCounts();
+  });
+});
+
+// 筛选
+let currentFilter = 'all';
+document.querySelectorAll('.filter-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    currentFilter = btn.dataset.filter;
+    document.querySelectorAll('.filter-btn').forEach(b =>
+      b.setAttribute('aria-pressed', String(b === btn)));
+    applyFilter();
+  });
+});
+
+function applyFilter() {
+  document.querySelectorAll('.group').forEach(group => {
+    let visible = 0;
+    group.querySelectorAll('.todo-row').forEach(row => {
+      const show = currentFilter === 'all' || row.dataset.state === currentFilter;
+      row.style.display = show ? '' : 'none';
+      if (show) visible++;
+    });
+    group.style.display = visible ? '' : 'none';
+  });
+  updateCounts();
+}
+
+function updateCounts() {
+  let total = 0, open = 0;
+  document.querySelectorAll('.todo-row').forEach(row => {
+    total++;
+    if (row.dataset.state === 'open') open++;
+  });
+  document.getElementById('filter-count').textContent =
+    '共 ' + total + ' 项 · 未完成 ' + open + ' 项';
+  // 每组徽标：未完成/总数
+  document.querySelectorAll('.group').forEach(group => {
+    const rows = group.querySelectorAll('.todo-row');
+    const gOpen = Array.from(rows).filter(r => r.dataset.state === 'open').length;
+    group.querySelector('[data-badge]').textContent = gOpen + ' / ' + rows.length + ' 未完成';
+  });
+  document.getElementById('empty').style.display =
+    total === 0 || document.querySelectorAll('.group [style*="display: \'\'"]').length === 0
+      ? '' : 'none';
+}
+
+applyFilter();
+</script>
+</body>
+</html>

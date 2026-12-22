@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/app",
+    "crates/storage",
+    "crates/sync-engine",
+    "crates/server",
+]
+# Keep the rune checkout (and its own workspace) out of ours, or cargo's
+# workspace inference would treat crates under .verify/ as our members and
+# resolve their `*.workspace = true` inheritance against OUR root manifest.
+exclude = [".verify"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Rune UI framework. Local path to the shallow clone in .verify/rune so the
+# skeleton builds offline and API drift is pinned to the verified commit
+# (02cee232). Switch to a git dependency once a stable rune release exists.
+rune = { path = ".verify/rune/crates/rune", default-features = true }
+wasm-bindgen = "0.2.129"
+blake3 = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+thiserror = "2"
+
+[profile.dev]
+codegen-units = 16
+
+[profile.release]
+codegen-units = 16
