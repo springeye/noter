@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Library crates + server integration tests. None of these depend on the
+  # rune UI (which is a local .verify/ path dependency and unavailable in CI).
+  server-libs:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # #[sqlx::test] creates per-test databases against this instance.
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test library crates + server (with PostgreSQL)
+        run: cargo test -p noter-storage -p noter-sync-engine -p noter-markdown -p noter-sync-client -p noter-ai -p noter-sync-executor -p noter-server
+
+  # Experimental: app check. rune is pinned to a local .verify/ clone
+  # (commit 02cee232); CI reproduces it by a shallow clone, but upstream
+  # rune may move/break at any time, so failures here do not block CI.
+  app-check-experimental:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Clone rune into .verify/ (pinned)
+        run: |
+          git init .verify
+          git -C .verify remote add origin https://github.com/anomalyco/rune.git
+          git -C .verify fetch --depth 1 origin 02cee232
+          git -C .verify checkout FETCH_HEAD
+      - name: Check app crate
+        run: cargo check -p noter-app
