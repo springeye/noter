@@ -1156,7 +1156,9 @@ name = "noter-app"
 version = "0.1.0"
 dependencies = [
  "noter-markdown",
+ "noter-storage",
  "rune",
+ "tokio",
  "wasm-bindgen",
 ]
 
@@ -1187,6 +1189,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tower",
+ "tower-http",
 ]
 
 [[package]]
@@ -1219,6 +1222,22 @@ name = "noter-sync-engine"
 version = "0.1.0"
 dependencies = [
  "blake3",
+]
+
+[[package]]
+name = "noter-sync-executor"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "noter-storage",
+ "noter-sync-client",
+ "noter-sync-engine",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "wiremock",
 ]
 
 [[package]]
