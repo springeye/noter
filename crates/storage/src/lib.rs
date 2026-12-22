@@ -4,15 +4,24 @@
 //! the filesystem directly, so the same code runs on desktop (local disk),
 //! in tests (memory) and on the web (IndexedDB, future).
 
-#![forbid(unsafe_code)]
+// The web backend needs `unsafe impl Send/Sync` (sound on the
+// single-threaded wasm target), so forbid only applies to desktop targets.
+#![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
 
 use async_trait::async_trait;
 
 pub mod disk;
 pub mod memory;
+pub mod path;
 
 pub use disk::DiskBackend;
 pub use memory::MemoryBackend;
+
+/// IndexedDB backend, available on the web target only.
+#[cfg(target_arch = "wasm32")]
+pub mod idb;
+#[cfg(target_arch = "wasm32")]
+pub use idb::IndexedDbBackend;
 
 /// Metadata for a single file entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,5 +66,10 @@ pub trait StorageBackend: Send + Sync {
     async fn stat(&self, path: &str) -> StorageResult<FileStat>;
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+
+/// IndexedDB integration tests — require a browser via wasm-bindgen-test;
+/// never run in the desktop test round.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod idb_tests;

@@ -8,7 +8,38 @@ license.workspace = true
 
 async-trait = { workspace = true }
 thiserror = { workspace = true }
+
+# Desktop: full tokio (spawn_blocking etc.). Not available on wasm32, where
+# tokio "full" would drag in mio/net and fail to compile.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true }
+
+# (only what disk.rs's spawn_blocking call sites need to compile; the disk
+# backend is never used on the web target) merged into the section above.
+
+# Web target only: IndexedDB backend + wasm-safe tokio. Desktop builds gain
+# no new dependency.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", default-features = false, features = ["rt"] }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "IdbFactory",
+    "IdbDatabase",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "IdbCursorWithValue",
+    "Event",
+    "EventTarget",
+] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

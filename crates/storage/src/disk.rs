@@ -22,10 +22,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
+use crate::path::{self, TRASH_DIR};
 use crate::{FileStat, StorageBackend, StorageError, StorageResult};
-
-/// Trash directory name inside the root.
-const TRASH_DIR: &str = ".trash";
 
 /// A storage backend backed by a local directory.
 pub struct DiskBackend {
@@ -41,27 +39,10 @@ impl DiskBackend {
         Ok(Self { root })
     }
 
-    /// Normalize a virtual path: reject absolute paths, `..` escapes and
-    /// empty segments, returning the path relative to the root with `/`
-    /// separators. Returns the cleaned component list.
+    /// Normalize a virtual path: see [`crate::path::normalize`] — the rules
+    /// are shared with the web (IndexedDB) backend.
     fn normalize(path: &str) -> StorageResult<String> {
-        if path.starts_with('/') || path.starts_with('\\') || Path::new(path).is_absolute() {
-            return Err(StorageError::NotFound(path.to_string()));
-        }
-        let mut parts: Vec<&str> = Vec::new();
-        for seg in path.split(['/', '\\']) {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    parts.pop().ok_or_else(|| StorageError::NotFound(path.to_string()))?;
-                }
-                _ => parts.push(seg),
-            }
-        }
-        if parts.is_empty() {
-            return Err(StorageError::NotFound(path.to_string()));
-        }
-        Ok(parts.join("/"))
+        path::normalize(path)
     }
 
     /// Resolve a virtual path to an on-disk path, refusing anything that does
@@ -69,7 +50,7 @@ impl DiskBackend {
     fn resolve(&self, virtual_path: &str) -> StorageResult<PathBuf> {
         let clean = Self::normalize(virtual_path)?;
         // The trash area is only reachable through the dedicated methods.
-        if clean == TRASH_DIR || clean.starts_with(&format!("{TRASH_DIR}/")) {
+        if path::is_trash(&clean) {
             return Err(StorageError::NotFound(virtual_path.to_string()));
         }
         let full = self.root.join(clean.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -356,7 +337,7 @@ impl StorageBackend for DiskBackend {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use tempfile::TempDir;
