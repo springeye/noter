@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 
-use noter_markdown::{Block, Document, Inline, ListItem};
+use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_task_at_line};
 
 use rune::tok::{self, radius, type_};
 use rune::{
@@ -81,15 +81,109 @@ noter 三栏主界面的阶段性计划。
 更多背景见 `docs/design.md`。
 ";
 
+/// Filter applied to the aggregated todo view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskFilter {
+    All,
+    Open,
+    Done,
+}
+
+impl TaskFilter {
+    fn label(self) -> &'static str {
+        match self {
+            TaskFilter::All => "全部",
+            TaskFilter::Open => "未完成",
+            TaskFilter::Done => "已完成",
+        }
+    }
+}
+
+/// One demo note contributing tasks to the aggregated todo view.
+struct NoteDoc {
+    path: &'static str,
+    text: String,
+}
+
+const TODO_NOTES: &[&str] = &[
+    // "工作笔记/项目计划.md" — same content as SAMPLE_MD (kept as separate copy
+    // so toggling in the todo view never shifts the editor demo).
+    "# 项目计划
+
+noter 三栏主界面的阶段性计划。
+
+## 待办
+
+- [x] 搭建应用壳（Rune） #infra
+- [x] 目录树静态节点 #ui
+- [ ] 编辑器接入同步引擎 #sync
+- [ ] 预览富排版 #ui
+
+> 阶段产物，样式先内联，后续接入 design-system token。
+",
+    "# 会议记录
+
+周会对齐结论与后续行动。
+
+## 行动项
+
+- [ ] 整理同步冲突策略说明 #sync
+- [x] 确定 M1 范围（三栏 + Todo） #plan
+- [ ] 邀请评审预览排版效果 #ui
+
+散会。
+",
+    "# 随想
+
+碎片想法，待整理。
+
+- [ ] 把 #tag 筛选做成点击徽标过滤 #idea #ui
+- [ ] 试试键盘快捷键 #idea
+",
+    "# 调研笔记
+
+子目录下的调研结论。
+
+## 结论
+
+- [x] Rune 布局模型验证通过 #infra #done
+- [ ] 对比 comrak 与 pulldown-cmark 性能 #idea
+",
+];
+
+fn demo_notes() -> Vec<NoteDoc> {
+    TODO_NOTES.iter().enumerate()
+        .map(|(i, md)| NoteDoc { path: NOTE_PATHS[i], text: (*md).to_string() })
+        .collect()
+}
+
+const NOTE_PATHS: &[&str] = &[
+    "工作笔记/项目计划.md",
+    "工作笔记/会议记录.md",
+    "工作笔记/随想.md",
+    "工作笔记/子目录/调研笔记.md",
+];
+
 struct State {
+    /// `None` = workspace (three-pane), `Some(_)` = aggregated todo view.
+    todo_view: bool,
     mode: Mode,
     selected: &'static str,
     editor: TextEdit,
+    notes: Vec<NoteDoc>,
+    filter: TaskFilter,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { mode: Mode::Split, selected: "n1", editor: TextEdit::new(SAMPLE_MD) }
+        Self {
+            todo_view: false,
+            mode: Mode::Split,
+            selected: "n1",
+            editor: TextEdit::new(SAMPLE_MD),
+            notes: demo_notes(),
+            filter: TaskFilter::All,
+        }
     }
 }
 
@@ -221,37 +315,152 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pt(8.0 + top).pr(8.0 + right).pb(8.0 + bottom).pl(8.0 + left)
         .gap(8.0)
         .child(top_bar(s, t, accent))
-        .child(row().w_full().grow(1.0).min_h(0.0).gap(8.0)
-            .child(el().key("sidebar").w(260.0).h_full().child(sidebar(s, t)))
-            .children(if s.mode != Mode::Preview {
-                Some(el().key("editor").grow(1.0).h_full().child(editor_pane(s, t)))
-            } else {
-                None
-            })
-            .children(if s.mode != Mode::Edit {
-                Some(el().key("preview").grow(1.0).h_full().child(preview_pane(s, t)))
-            } else {
-                None
-            }))
+        .children(if s.todo_view {
+            // Todo 聚合视图占满主区域（保留侧栏目录树）。
+            Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, t, accent)))
+        } else {
+            Some(row().key("workspace").w_full().grow(1.0).min_h(0.0).gap(8.0)
+                .child(el().key("sidebar").w(260.0).h_full().child(sidebar(s, t)))
+                .children(if s.mode != Mode::Preview {
+                    Some(el().key("editor").grow(1.0).h_full().child(editor_pane(s, t)))
+                } else {
+                    None
+                })
+                .children(if s.mode != Mode::Edit {
+                    Some(el().key("preview").grow(1.0).h_full().child(preview_pane(s, t)))
+                } else {
+                    None
+                }))
+        })
 }
 
-/// Top bar: app title, mode switcher, static sync status.
+/// Top bar: app title, mode switcher, todo entry, static sync status.
 fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
     let button = |mode: Mode, active: bool| {
         text(mode.label()).key(mode.label()).font(type_::LABEL)
             .color(if active { accent } else { t.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
             .fill(if active { t.card } else { Color::TRANSPARENT })
-            .on_press(move |st: &mut State| st.mode = mode)
+            .on_press(move |st: &mut State| { st.mode = mode; st.todo_view = false; })
     };
+    let open_count = |notes: &[NoteDoc], done: bool| {
+        notes.iter().map(|n| extract_tasks(&n.text)).flatten()
+            .filter(|task| task.checked == done).count()
+    };
+    let todo_total = open_count(&s.notes, true) + open_count(&s.notes, false);
+    let todo_done = open_count(&s.notes, true);
     row().key("topbar").w_full().h(44.0).px(12.0).gap(8.0).center_y()
         .radius(radius::MD).fill(t.card)
         .child(text("noter").key("brand").font(type_::TITLE).color(accent))
-        .child(button(Mode::Edit, s.mode == Mode::Edit))
-        .child(button(Mode::Split, s.mode == Mode::Split))
-        .child(button(Mode::Preview, s.mode == Mode::Preview))
+        .child(button(Mode::Edit, !s.todo_view && s.mode == Mode::Edit))
+        .child(button(Mode::Split, !s.todo_view && s.mode == Mode::Split))
+        .child(button(Mode::Preview, !s.todo_view && s.mode == Mode::Preview))
+        .child(text("任务").key("todos-entry").font(type_::LABEL)
+            .color(if s.todo_view { accent } else { t.text_secondary })
+            .px(10.0).py(4.0).radius(radius::SM)
+            .fill(if s.todo_view { t.card } else { Color::TRANSPARENT })
+            .on_press(|st: &mut State| st.todo_view = true))
+        .child(text(format!("{todo_done}/{todo_total}")).key("todos-badge")
+            .font(type_::SECTION).color(t.text_secondary))
         .child(el().key("spacer").grow(1.0))
         .child(text("已同步").key("sync").font(type_::LABEL).color(sync_ok()))
+}
+
+/// Aggregated todo view: tasks from every demo note, grouped by source file.
+fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
+    // One toggle closes a task; the count from the top bar is mirrored here
+    // via a per-filter tally shown in the filter row.
+    let count_done = |notes: &[NoteDoc]| {
+        notes.iter().map(|n| extract_tasks(&n.text)).flatten()
+            .filter(|task| task.checked).count()
+    };
+    let count_all = |notes: &[NoteDoc]| {
+        notes.iter().map(|n| extract_tasks(&n.text)).flatten().count()
+    };
+    let (done_total, all_total) = (count_done(&s.notes), count_all(&s.notes));
+
+    let filter_button = |f: TaskFilter, active: bool| {
+        text(f.label()).key(f.label()).font(type_::LABEL)
+            .color(if active { accent } else { t.text_secondary })
+            .px(10.0).py(4.0).radius(radius::SM)
+            .fill(if active { t.control_track } else { Color::TRANSPARENT })
+            .on_press(move |st: &mut State| st.filter = f)
+    };
+
+    let mut body = col().key("todo-body").w_full().gap(8.0);
+    let mut shown = 0usize;
+    for note in &s.notes {
+        let tasks = extract_tasks(&note.text);
+        let visible: Vec<_> = tasks.iter()
+            .filter(|task| match s.filter {
+                TaskFilter::All => true,
+                TaskFilter::Open => !task.checked,
+                TaskFilter::Done => task.checked,
+            })
+            .collect();
+        if visible.is_empty() {
+            continue;
+        }
+        shown += visible.len();
+        let done_in_note = tasks.iter().filter(|task| task.checked).count();
+        let path = note.path;
+        let mut group = col().key(format!("group-{path}")).w_full().gap(4.0);
+        group = group.child(row().key(format!("group-head-{path}")).w_full().gap(8.0).center_y()
+            .child(text(path).key(format!("group-title-{path}"))
+                .font(type_::SECTION).color(t.text))
+            .child(text(format!("{done_in_note}/{}", tasks.len()))
+                .key(format!("group-badge-{path}")).font(type_::SECTION)
+                .color(t.text_secondary)));
+        for task in visible {
+            let line = task.line;
+            let mark = if task.checked { "☑" } else { "☐" };
+            let mark_color = if task.checked { sync_ok() } else { accent };
+            let mut task_row = row().key(format!("task-{path}-{line}")).w_full()
+                .px(8.0).py(4.0).gap(8.0).center_y().radius(radius::SM)
+                .fill(Color::TRANSPARENT)
+                .on_press(move |st: &mut State| {
+                    if let Some(note) = st.notes.iter_mut().find(|n| n.path == path) {
+                        note.text = toggle_task_at_line(&note.text, line);
+                    }
+                })
+                .child(text(mark).key(format!("task-mark-{path}-{line}"))
+                    .font(type_::BODY).color(mark_color))
+                .child(text(task.text.clone()).key(format!("task-text-{path}-{line}"))
+                    .font(type_::BODY)
+                    .color(if task.checked { t.text_secondary } else { t.text }));
+            if !task.tags.is_empty() {
+                task_row = task_row.child(text(task.tags.iter()
+                        .map(|tag| format!("#{tag}")).collect::<Vec<_>>().join(" "))
+                    .key(format!("task-tags-{path}-{line}"))
+                    .font(type_::SECTION).color(t.text_secondary));
+            }
+            group = group.child(task_row);
+        }
+        body = body.child(el().key(format!("group-card-{path}")).w_full()
+            .padding(8.0).radius(radius::MD).fill(t.card).child(group));
+    }
+
+    if shown == 0 {
+        body = body.child(text(match s.filter {
+            TaskFilter::All => "所有笔记里还没有任务，在笔记里写一行 - [ ] 待办吧。",
+            TaskFilter::Open => "没有未完成任务，全部搞定 🎉",
+            TaskFilter::Done => "还没有已完成的任务。",
+        }).key("todo-empty").font(type_::BODY).color(t.text_secondary));
+    }
+
+    col().key("todo-pane").w_full().h_full().padding(8.0).gap(8.0)
+        .radius(radius::MD).fill(t.card)
+        .child(row().key("todo-head").w_full().gap(8.0).center_y()
+            .child(text("任务").key("todo-title").font(type_::SECTION)
+                .color(t.text_secondary))
+            .child(text(format!("{done_total}/{all_total}")).key("todo-total-badge")
+                .font(type_::SECTION).color(t.text_secondary))
+            .child(filter_button(TaskFilter::All, s.filter == TaskFilter::All))
+            .child(filter_button(TaskFilter::Open, s.filter == TaskFilter::Open))
+            .child(filter_button(TaskFilter::Done, s.filter == TaskFilter::Done)))
+        .child(el().key("todo-scroll").w_full().grow(1.0).min_h(0.0)
+            .radius(radius::SM).fill(t.control_track).padding(8.0)
+            .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
 /// Left pane: static two-level note tree plus collapsed `.trash`; click selects.
