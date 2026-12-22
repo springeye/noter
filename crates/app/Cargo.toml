@@ -16,9 +16,10 @@ path = "src/main.rs"
 rune = { workspace = true }
 noter-markdown = { path = "../markdown" }
 
-# Desktop-only: local-disk persistence + real sync chain + AI + plugin stack
-# (wasm keeps the static demo path and never links these).
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Desktop-only: local-disk persistence + real sync chain + AI + plugin stack.
+# Both wasm and Android keep the static demo path and never link these;
+# `desktop` is the build-script cfg alias for the same predicate.
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
 noter-storage = { path = "../storage" }
 noter-sync-client = { path = "../sync-client" }
 noter-sync-executor = { path = "../sync-executor" }
@@ -37,7 +38,7 @@ serde_json = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 base64 = { workspace = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dev-dependencies]
 # Local HTTP mock for the network.fetch proxy tests.
 wiremock = "0.6"
 

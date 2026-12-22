@@ -13,9 +13,9 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 mod ai;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 mod plugins;
 mod theme;
 mod wysiwyg;
@@ -29,19 +29,19 @@ use rune::{
 };
 use crate::theme::TokenTable;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 use std::sync::{Arc, Mutex};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 use futures_util::StreamExt as _;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 use noter_storage::StorageBackend;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 use noter_sync_client::SyncClient;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 use noter_sync_executor::{SyncExecutor, SyncReport};
 
 /// Which panes are visible: editor only / editor + preview / preview only.
@@ -258,7 +258,7 @@ fn demo_notes() -> Vec<NoteDoc> {
 }
 
 /// Sample notes seeded into a fresh (empty) note home on desktop.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(desktop), allow(dead_code))]
 const WELCOME_MD: &str = "# Welcome
 
 This is noter's local note library; all files live in the notes directory.
@@ -267,7 +267,7 @@ This is noter's local note library; all files live in the notes directory.
 - Click any note in the tree on the left to open it
 ";
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(desktop), allow(dead_code))]
 const TASKS_MD: &str = "# Todo Examples
 
 The tasks view aggregates the - [ ] todos from every note.
@@ -288,45 +288,45 @@ struct State {
     tree: Vec<TreeRow>,
     filter: TaskFilter,
     /// Trash section expanded? (wasm demo keeps it collapsed: no backend.)
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(desktop), allow(dead_code))]
     trash_open: bool,
     /// Cached soft-deleted paths while the trash section is expanded.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(desktop), allow(dead_code))]
     trash_items: Vec<String>,
     /// Two-step confirm state for "Empty trash": first press arms it.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(desktop), allow(dead_code))]
     trash_confirm_empty: bool,
     /// Desktop: shared debounced-save core (`None` on wasm / demo fallback).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     save: Option<Arc<Mutex<SaveCore>>>,
     /// Desktop: sync wiring (client + background threads + shared UI state).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     sync: Option<Arc<SyncHandles>>,
     /// Desktop: connection panel visibility.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     sync_panel: bool,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     sync_server: TextEdit,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     sync_email: TextEdit,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     sync_pass: TextEdit,
     /// Settings page visibility (fills the main area).
     settings_open: bool,
     /// Desktop AI chat panel (M1: desktop only; wasm keeps the demo).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     ai: crate::ai::AiPanel,
     /// Desktop plugin registry (M2: wasmtime host, shared with the
     /// sync/save event hooks).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     plugins: crate::plugins::SharedPlugins,
     /// Desktop: top-bar "Plugins" dropdown visibility.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     plugins_menu_open: bool,
     /// Desktop: current toast text + the instant it was shown.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     toast_text: Option<String>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     toast_at: Option<Instant>,
     /// User preferences (json file on desktop, defaults on wasm).
     theme_packs: Vec<crate::theme::ThemePack>,
@@ -335,8 +335,8 @@ struct State {
     ai_base_edit: TextEdit,
     ai_model_edit: TextEdit,
     ai_key_edit: TextEdit,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[cfg(target_arch = "wasm32")]
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    #[cfg(not(desktop))]
     save: (),
 }
 
@@ -344,15 +344,15 @@ struct State {
 // Desktop persistence: load + debounced write-back through DiskBackend.
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 const DEBOUNCE: Duration = Duration::from_millis(800);
 
 /// Default sync server root pre-filled in the connection panel.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 const DEFAULT_SERVER: &str = "http://127.0.0.1:18080";
 
 /// One pending (not yet flushed) note write.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 struct Pending {
     path: String,
     text: String,
@@ -364,7 +364,7 @@ struct Pending {
 /// `on_edit` lens is a getter and may run before an edit lands, so the
 /// revision diff — checked in the lens and again every view build — captures
 /// the real trailing content ~800 ms after typing stops).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 struct SaveCore {
     backend: Arc<noter_storage::DiskBackend>,
     rt: Arc<tokio::runtime::Runtime>,
@@ -384,7 +384,7 @@ struct SaveCore {
     debounce: Duration,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 impl SaveCore {
     /// Diff the editor revision and snapshot a pending write when it moved.
     /// Called from the `on_edit` lens and from every view build.
@@ -410,7 +410,7 @@ impl SaveCore {
 }
 
 /// `NOTER_HOME` if set (non-empty), else `./notes` beside the executable.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn noter_home() -> std::path::PathBuf {
     if let Ok(home) = std::env::var("NOTER_HOME") {
         if !home.trim().is_empty() {
@@ -426,7 +426,7 @@ fn noter_home() -> std::path::PathBuf {
 }
 
 /// Spawn the writer thread: flush a pending note ~800 ms after its last edit.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn spawn_writer(core: &Arc<Mutex<SaveCore>>) {
     let core = Arc::clone(core);
     std::thread::spawn(move || loop {
@@ -467,7 +467,7 @@ fn spawn_writer(core: &Arc<Mutex<SaveCore>>) {
 /// - report present       → counts + completion time
 /// - logged in, no report → "email (click to sync)"
 /// - otherwise            → "Sync" (opens the connection panel)
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 #[derive(Clone, Default)]
 struct SyncUi {
     /// Logged-in email; `None` until the first successful login.
@@ -489,7 +489,7 @@ struct SyncUi {
 /// Handles shared between the UI closures and the sync/SSE background
 /// threads. `rt` is a dedicated tokio runtime for all sync-side IO so it
 /// never contends with the writer thread's debounce runtime.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 struct SyncHandles {
     core: Arc<Mutex<SaveCore>>,
     ui: Arc<Mutex<SyncUi>>,
@@ -505,13 +505,13 @@ struct SyncHandles {
 }
 
 /// Clock string (UTC+8) for the sync completion time, avoiding a chrono dep.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn fmt_clock(unix: u64) -> String {
     let (h, m, s) = ((unix / 3600 + 8) % 24, (unix / 60) % 60, unix % 60);
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -527,7 +527,7 @@ fn unix_now() -> u64 {
 /// new edits typed during the round land afterwards (debounce already
 /// elapsed). Re-entrancy: manual triggers and SSE `changed` events share the
 /// `sync_busy` gate — a round already in flight swallows extra triggers.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn run_sync(h: &SyncHandles) {
     let client = {
         let mut core = match h.core.lock() {
@@ -610,7 +610,7 @@ fn run_sync(h: &SyncHandles) {
 /// simple loop (2 s pause between attempts, including after a dropped
 /// connection). One thread for the app's lifetime; it no-ops while logged
 /// out.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn spawn_sse_watcher(h: &Arc<SyncHandles>) {
     let h = Arc::clone(h);
     std::thread::spawn(move || loop {
@@ -651,7 +651,7 @@ fn spawn_sse_watcher(h: &Arc<SyncHandles>) {
 }
 
 /// Which action a press on the sync area asks for.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 #[derive(Clone, Copy)]
 enum SyncPress {
     TogglePanel,
@@ -669,8 +669,8 @@ enum SyncPress {
 /// theme 0/1/2 = follow system / light / dark; body & editor font 0/1/2 =
 /// small / medium / large; lang 0/1 = zh / en (placeholder); tab_width 2/4/8.
 #[derive(Clone)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(not(target_arch = "wasm32"), serde(default))]
+#[cfg_attr(desktop, derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(desktop, serde(default))]
 struct Settings {
     theme: u8,
     /// Selected theme pack name (None = built-in Light/Dark/system theme);
@@ -714,7 +714,7 @@ impl Default for Settings {
 }
 
 /// Settings file under the note home (`NOTER_HOME/.noter-settings.json`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn settings_path() -> std::path::PathBuf {
     let mut p = noter_home();
     p.push(".noter-settings.json");
@@ -723,7 +723,7 @@ fn settings_path() -> std::path::PathBuf {
 
 /// Load the settings file, falling back to defaults on any error (missing
 /// file, malformed json, bad field values).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn load_settings() -> Settings {
     std::fs::read(settings_path())
         .ok()
@@ -732,7 +732,7 @@ fn load_settings() -> Settings {
 }
 
 /// Best-effort persist; a failed write never blocks the UI.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn save_settings(s: &Settings) {
     if let Ok(json) = serde_json::to_string_pretty(s) {
         let _ = std::fs::write(settings_path(), json);
@@ -741,7 +741,7 @@ fn save_settings(s: &Settings) {
 
 /// Desktop startup: open the note home, seed two sample notes when it is
 /// empty, load every `.md` file. `None` falls back to the demo library.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn init_desktop() -> Option<State> {
     let backend = noter_storage::DiskBackend::new(noter_home()).ok()?;
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -853,7 +853,7 @@ impl State {
     /// Build the initial state: real library on desktop, demo library on wasm
     /// or when the desktop backend is unusable.
     fn init() -> State {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(desktop)]
         if let Some(state) = init_desktop() {
             return state;
         }
@@ -861,15 +861,15 @@ impl State {
         let paths: Vec<String> = notes.iter().map(|n| n.path.clone()).collect();
         let selected = notes.first().map(|n| n.path.clone());
         State {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             ai: crate::ai::AiPanel::default(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             plugins: Arc::new(Mutex::new(crate::plugins::Plugins::empty())),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             plugins_menu_open: false,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             toast_text: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             toast_at: None,
             todo_view: false,
             mode: Mode::Split,
@@ -881,20 +881,20 @@ impl State {
             trash_open: false,
             trash_items: Vec::new(),
             trash_confirm_empty: false,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             save: None,
             // Demo fallback on desktop: sync stack not wired (no disk home).
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             sync: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             sync_panel: false,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             sync_server: TextEdit::new(String::new()),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             sync_email: TextEdit::new(String::new()),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             sync_pass: TextEdit::new(String::new()),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(not(desktop))]
             save: (),
             settings_open: false,
             theme_packs: Vec::new(),
@@ -927,7 +927,7 @@ impl State {
 
     /// Snapshot the focused editor into the debounced save slot when its
     /// content revision moved. Runs from the `on_edit` lens and the view build.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn snapshot_edits(&self) {
         let Some(save) = &self.save else { return };
         if let Ok(mut core) = save.lock() {
@@ -938,7 +938,7 @@ impl State {
     /// Open a note from the tree. Prefers the in-memory cache (no file I/O on
     /// the UI thread); falls back to a backend read for uncached paths.
     fn select_note(&mut self, path: &str) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(desktop)]
         if !self.notes.iter().any(|n| n.path == path) {
             if let Some(save) = &self.save {
                 if let Ok(core) = save.lock() {
@@ -954,7 +954,7 @@ impl State {
             }
         }
         if self.notes.iter().any(|n| n.path == path) {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             if let Some(note) = self.notes.iter().find(|n| n.path == path) {
                 if let Some(save) = &self.save {
                     if let Ok(mut core) = save.lock() {
@@ -975,7 +975,7 @@ impl State {
             let text = toggle_task_at_line(&note.text.text, line);
             note.text = TextEdit::new(text);
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(desktop)]
         if let Some(save) = &self.save {
             let text = self
                 .notes
@@ -996,7 +996,7 @@ impl State {
 
     /// Reload the soft-deleted paths from the backend (only `.md` files are
     /// surfaced; other file types stay invisible this milestone).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn trash_load(&mut self) {
         let Some(save) = &self.save else { return };
         let Ok(core) = save.lock() else { return };
@@ -1006,7 +1006,7 @@ impl State {
     }
 
     /// Toggle the `.trash` section; (re)load its contents when expanding.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn trash_toggle(&mut self) {
         self.trash_open = !self.trash_open;
         self.trash_confirm_empty = false;
@@ -1018,7 +1018,7 @@ impl State {
     /// Soft-delete a note through the backend, then refresh tree, editor
     /// list and trash contents. The debounced pending write for this path
     /// is dropped so the writer thread cannot resurrect the file.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn delete_note(&mut self, path: &str) {
         let Some(save) = &self.save else { return };
         let ok = match save.lock() {
@@ -1048,7 +1048,7 @@ impl State {
 
     /// Restore a soft-deleted note to its original path, then refresh the
     /// tree and library so it can be opened again.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn restore_note(&mut self, path: String) {
         let Some(save) = &self.save else { return };
         let ok = match save.lock() {
@@ -1069,7 +1069,7 @@ impl State {
     /// first press only arms the button ("Confirm?"), the second executes.
     /// Per-item hard delete is not offered: the backend only exposes a
     /// whole-trash purge (deferred until it gains a per-path variant).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn empty_trash(&mut self) {
         if !self.trash_confirm_empty {
             self.trash_confirm_empty = true;
@@ -1102,7 +1102,7 @@ impl State {
     /// debounce wait. The trailing edit is snapshotted first, then the
     /// pending write lands on a background thread (no file I/O on the UI
     /// thread). No-op on wasm (no disk backend) and in demo fallback mode.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn flush_pending_save(&mut self) {
         // Apply any plugin writes first so a same-path pending editor write
         // does not immediately clobber the plugin's content.
@@ -1128,13 +1128,13 @@ impl State {
     }
 
     /// wasm has no disk backend: nothing pending to flush.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(desktop))]
     fn flush_pending_save(&mut self) {}
 
     // -- desktop plugin scaffolding (M2, wasmtime host) ---------------------
 
     /// Toast text still inside its 3 s display window, if any.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn toast(&self) -> Option<String> {
         let at = self.toast_at?;
         if at.elapsed() < crate::plugins::TOAST_TTL {
@@ -1146,7 +1146,7 @@ impl State {
 
     /// Execute a plugin command through its wasmtime guest and show the
     /// toast (real wasm execution lands with the wasmtime host).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn run_plugin_command(&mut self, plugin: String, title: String, id: String) {
         let cmd = noter_plugin_api::CommandDef { id, title, hotkey_hint: None };
         let msg = crate::plugins::lock_plugins(&self.plugins).run_command(&plugin, &cmd);
@@ -1164,7 +1164,7 @@ impl State {
     /// (writer debounce + SSE auto-sync gate), then persist on desktop.
     fn set_settings(&mut self, f: impl FnOnce(&mut Settings)) {
         f(&mut self.settings);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(desktop)]
         {
             if let Some(save) = &self.save {
                 if let Ok(mut core) = save.lock() {
@@ -1179,7 +1179,7 @@ impl State {
     }
 
     /// Server address shown in the sync settings section.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn server_display(&self) -> String {
         self.sync
             .as_ref()
@@ -1187,7 +1187,7 @@ impl State {
             .unwrap_or_else(|| DEFAULT_SERVER.to_string())
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(desktop))]
     fn server_display(&self) -> String {
         "Not available (wasm demo)".to_string()
     }
@@ -1203,27 +1203,27 @@ impl State {
             // Never echo the key back into the input.
             self.ai_key_edit = TextEdit::new(String::new());
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(desktop)]
         save_settings(&self.settings);
     }
 
     // -- desktop sync (all cfg'd out on wasm) ------------------------------
 
     /// Fire the plugin event hook after a successful sync round.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn plugins_sync_event(h: &SyncHandles) {
         crate::plugins::lock_plugins(&h.plugins)
             .on_event(noter_plugin_api::EventSubscription::SyncCompleted);
     }
 
     /// Snapshot of the shared sync UI state, if sync is wired up.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn sync_ui_snapshot(&self) -> Option<SyncUi> {
         self.sync.as_ref().and_then(|h| h.ui.lock().ok().map(|g| g.clone()))
     }
 
     /// Dispatch a press from the sync chip.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn sync_press(&mut self, act: SyncPress) {
         match act {
             SyncPress::TogglePanel => self.sync_panel = !self.sync_panel,
@@ -1233,7 +1233,7 @@ impl State {
     }
 
     /// Kick one sync round on a background thread (no-op while one runs).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn desktop_sync_now(&mut self) {
         let Some(h) = self.sync.clone() else { return };
         std::thread::spawn(move || run_sync(&h));
@@ -1243,7 +1243,7 @@ impl State {
     /// server, POST /api/auth/login, and on success store the client (its
     /// clones share the token) in the core, then run a first sync round.
     /// Credentials stay in memory only; nothing is persisted.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn desktop_login(&mut self) {
         let Some(h) = self.sync.clone() else { return };
         let server = {
@@ -1294,7 +1294,7 @@ impl State {
 
     /// Logout: swap in a fresh tokenless client (the SSE watcher's next
     /// connect attempt then no-ops) and clear the shared UI state.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn desktop_logout(&mut self) {
         let Some(h) = self.sync.clone() else { return };
         if let Ok(mut core) = h.core.lock() {
@@ -1315,7 +1315,7 @@ impl State {
     /// files and rebuild the tree. Open notes keep their in-memory edits
     /// (only new paths are read; existing entries are never clobbered).
     /// Fires the plugin `NoteChanged` event when new notes appeared.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn refresh_library(&mut self) {
         let Some(h) = &self.sync else { return };
         let md: Vec<String> = {
@@ -1360,7 +1360,7 @@ impl State {
     /// writer thread must not clobber the plugin write with stale editor
     /// content) and re-baseline the revision when the affected note is
     /// selected. Runs on the UI thread during the view build.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     fn drain_plugin_writes(&mut self) {
         let writes = {
             let p = crate::plugins::lock_plugins(&self.plugins);
@@ -1509,7 +1509,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Catch the trailing edit on rebuilds too: the lens may run before the
     // runtime applies the change, and Split/Preview rebuild whenever the
     // editor text they render changes.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     s.snapshot_edits();
 
     // Theme resolution: settings page theme preference — 1 force light,
@@ -1603,7 +1603,7 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
 
 /// Right end of the top bar: live sync status on desktop, static marker on
 /// wasm. Desktop chip actions: open the panel / retry / manual sync / refresh.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn sync_area(s: &State, tk: TokenTable) -> El {
     let Some(ui) = s.sync_ui_snapshot() else {
         return text("Local library").key("sync").font(type_::LABEL).color(tk.text_secondary);
@@ -1632,18 +1632,18 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
 }
 
 /// wasm keeps the old static status marker.
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(desktop))]
 fn sync_area(_s: &State, tk: TokenTable) -> El {
     text("Synced").key("sync").font(type_::LABEL).color(tk.sync_ok)
 }
 
 /// Connection panel visibility (desktop only).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn sync_panel_open(s: &State) -> bool {
     s.sync_panel
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(desktop))]
 fn sync_panel_open(_s: &State) -> bool {
     false
 }
@@ -1651,7 +1651,7 @@ fn sync_panel_open(_s: &State) -> bool {
 /// Connection panel: server / email / password fields, login (and logout)
 /// actions, the login error line and the conflict file list from the last
 /// sync. Rendered as a card row under the top bar (rune has no modal layer).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn sync_panel(s: &State, tk: TokenTable) -> El {
     let ui = s.sync_ui_snapshot().unwrap_or_default();
     let field = |key: &'static str, label: &'static str, edit: &TextEdit,
@@ -1710,7 +1710,7 @@ fn sync_panel(s: &State, tk: TokenTable) -> El {
     body
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(desktop))]
 fn sync_panel(_s: &State, _tk: TokenTable) -> El {
     el()
 }
@@ -1873,27 +1873,27 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
         settings_info_row("set-sync-interval", "Sync interval",
             "Every 5 minutes (placeholder; this milestone is manual + server-event triggered only)".to_string(), tk),
     ];
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     sync_rows.push(settings_info_row(
         "set-sync-home", "Data directory", noter_home().display().to_string(), tk));
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(desktop))]
     sync_rows.push(settings_info_row(
         "set-sync-home", "Data directory", "Desktop only".to_string(), tk));
     body = body.child(settings_section("set-sync", "Sync", sync_rows, tk));
 
     // 4. Account: current email + sign out (when signed in on desktop).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     let account = match s.sync_ui_snapshot() {
         Some(ui) => ui.email.unwrap_or_else(|| "Not signed in".to_string()),
         None => "Local library mode (sync not wired)".to_string(),
     };
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(desktop))]
     let account = "Not signed in (wasm demo has no sync)".to_string();
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    #[cfg_attr(not(desktop), allow(unused_mut))]
     let mut account_rows = vec![
         settings_info_row("set-account", "Current account", account.to_string(), tk),
     ];
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     if s.sync_ui_snapshot().is_some_and(|ui| ui.email.is_some()) {
         account_rows.push(
             text("Sign out".to_string()).key("set-logout").font(type_::LABEL)
@@ -1925,7 +1925,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
     ], tk));
 
     // 6. Plugins: discovered registry (desktop, wasmtime host); placeholder on wasm.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     {
         let p = crate::plugins::lock_plugins(&s.plugins);
         let mut plugin_rows: Vec<El> = Vec::new();
@@ -1962,7 +1962,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
             "Enable/disable is in-memory this milestone: disabled plugins' commands, panels and event hooks are skipped by the plugin host.", tk));
         body = body.child(settings_section("set-plugins", "Plugins", plugin_rows, tk));
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(desktop))]
     {
         body = body.child(settings_section("set-plugins", "Plugins", vec![
             settings_note("The plugin system is planned for M2 and not available in this version.", tk),
@@ -2132,7 +2132,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                 if is_file {
                     st.select_note(&row_key);
                 }
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(desktop)]
                 if is_trash {
                     st.trash_toggle();
                 }
@@ -2142,7 +2142,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                 .color(label_color));
         if is_trash {
             row = row.child(el().key("trash-spacer").grow(1.0));
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(desktop)]
             if s.trash_open {
                 // Two-step confirm: first press arms ("Confirm?"), second purges.
                 let (label, color) = if s.trash_confirm_empty {
@@ -2156,7 +2156,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             }
         }
         // Inline soft-delete affordance (rune has no context menus).
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(desktop)]
         if is_file {
             let del_key = item.key.clone();
             row = row.child(el().key(format!("del-spacer-{}", item.key)).grow(1.0))
@@ -2169,7 +2169,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     // Expanded trash section: one row per soft-deleted note with a restore
     // action. Single-item hard delete is not offered — DiskBackend only
     // exposes the whole-trash `purge`; per-path purging is deferred.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     if s.trash_open {
         if s.trash_items.is_empty() {
             list = list.child(text("  (trash is empty)").key("trash-empty-note")
@@ -2194,7 +2194,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     // Plugin panel slot (desktop): enabled Sidebar panels at the bottom of
     // the sidebar column, each with title, placeholder content and permission
     // badges, followed by the envelope round-trip log from event dispatches.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     {
         let p = crate::plugins::lock_plugins(&s.plugins);
         for (plugin, panel) in p.enabled_panels(noter_plugin_api::PanelSlot::Sidebar) {
@@ -2259,7 +2259,7 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
                         // Snapshot now too: this runs before the runtime applies
                         // the edit, so the revision diff picks up the previous
                         // edit's content; the view build catches the trailing one.
-                        #[cfg(not(target_arch = "wasm32"))]
+                        #[cfg(desktop)]
                         st.snapshot_edits();
                         st.editor_lens()
                     });
@@ -2289,7 +2289,7 @@ fn preview_pane(s: &State, tk: TokenTable) -> El {
 }
 
 /// Sidebar slot: the note tree, or the AI chat panel while it is open.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn side_panel(s: &State, tk: TokenTable) -> El {
     if s.ai.open {
         crate::ai::ai_panel(s, tk)
@@ -2299,23 +2299,23 @@ fn side_panel(s: &State, tk: TokenTable) -> El {
 }
 
 /// wasm keeps the static demo path: no AI panel.
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(desktop))]
 fn side_panel(s: &State, tk: TokenTable) -> El {
     sidebar(s, tk)
 }
 
 /// Top-bar AI entry: desktop delegates to the AI panel module; wasm omits it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 use crate::ai::ai_entry;
 
 /// wasm top bar has no AI entry (the panel is desktop-only this milestone).
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(desktop))]
 fn ai_entry(_s: &State, _tk: TokenTable) -> El {
     el()
 }
 
 /// Top-bar "Plugins" entry: dropdown toggle on desktop; wasm omits it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn plugins_entry(s: &State, tk: TokenTable) -> El {
     let open = s.plugins_menu_open;
     text("Plugins").key("plugins-entry").font(type_::LABEL)
@@ -2325,14 +2325,14 @@ fn plugins_entry(s: &State, tk: TokenTable) -> El {
         .on_press(|st: &mut State| st.plugins_menu_open = !st.plugins_menu_open)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(desktop))]
 fn plugins_entry(_s: &State, _tk: TokenTable) -> El {
     el()
 }
 
 /// Card row under the top bar: the Plugins command dropdown and the toast,
 /// desktop only. `None` (nothing rendered) when both are inactive.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn plugins_overlay(s: &State, tk: TokenTable) -> Option<El> {
     let toast = s.toast();
     if !s.plugins_menu_open && toast.is_none() {
@@ -2374,7 +2374,7 @@ fn plugins_overlay(s: &State, tk: TokenTable) -> Option<El> {
     Some(body)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(desktop))]
 fn plugins_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
     None
 }
@@ -2383,7 +2383,7 @@ fn plugins_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
 pub fn start() {
     #[allow(unused_mut)]
     let mut spec = AppSpec::new("noter", (1280.0, 800.0), State::init, view);
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(desktop)]
     {
         // AI answers land on the worker pool; wake + drain them here.
         spec.setup = Some(|s: &mut State, waker| crate::ai::setup_ai(s, waker));

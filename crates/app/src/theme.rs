@@ -85,7 +85,7 @@ impl TokenOverrides {
 
     /// Map a pack token name to its override slot; `None` = unknown name
     /// (the caller warns and ignores the entry).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(desktop), allow(dead_code))]
     fn slot(&mut self, name: &str) -> Option<&mut Option<Color>> {
         Some(match name {
             "background" => &mut self.background,
@@ -113,7 +113,7 @@ pub(crate) struct ThemePack {
 
 /// Accept `#rgb`, `#rrggbb`, `#rrggbbaa` (rune `hex`) and `oklch(l, c, h)`
 /// strings; anything else is invalid.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(desktop), allow(dead_code))]
 fn parse_color(raw: &str) -> Option<Color> {
     let s = raw.trim();
     if s.starts_with('#') {
@@ -130,7 +130,7 @@ fn parse_color(raw: &str) -> Option<Color> {
 /// Parse one theme-pack JSON document: `{ "name": ..., "tokens": {...} }`.
 /// Unknown token names are warned about and ignored; a value with an
 /// invalid hex/oklch format rejects the whole file (the pack is skipped).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 fn parse_pack(json: &str, source: &str) -> Result<ThemePack, String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let name = v
@@ -168,7 +168,7 @@ fn parse_pack(json: &str, source: &str) -> Result<ThemePack, String> {
 
 /// Scan `<home>/themes/*.json` at startup (sorted by file name). Files that
 /// fail to parse or contain invalid colors are skipped with a warning.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(desktop)]
 pub(crate) fn load_theme_packs(home: &std::path::Path) -> Vec<ThemePack> {
     let mut packs = Vec::new();
     let dir = home.join("themes");
