@@ -20,7 +20,8 @@ use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_ta
 
 use rune::tok::{self, radius, type_};
 use rune::{
-    AppSpec, Color, Cx, El, ScrollSpec, TextEdit, col, el, oklch, row, text, text_input,
+    AppSpec, Color, Cx, El, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text,
+    text_input,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,6 +64,68 @@ impl Mode {
             Mode::Preview => "Preview",
         }
     }
+    fn next(self) -> Mode {
+        match self {
+            Mode::Edit => Mode::Split,
+            Mode::Split => Mode::Preview,
+            Mode::Preview => Mode::Edit,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window-level keyboard shortcuts (single source of truth).
+//
+// Bound through `App::on_key_capture` (capture phase, before any focused
+// control), so they work while the editor or a text field has focus. The
+// handler only takes `Key::Command(c)` chords — produced only with the
+// platform's primary modifier (Ctrl off macOS, ⌘ on macOS) — so plain typing
+// and unmodified editing keys are never intercepted.
+// ---------------------------------------------------------------------------
+
+/// One row of the shortcut table. `label`/`action` also render the settings
+/// page's Shortcuts section; `bound` distinguishes live bindings from the
+/// ones planned but not yet wired (listed in the table for visibility).
+struct ShortcutDef {
+    label: &'static str,
+    action: &'static str,
+    bound: bool,
+}
+
+const SHORTCUTS: &[ShortcutDef] = &[
+    ShortcutDef { label: "Ctrl+S", action: "Save the current note immediately", bound: true },
+    ShortcutDef { label: "Ctrl+E", action: "Cycle Edit / Split / Preview", bound: true },
+    ShortcutDef { label: "Ctrl+T", action: "Toggle the Tasks view", bound: true },
+    ShortcutDef { label: "Ctrl+,", action: "Open the Settings page", bound: true },
+    // Deferred on purpose: no search field exists yet to focus; the
+    // path-search panel it would open is planned for a later milestone.
+    ShortcutDef { label: "Ctrl+K", action: "Focus search (deferred: no search field yet)", bound: false },
+];
+
+/// Capture-phase window shortcut dispatch. Returns true only for chords it
+/// handled, leaving every other key (all typing, arrows, plain Enter, ...)
+/// to the focused control as if the handler were absent.
+fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.is_command('s') {
+        s.flush_pending_save();
+        return true;
+    }
+    if ev.is_command('e') {
+        s.cycle_mode();
+        return true;
+    }
+    if ev.is_command('t') {
+        s.todo_view = !s.todo_view;
+        s.settings_open = false;
+        return true;
+    }
+    if ev.is_command(',') {
+        s.settings_open = !s.settings_open;
+        s.todo_view = false;
+        return true;
+    }
+    // Ctrl+K intentionally not bound yet (see SHORTCUTS).
+    false
 }
 
 /// One selectable row in the sidebar tree (built from the loaded library).
@@ -980,6 +1043,40 @@ impl State {
         self.trash_load();
     }
 
+    // -- window shortcuts ------------------------------------------------------
+
+    /// Ctrl+E: cycle Edit / Split / Preview (leaving Tasks / Settings views),
+    /// mirroring the top-bar mode buttons.
+    fn cycle_mode(&mut self) {
+        self.todo_view = false;
+        self.settings_open = false;
+        self.mode = self.mode.next();
+    }
+
+    /// Ctrl+S: flush the pending debounced write immediately, bypassing the
+    /// debounce wait. The trailing edit is snapshotted first, then the
+    /// pending write lands on a background thread (no file I/O on the UI
+    /// thread). No-op on wasm (no disk backend) and in demo fallback mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn flush_pending_save(&mut self) {
+        self.snapshot_edits();
+        let Some(save) = &self.save else { return };
+        let Ok(mut core) = save.lock() else { return };
+        let Some(p) = core.pending.take() else { return };
+        let backend = Arc::clone(&core.backend);
+        let rt = Arc::clone(&core.rt);
+        drop(core);
+        std::thread::spawn(move || {
+            if let Err(e) = rt.block_on(backend.write(&p.path, p.text.as_bytes())) {
+                eprintln!("noter: manual write {} failed: {e}", p.path);
+            }
+        });
+    }
+
+    /// wasm has no disk backend: nothing pending to flush.
+    #[cfg(target_arch = "wasm32")]
+    fn flush_pending_save(&mut self) {}
+
     // -- settings page -------------------------------------------------------
 
     /// Mutate the settings and apply the live side effects that read them
@@ -1522,7 +1619,7 @@ fn settings_opt_row(
 }
 
 /// One labeled static value row.
-fn settings_info_row(key: &'static str, label: &str, value: String, t: tok::Theme) -> El {
+fn settings_info_row(key: &str, label: &str, value: String, t: tok::Theme) -> El {
     row().key(key).w_full().gap(8.0).center_y()
         .child(text(label.to_string()).key(format!("{key}-label"))
             .font(type_::LABEL).color(t.text_secondary).w(120.0))
@@ -1661,14 +1758,23 @@ fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
         settings_note("The plugin system is planned for M2 and not available in this version.", t),
     ], t));
 
-    // 7. Shortcuts: static list (no keyboard shortcuts bound in this version).
-    body = body.child(settings_section("set-keys", "Shortcuts", vec![
-        settings_info_row("set-keys-note", "Note",
-            "No keyboard shortcuts are bound in this version; the list below is planned".to_string(), t),
-        settings_info_row("set-key-save", "Ctrl+S", "Save the current note immediately (planned)".to_string(), t),
-        settings_info_row("set-key-mode", "Ctrl+E", "Cycle Edit / Split / Preview (planned)".to_string(), t),
-        settings_info_row("set-key-settings", "Ctrl+,", "Open the settings page (planned)".to_string(), t),
-    ], t));
+    // 7. Shortcuts: generated from the central SHORTCUTS table (the same
+    // source that binds the window-level handlers in `handle_shortcut`).
+    let mut key_rows = vec![settings_info_row(
+        "set-keys-note", "Note",
+        "Window-level shortcuts; work while the editor is focused (Ctrl = the primary modifier, \u{2318} on macOS)".to_string(),
+        t),
+    ];
+    for def in SHORTCUTS {
+        let status = if def.bound { "Bound" } else { "Planned" };
+        key_rows.push(settings_info_row(
+            &format!("set-key-{}", def.label),
+            def.label,
+            format!("{} ({status})", def.action),
+            t,
+        ));
+    }
+    body = body.child(settings_section("set-keys", "Shortcuts", key_rows, t));
 
     // 8. About.
     body = body.child(settings_section("set-about", "About", vec![
@@ -1960,6 +2066,6 @@ pub fn start() {
             crate::ai::poll_ai(s, tx)
         });
     }
-    let app = rune::App::new(spec);
+    let app = rune::App::new(spec).on_key_capture(handle_shortcut);
     app.run();
 }
