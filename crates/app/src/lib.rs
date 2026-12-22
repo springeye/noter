@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 
-use comrak::nodes::AstNode;
+use noter_markdown::{Block, Document, Inline, ListItem};
 
 use rune::tok::{self, radius, type_};
 use rune::{
@@ -93,64 +93,122 @@ impl Default for State {
     }
 }
 
-/// One plain-text block produced by comrak from the editor Markdown.
-enum Block {
-    Heading(usize, String),
-    Para(String),
-    Task(bool, String),
-}
-
-/// Parse the Markdown source with comrak and flatten it to simple text blocks
-/// (headings / paragraphs / task items). Placeholder-grade rendering for the
-/// preview pane; rich layout comes later.
-fn extract_blocks(md: &str) -> Vec<Block> {
-    use comrak::nodes::NodeValue;
-    use comrak::{Arena, Options, parse_document};
-
-    let mut options = Options::default();
-    options.extension.tasklist = true;
-
-    let arena = Arena::new();
-    let root = parse_document(&arena, md, &options);
-
-    let mut blocks = Vec::new();
-    for node in root.children() {
-        match &node.data.borrow().value {
-            NodeValue::Heading(h) => {
-                blocks.push(Block::Heading(h.level as usize, inline_text(node)));
-            }
-            NodeValue::Paragraph => blocks.push(Block::Para(inline_text(node))),
-            NodeValue::TaskItem(t) => {
-                blocks.push(Block::Task(t.symbol.is_some(), inline_text(node)));
-            }
-            NodeValue::List(_) => {
-                for item in node.children() {
-                    match &item.data.borrow().value {
-                        NodeValue::TaskItem(t) => {
-                            blocks.push(Block::Task(t.symbol.is_some(), inline_text(item)));
-                        }
-                        NodeValue::Paragraph => blocks.push(Block::Para(inline_text(item))),
-                        _ => blocks.push(Block::Para(inline_text(item))),
-                    }
+/// Flatten `Inline` segments to a display string. Inline emphasis is rendered
+/// with Markdown-style markers; code spans keep backticks.
+fn inline_text(inlines: &[Inline]) -> String {
+    let mut out = String::new();
+    for i in inlines {
+        match i {
+            Inline::Text { text, bold, italic, strikethrough, code } => {
+                let (pre, post) = match (bold, italic, strikethrough) {
+                    (true, true, _) => ("***", "***"),
+                    (true, false, false) => ("**", "**"),
+                    (false, true, false) => ("*", "*"),
+                    (false, false, true) => ("~~", "~~"),
+                    _ => ("", ""),
+                };
+                if *code {
+                    out.push('`');
+                }
+                out.push_str(pre);
+                out.push_str(text);
+                out.push_str(post);
+                if *code {
+                    out.push('`');
                 }
             }
-            NodeValue::CodeBlock(cb) => blocks.push(Block::Para(cb.literal.clone())),
-            _ => {}
+            Inline::Link { inlines, .. } => out.push_str(&inline_text(inlines)),
+            Inline::Image { alt, .. } => out.push_str(&format!("[图片:{alt}]")),
         }
     }
-    blocks
+    out
 }
 
-/// Concatenate all inline `Text` content under `node` into one plain string.
-fn inline_text<'a>(node: &'a AstNode<'a>) -> String {
-    use comrak::nodes::NodeValue;
-    let mut out = String::new();
-    for d in node.descendants() {        if let NodeValue::Text(t) = &d.data.borrow().value {
-            out.push_str(t.as_ref());
-            out.push(' ');
+/// Render a parsed `Document` (or any block slice) into preview children,
+/// appending to `body` and returning it.
+fn render_blocks(
+    body: rune::El,
+    t: tok::Theme,
+    blocks: &[Block],
+) -> rune::El {
+    let mut body = body;
+    for b in blocks {
+        body = render_block(body, t, b);
+    }
+    body
+}
+
+fn render_block(body: rune::El, t: tok::Theme, b: &Block) -> rune::El {
+    match b {
+        Block::Heading { level, inlines } => {
+            let line = inline_text(inlines);
+            let (size, weight) = match level {
+                1 => (18.0, 700.0),
+                2 => (15.0, 600.0),
+                _ => (14.0, 600.0),
+            };
+            body.child(text(line).font(tok::TextStyle::new(size, weight)).color(t.text))
+        }
+        Block::Paragraph { inlines } => body.child(
+            text(inline_text(inlines)).font(type_::BODY).color(t.text_secondary),
+        ),
+        Block::CodeBlock { language, code, .. } => {
+            let mut col = col().gap(4.0)
+                .pl(12.0).pr(8.0).py(4.0)
+                .radius(radius::SM)
+                .fill(t.control_track);
+            if let Some(lang) = language {
+                col = col.child(text(lang.clone()).font(type_::LABEL)
+                    .color(t.text_secondary));
+            }
+            col = col.child(text(code.clone()).font(type_::BODY)
+                .color(t.text_secondary));
+            body.child(col)
+        }
+        Block::List { ordered, start, items } => {
+            let mut list = col().gap(4.0).pl(12.0);
+            for (i, item) in items.iter().enumerate() {
+                let (prefix, color, line) = match item.task {
+                    Some(done) => {
+                        let mark = if done { "☑" } else { "☐" };
+                        (format!("{mark} "), if done { t.text_secondary } else { t.text },
+                         inline_text(&list_item_text(item)))
+                    }
+                    None => {
+                        let mark = if *ordered {
+                            format!("{}. ", *start + i as u64)
+                        } else {
+                            "• ".to_string()
+                        };
+                        (mark, t.text_secondary, inline_text(&list_item_text(item)))
+                    }
+                };
+                list = list.child(text(format!("{prefix}{line}"))
+                    .font(type_::BODY).color(color));
+            }
+            body.child(list)
+        }
+        Block::BlockQuote { blocks } => {
+            // Indented + secondary color to distinguish from body text.
+            let mut inner = col().gap(6.0);
+            inner = render_blocks(inner, t, blocks);
+            body.child(el().pl(12.0).pr(4.0).py(4.0)
+                .radius(radius::SM).fill(t.control_track)
+                .child(inner))
+        }
+        Block::Table { .. } | Block::ThematicBreak => body,
+    }
+}
+
+/// Concatenate the plain text of a list item's first-level blocks.
+fn list_item_text(item: &ListItem) -> Vec<Inline> {
+    let mut out = Vec::new();
+    for b in &item.blocks {
+        if let Block::Paragraph { inlines } = b {
+            out.extend(inlines.iter().cloned());
         }
     }
-    out.trim_end().to_string()
+    out
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -241,34 +299,12 @@ fn editor_pane(s: &State, t: tok::Theme) -> El {
                 .on_edit(|st: &mut State| &mut st.editor)))
 }
 
-/// Right pane: "预览" title + comrak output as plain paragraphs.
+/// Right pane: "预览" title + noter-markdown tree rendered as styled blocks.
 fn preview_pane(s: &State, t: tok::Theme) -> El {
-    let blocks = extract_blocks(&s.editor.text);
-    let mut body = col().key("preview-body").w_full().gap(8.0);
-    for b in &blocks {
-        match b {
-            Block::Heading(1, line) => {
-                body = body.child(text(line.clone()).font(tok::TextStyle::new(18.0, 700.0))
-                    .color(t.text));
-            }
-            Block::Heading(level, line) => {
-                let size = if *level == 2 { 15.0 } else { 14.0 };
-                body = body.child(text(line.clone()).font(tok::TextStyle::new(size, 600.0))
-                    .color(t.text));
-            }
-            Block::Task(done, line) => {
-                let mark = if *done { "☑ " } else { "☐ " };
-                body = body.child(text(format!("{mark}{line}"))
-                    .font(type_::BODY)
-                    .color(if *done { t.text_secondary } else { t.text }));
-            }
-            Block::Para(line) => {
-                body = body.child(text(line.clone()).font(type_::BODY)
-                    .color(t.text_secondary));
-            }
-        }
-    }
-    if blocks.is_empty() {
+    let doc: Document = noter_markdown::parse_document_tree(&s.editor.text);
+    let empty = doc.blocks.is_empty();
+    let mut body = render_blocks(col().key("preview-body").w_full().gap(8.0), t, &doc.blocks);
+    if empty {
         body = body.child(text("（空文档）").key("preview-empty").font(type_::BODY)
             .color(t.text_secondary));
     }

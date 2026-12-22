@@ -9,7 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rune = { workspace = true }
-comrak = { version = "1.4", default-features = false }
+noter-markdown = { path = "../markdown" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }
