@@ -6,11 +6,11 @@
 //!
 //! 统一抽象是 [`SearchIndex`] trait；[`for_target()`] 按编译目标自动选择后端。
 //!
-//! # 中文搜索现状与限制
-//! - `TantivyIndex` 目前使用 tantivy 默认 `SimpleTokenizer`：连续的 CJK 字符
-//!   会被切成**整段单 token**（不按字/uni-gram 切分）。因此中文查询只有与
-//!   索引时的整段词形完全一致才能命中；中文子串匹配不受支持。引入按字
-//!   分词 / uni-gram tokenizer 属于后续优化（见 README 注释与本模块 TODO）。
+//! # 中文搜索
+//! - `TantivyIndex` 使用自定义 CJK uni-gram 分词器（`CjkUnigramTokenizer`）：
+//!   连续 CJK 字符按单字切分，西文按词切分并小写化；索引与查询共用同一
+//!   分词规则，中文子串查询可召回。查询多词按空白分组、组内/组间均为
+//!   AND 语义（详见 `tantivy_backend` 模块文档）。
 //! - `MemSearch` 提供大小写折叠后的**子串匹配**，中文子串查询有保证；
 //!   wasm 端的中文搜索体验由它兜底。
 
