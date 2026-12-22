@@ -79,6 +79,23 @@ impl Mode {
 // and unmodified editing keys are never intercepted.
 // ---------------------------------------------------------------------------
 
+/// 0-based index of the line holding byte offset `at` (clamped to the last
+/// line). Shared by the Ctrl+L task toggle.
+fn focus_line(text: &str, at: usize) -> usize {
+    text[..at.min(text.len())].matches('\n').count()
+}
+
+/// Ctrl+L core: the caret's line index (1-based, matching
+/// `toggle_task_at_line`) when that line is a task item (reuses
+/// `toggle_task_at_line`; a non-task line toggles to itself, which we treat
+/// as "not a task line"). `None` lets the key fall through to the focused
+/// control. Pure so it is unit-testable without a full `State`.
+fn caret_task_line(text: &str, focus: usize) -> Option<usize> {
+    let line = focus_line(text, focus) + 1;
+    let toggled = toggle_task_at_line(text, line);
+    (toggled != text).then_some(line)
+}
+
 /// One row of the shortcut table. `label`/`action` also render the settings
 /// page's Shortcuts section; `bound` distinguishes live bindings from the
 /// ones planned but not yet wired (listed in the table for visibility).
@@ -93,6 +110,7 @@ const SHORTCUTS: &[ShortcutDef] = &[
     ShortcutDef { label: "Ctrl+E", action: "Cycle Edit / Split / Preview", bound: true },
     ShortcutDef { label: "Ctrl+T", action: "Toggle the Tasks view", bound: true },
     ShortcutDef { label: "Ctrl+,", action: "Open the Settings page", bound: true },
+    ShortcutDef { label: "Ctrl+L", action: "Toggle the checkbox on the caret's task line", bound: true },
     // Deferred on purpose: no search field exists yet to focus; the
     // path-search panel it would open is planned for a later milestone.
     ShortcutDef { label: "Ctrl+K", action: "Focus search (deferred: no search field yet)", bound: false },
@@ -119,6 +137,9 @@ fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         s.settings_open = !s.settings_open;
         s.todo_view = false;
         return true;
+    }
+    if ev.is_command('l') {
+        return s.toggle_task_at_caret();
     }
     // Ctrl+K intentionally not bound yet (see SHORTCUTS).
     false
@@ -331,6 +352,8 @@ struct State {
     /// User preferences (json file on desktop, defaults on wasm).
     theme_packs: Vec<crate::theme::ThemePack>,
     settings: Settings,
+    /// Phase 2: memoized editor decoration scan (see `wysiwyg::Cache`).
+    wysiwyg_cache: std::cell::RefCell<wysiwyg::Cache>,
     /// AI section form fields (in-memory; persisted only on "Save").
     ai_base_edit: TextEdit,
     ai_model_edit: TextEdit,
@@ -684,6 +707,8 @@ struct Settings {
     tab_width: u8,
     /// When false the SSE watcher stops triggering sync rounds.
     auto_sync: bool,
+    /// Route C pseudo-WYSIWYG Markdown decorations in the editor.
+    wysiwyg: bool,
     /// AI provider 0/1/2 = OpenAI-compatible / Anthropic / Ollama (form only
     /// this milestone: no calls are made yet).
     ai_provider: u8,
@@ -705,6 +730,7 @@ impl Default for Settings {
             autosave_ms: 800,
             tab_width: 4,
             auto_sync: true,
+            wysiwyg: true,
             ai_provider: 0,
             ai_base_url: String::new(),
             ai_model: String::new(),
@@ -846,6 +872,7 @@ fn init_desktop() -> Option<State> {
         ai_key_edit: TextEdit::new(String::new()),
         theme_packs: theme::load_theme_packs(&noter_home()),
         settings,
+        wysiwyg_cache: std::cell::RefCell::new(wysiwyg::Cache::empty()),
     })
 }
 
@@ -899,6 +926,7 @@ impl State {
             settings_open: false,
             theme_packs: Vec::new(),
             settings: Settings::default(),
+            wysiwyg_cache: std::cell::RefCell::new(wysiwyg::Cache::empty()),
             ai_base_edit: TextEdit::new(String::new()),
             ai_model_edit: TextEdit::new(String::new()),
             ai_key_edit: TextEdit::new(String::new()),
@@ -990,6 +1018,19 @@ impl State {
                 });
             }
         }
+    }
+
+    /// Ctrl+L: toggle the checkbox on the caret's line, but only when that
+    /// line is a task item (see [`caret_task_line`]). Returns whether the
+    /// shortcut was handled.
+    fn toggle_task_at_caret(&mut self) -> bool {
+        let Some(path) = self.selected.clone() else { return false };
+        let Some(note) = self.notes.iter().find(|n| n.path == path) else { return false };
+        let focus = note.text.carets().first().map(|c| c.focus).unwrap_or(0);
+        let Some(line) = caret_task_line(&note.text.text, focus) else { return false };
+        let _ = note; // end the shared borrow before the mutating toggle
+        self.toggle_task(path, line);
+        true
     }
 
     // -- desktop trash (M1 soft-delete UI, no-op on wasm) --------------------
@@ -1861,6 +1902,9 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
             &["2", "4", "8"],
             match g.tab_width { 2 => 0, 8 => 2, _ => 1 },
             |g, i| g.tab_width = [2u8, 4, 8][i], tk),
+        settings_opt_row("set-wysiwyg", "Markdown decorations",
+            &["On", "Off"], if g.wysiwyg { 0 } else { 1 },
+            |g, i| g.wysiwyg = i == 0, tk),
         settings_note("The autosave interval is the disk write-back debounce and takes effect immediately; font size and tab width are persisted only this milestone.", tk),
     ], tk));
 
@@ -2235,15 +2279,37 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))
 }
 
+/// Small FNV-1a hash of a string, used to fold the theme-pack name into the
+/// wysiwyg cache key (a change in bytes always changes the key).
+fn hash_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 /// Middle pane: multi-line Rune text input bound to the selected note.
 fn editor_pane(s: &State, tk: TokenTable) -> El {
     let title = s.selected.clone().unwrap_or_else(|| "Untitled.md".to_string());
     let edit = s.selected_edit();
     // Route C pseudo-WYSIWYG (wysiwyg module): display-only Markdown spans,
     // marker conceal and code-fence line fills painted over the field; the
-    // source text is never mutated (see the module docs and its fidelity tests).
-    let deco =
-        wysiwyg::ENABLED.then(|| wysiwyg::decorations(&edit.text, &edit.carets(), &tk));
+    // source text is never mutated (see the module docs and its fidelity
+    // tests). Phase 2: gated by the Settings switch, computed through the
+    // per-state cache so unchanged notes are not rescanned on every view
+    // build. The theme discriminator changes whenever the palette can change
+    // (built-in theme index or a named theme pack switch).
+    let deco = s.settings.wysiwyg.then(|| {
+        let theme_key = match (&s.settings.theme_pack, s.settings.theme) {
+            (Some(pack), _) => hash_str(pack),
+            (None, t) => t as u64 + 1,
+        };
+        let fingerprint = edit.text_fingerprint().1;
+        let mut cache = s.wysiwyg_cache.borrow_mut();
+        wysiwyg::decorations_cached(&edit.text, &edit.carets(), theme_key, fingerprint, &tk, &mut cache)
+    });
     col().key("editor").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(tk.card)
         .child(text(title).key("editor-title").font(type_::SECTION)
@@ -2393,4 +2459,31 @@ pub fn start() {
     }
     let app = rune::App::new(spec).on_key_capture(handle_shortcut);
     app.run();
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    /// Ctrl+L core: the caret's task line is found and toggled; non-task
+    /// lines yield None so the key falls through to the focused control.
+    #[test]
+    fn caret_task_line_resolves_and_skips_non_tasks() {
+        let text = "plain line\n- [ ] open\n- [x] done\n### heading\n";
+        assert_eq!(caret_task_line(text, 12), Some(2), "caret in the open task line");
+        assert_eq!(caret_task_line(text, 25), Some(3), "caret in the done task line");
+        assert_eq!(caret_task_line(text, 0), None, "plain line is not a task");
+        assert_eq!(caret_task_line(text, text.len() - 1), None, "heading is not a task");
+        // Focus clamped past EOF lands on the last (heading) line.
+        assert_eq!(caret_task_line(text, text.len() + 100), None);
+    }
+
+    #[test]
+    fn focus_line_indexes_by_newlines() {
+        assert_eq!(focus_line("a\nb\nc", 0), 0);
+        assert_eq!(focus_line("a\nb\nc", 2), 1);
+        assert_eq!(focus_line("a\nb\nc", 4), 2);
+        assert_eq!(focus_line("a\nb\nc", 99), 2, "clamped to the last line");
+        assert_eq!(focus_line("", 0), 0);
+    }
 }

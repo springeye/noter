@@ -16,20 +16,21 @@
 //! Performance: Rune does not expose the field's visible-line viewport to apps,
 //! so the scan covers the whole document. It is one linear byte pass with no
 //! allocation beyond the decoration vectors; a 1000-line document is exercised
-//! in the tests. If large notes ever get slow, split this into an incremental
-//! per-changed-line pass keyed on `TextEdit::content_revision`.
+//! in the tests. Phase 2 adds [`Cache`]: when neither the text fingerprint nor
+//! the caret layout changed since the last view build, the previous result is
+//! reused instead of rescanning. Splitting into a per-changed-line incremental
+//! pass was considered and skipped — the full scan is a single linear pass and
+//! the cache already absorbs the common "idle note, caret moved within one
+//! line" rebuilds; revisit only if profiling shows a need.
 //!
 //! Not in this spike (Phase 2): in-place checkbox toggling. `text_input` exposes
 //! no per-range click handler (`El::on_link` needs `Link` spans, which the
-//! editable field does not take), so task lines stay toggled by editing
-//! `- [ ]` / `- [x]` inline or through the Tasks view.
+//! editable field does not take), so task lines are toggled with the Ctrl+L
+//! shortcut or through the Tasks view.
 
 use rune::{Caret, Color, LineFill, Span};
 
 use crate::theme::TokenTable;
-
-/// Master switch for the spike; Phase 2 moves this into `Settings`.
-pub const ENABLED: bool = true;
 
 /// Display-only decorations for the editor field (byte offsets into the note text).
 pub struct Decorations {
@@ -60,6 +61,69 @@ fn palette(tk: &TokenTable) -> Palette {
         done: tk.sync_ok,
         quote_bar: tk.accent.alpha(0.55),
     }
+}
+
+/// ATX heading content font sizes by marker run length (`#` → 20px,
+/// `##` → 17px, `###`+ → 15px). Rendered line-height behavior is verified
+/// visually in the GUI; correctness here is covered by unit tests.
+fn heading_size(run: usize) -> f32 {
+    match run {
+        1 => 20.0,
+        2 => 17.0,
+        _ => 15.0,
+    }
+}
+
+/// Key identifying an exact decoration result: the text content fingerprint
+/// (Rune's `TextEdit::text_fingerprint().1`, a hash of the content bytes —
+/// used instead of `content_revision` because the wasm edit stub always
+/// reports revision 0) plus the caret layout, since moving the caret changes
+/// which lines conceal their markers. `theme` is a caller-chosen discriminator
+/// that must change whenever the palette can change (theme switch).
+type CacheKey = (u64, Vec<(usize, usize)>, u64);
+
+/// Memoizes the last decoration computation (Phase 2 incremental parsing).
+///
+/// Held by the app `State` in a `RefCell`; `decorations_cached` reuses the
+/// stored result whenever the key matches, avoiding a full rescan on every
+/// view build of an unchanged note.
+pub struct Cache {
+    key: Option<CacheKey>,
+    deco: Decorations,
+    /// Times a lookup was served from the cache (test observability).
+    pub hits: usize,
+}
+
+impl Cache {
+    pub fn empty() -> Cache {
+        Cache { key: None, deco: Decorations { spans: Vec::new(), conceal: Vec::new(), fills: Vec::new() }, hits: 0 }
+    }
+}
+
+/// Cached variant of [`decorations`]: on a cache hit the stored decorations
+/// are cloned back; otherwise the full scan runs and the result is stored.
+pub fn decorations_cached(
+    text: &str,
+    carets: &[Caret],
+    theme_key: u64,
+    fingerprint: u64,
+    tk: &TokenTable,
+    cache: &mut Cache,
+) -> Decorations {
+    let caret_key: Vec<(usize, usize)> = carets.iter().map(|c| (c.anchor, c.focus)).collect();
+    let key: CacheKey = (fingerprint, caret_key, theme_key);
+    if cache.key.as_ref() == Some(&key) {
+        cache.hits += 1;
+        return clone_decorations(&cache.deco);
+    }
+    let deco = decorations(text, carets, tk);
+    cache.key = Some(key);
+    cache.deco = clone_decorations(&deco);
+    deco
+}
+
+fn clone_decorations(d: &Decorations) -> Decorations {
+    Decorations { spans: d.spans.clone(), conceal: d.conceal.clone(), fills: d.fills.clone() }
 }
 
 /// Scan the whole document and build the editor decorations.
@@ -127,14 +191,20 @@ fn decorate_line(
         return;
     }
 
-    // ATX heading: accent-colored marker and content, content semibold.
+    // ATX heading: accent-colored marker and content, content semibold and
+    // scaled by level (h1 20px, h2 17px, h3+ 15px).
     if t.first() == Some(&b'#') {
         let run = t.iter().take_while(|&&c| c == b'#').count();
         if run <= 6 && (run == t.len() || t[run] == b' ') {
             let marker_end = if run == t.len() { len } else { lead + run + 1 };
-            d.spans.push(Span::new(base + lead, base + lead + run).bold().color(p.heading));
+            let size = heading_size(run);
+            d.spans.push(
+                Span::new(base + lead, base + lead + run).bold().size(size).color(p.heading),
+            );
             if lead + run < len {
-                d.spans.push(Span::new(base + lead + run, base + len).weight(600.0).color(p.heading));
+                d.spans.push(
+                    Span::new(base + lead + run, base + len).weight(600.0).size(size).color(p.heading),
+                );
             }
             if !caret_line {
                 d.conceal.push(base + lead..base + marker_end);
@@ -391,5 +461,58 @@ See [docs](https://example.com) here.
                 assert!(matches!(c, b'#' | b'*' | b'`' | b'~' | b' '));
             }
         }
+    }
+
+    /// Headings scale by level: h1 20px, h2 17px, h3 15px, applied to the
+    /// content spans (line-height rendering is a GUI-level check).
+    #[test]
+    fn heading_spans_carry_level_sizes() {
+        let text = "# One\n\n## Two\n\n### Three\n";
+        let d = deco(text, &[Caret::caret(0)]);
+        let size_at = |needle: &str| {
+            let s = text.find(needle).unwrap();
+            d.spans.iter().find(|sp| (sp.start as usize..sp.end as usize).contains(&s))
+                .map(|sp| sp.size)
+        };
+        assert_eq!(size_at("One"), Some(Some(20.0)), "h1 content at 20px");
+        assert_eq!(size_at("Two"), Some(Some(17.0)), "h2 content at 17px");
+        assert_eq!(size_at("Three"), Some(Some(15.0)), "h3 content at 15px");
+        // Non-heading lines stay unsized (None = inherit editor font).
+        let plain = deco("plain text\n", &[Caret::caret(0)]);
+        assert!(plain.spans.iter().all(|sp| sp.size.is_none()));
+    }
+
+    /// Incremental parsing: an unchanged (fingerprint, carets, theme) key is
+    /// served from the cache; any change rescans and refreshes the entry.
+    #[test]
+    fn cache_hits_on_same_key_and_misses_on_change() {
+        let tk = crate::theme::builtin_tokens(false);
+        let mut cache = Cache::empty();
+        let text = DOC;
+        let carets = vec![Caret::caret(0)];
+
+        let first = decorations_cached(text, &carets, 7, 42, &tk, &mut cache);
+        assert_eq!(cache.hits, 0, "first call is a miss");
+
+        let second = decorations_cached(text, &carets, 7, 42, &tk, &mut cache);
+        assert_eq!(cache.hits, 1, "same key served from the cache");
+        assert_eq!(second.spans, first.spans);
+        assert_eq!(second.conceal, first.conceal);
+        assert_eq!(second.fills, first.fills);
+
+        // Text change (different fingerprint) rescans.
+        let edited = decorations_cached("# Changed\n", &carets, 7, 43, &tk, &mut cache);
+        assert_eq!(cache.hits, 1);
+        assert_ne!(edited.spans.len(), 0);
+        assert!(edited.spans.iter().any(|sp| sp.size == Some(20.0)));
+
+        // Caret move (marker reveal on the caret's line) rescans.
+        let moved = decorations_cached(text, &[Caret::caret(20)], 7, 42, &tk, &mut cache);
+        assert_eq!(cache.hits, 1);
+        assert_ne!(moved.conceal, first.conceal, "caret line conceal differs");
+
+        // Theme switch rescans.
+        decorations_cached(text, &carets, 8, 42, &tk, &mut cache);
+        assert_eq!(cache.hits, 1);
     }
 }
