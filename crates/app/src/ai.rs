@@ -7,13 +7,13 @@
 //! never blocks. Conversation history is in-memory only (session lifetime);
 //! streaming is not used (`Provider::complete`).
 
-use rune::tok::{self, radius, type_};
+use rune::tok::{radius, type_};
 use rune::{Color, El, Latest, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 use noter_ai::{
     AiSettings, CompletionRequest, Message, ProviderKind, Role, build_provider,
 };
 
-use crate::State;
+use crate::{State, theme::TokenTable};
 
 /// Built-in system prompt for the assistant.
 const SYSTEM_PROMPT: &str = "You are the noter note assistant. You help the user with their notes: \
@@ -373,18 +373,18 @@ pub(crate) fn copy_result(s: &mut State) {
 
 /// A small pill button. `enabled = false` renders muted and no-ops (rune has
 /// no built-in disabled state on press handlers).
-fn pill(label: &str, key: &str, active: bool, accent: Color, t: tok::Theme, enabled: bool,
+fn pill(label: &str, key: &str, active: bool, tk: TokenTable, enabled: bool,
         on_press: impl Fn(&mut State) + 'static) -> El {
     let color = if !enabled {
-        t.text_secondary
+        tk.text_secondary
     } else if active {
-        accent
+        tk.accent
     } else {
-        t.text_secondary
+        tk.text_secondary
     };
     text(label.to_string()).key(key.to_string()).font(type_::LABEL).color(color)
         .px(8.0).py(3.0).radius(radius::SM)
-        .fill(if active { t.control_track } else { Color::TRANSPARENT })
+        .fill(if active { tk.control_track } else { Color::TRANSPARENT })
         .on_press(move |st: &mut State| {
             if enabled {
                 on_press(st);
@@ -393,66 +393,66 @@ fn pill(label: &str, key: &str, active: bool, accent: Color, t: tok::Theme, enab
 }
 
 /// Top-bar "AI" entry (desktop): switches the sidebar to the AI panel.
-pub(crate) fn ai_entry(s: &State, t: tok::Theme, accent: Color) -> El {
+pub(crate) fn ai_entry(s: &State, tk: TokenTable) -> El {
     text("AI").key("ai-entry").font(type_::LABEL)
-        .color(if s.ai.open { accent } else { t.text_secondary })
+        .color(if s.ai.open { tk.accent } else { tk.text_secondary })
         .px(10.0).py(4.0).radius(radius::SM)
-        .fill(if s.ai.open { t.card } else { Color::TRANSPARENT })
+        .fill(if s.ai.open { tk.card } else { Color::TRANSPARENT })
         .on_press(|st: &mut State| toggle_ai(st))
 }
 
 /// The sidebar AI panel (fills the 260 pt sidebar slot while open).
-pub(crate) fn ai_panel(s: &State, t: tok::Theme, accent: Color) -> El {
+pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
     let mut body = col().key("ai-body").w_full().gap(6.0);
 
     // Unconfigured notice: no provider config / key yet.
     let configured = ai_settings(s).is_ok();
     if !configured {
         body = body.child(text("Configure AI in Settings").key("ai-unconfigured")
-            .font(type_::LABEL).color(oklch_warn()).w_full());
+            .font(type_::LABEL).color(tk.danger).w_full());
     }
 
     // Conversation history (in-memory, newest at the bottom).
     let mut list = col().key("ai-history").w_full().gap(6.0);
     if s.ai.history.is_empty() && !s.ai.busy {
         list = list.child(text("Chat with noter, or use the quick actions below; they run on the current note or selection.").key("ai-empty")
-            .font(type_::BODY).color(t.text_secondary).w_full());
+            .font(type_::BODY).color(tk.text_secondary).w_full());
     }
     for (i, msg) in s.ai.history.iter().enumerate() {
         let (who, color) = if msg.user {
-            ("You", t.text)
+            ("You", tk.text)
         } else {
-            ("Assistant", t.text_secondary)
+            ("Assistant", tk.text_secondary)
         };
         let mut card = col().key(format!("ai-msg-{i}")).w_full().gap(2.0)
-            .padding(6.0).radius(radius::SM).fill(t.control_track);
+            .padding(6.0).radius(radius::SM).fill(tk.control_track);
         card = card.child(text(who).key(format!("ai-msg-who-{i}"))
             .font(type_::LABEL).color(color));
         card = card.child(text(msg.content.clone()).key(format!("ai-msg-text-{i}"))
-            .font(type_::BODY).color(t.text).w_full());
+            .font(type_::BODY).color(tk.text).w_full());
         // Result-handling buttons on the most recent assistant answer.
         if !msg.user && s.ai.last_result.as_deref() == Some(msg.content.as_str()) {
             let enabled = configured && !s.ai.busy;
             card = card.child(row().key("ai-result-actions").w_full().gap(4.0)
-                .child(pill("Insert at cursor", "ai-insert", false, accent, t, enabled,
+                .child(pill("Insert at cursor", "ai-insert", false, tk, enabled,
                     |st: &mut State| insert_result(st)))
-                .child(pill("Replace note", "ai-replace", false, accent, t, enabled,
+                .child(pill("Replace note", "ai-replace", false, tk, enabled,
                     |st: &mut State| replace_note(st)))
-                .child(pill("Copy", "ai-copy", false, accent, t, enabled,
+                .child(pill("Copy", "ai-copy", false, tk, enabled,
                     |st: &mut State| copy_result(st))));
         }
         list = list.child(card);
     }
     if s.ai.busy {
         list = list.child(text("Thinking…").key("ai-busy").font(type_::LABEL)
-            .color(t.text_secondary));
+            .color(tk.text_secondary));
     }
     if let Some(err) = &s.ai.error {
         list = list.child(text(err.clone()).key("ai-error").font(type_::LABEL)
-            .color(oklch_warn()).w_full());
+            .color(tk.danger).w_full());
     }
     body = body.child(el().key("ai-history-scroll").w_full().grow(1.0).min_h(0.0)
-        .radius(radius::SM).fill(t.control_track).padding(6.0)
+        .radius(radius::SM).fill(tk.control_track).padding(6.0)
         .child(list.scroll(ScrollSpec { stick_bottom: true }).shrink().min_h(0.0)));
 
     // Quick actions on the current note/selection (degraded slash-command UI:
@@ -461,11 +461,11 @@ pub(crate) fn ai_panel(s: &State, t: tok::Theme, accent: Color) -> El {
     let actions_enabled = configured && !s.ai.busy;
     let mut actions = row().key("ai-actions").w_full().gap(4.0);
     for action in [AiAction::Rewrite, AiAction::Continue, AiAction::Summarize] {
-        actions = actions.child(pill(action.label(), "ai-act", false, accent, t,
+        actions = actions.child(pill(action.label(), "ai-act", false, tk,
             actions_enabled, move |st: &mut State| run_action(st, action)));
     }
     let translate = AiAction::Translate;
-    actions = actions.child(pill("Translate", "ai-act-translate", false, accent, t,
+    actions = actions.child(pill("Translate", "ai-act-translate", false, tk,
         actions_enabled, move |st: &mut State| run_action(st, translate)));
     body = body.child(actions);
 
@@ -473,11 +473,11 @@ pub(crate) fn ai_panel(s: &State, t: tok::Theme, accent: Color) -> El {
     body = body.child(row().key("ai-opts").w_full().gap(4.0).center_y()
         .child(pill(if s.ai.include_note { "Include current note: on" }
             else { "Include current note: off" },
-            "ai-include", s.ai.include_note, accent, t, !s.ai.busy,
+            "ai-include", s.ai.include_note, tk, !s.ai.busy,
             |st: &mut State| st.ai.include_note = !st.ai.include_note))
-        .child(pill("EN", "ai-lang-en", s.ai.translate_lang == 0, accent, t, true,
+        .child(pill("EN", "ai-lang-en", s.ai.translate_lang == 0, tk, true,
             |st: &mut State| st.ai.translate_lang = 0))
-        .child(pill("ZH", "ai-lang-zh", s.ai.translate_lang == 1, accent, t, true,
+        .child(pill("ZH", "ai-lang-zh", s.ai.translate_lang == 1, tk, true,
             |st: &mut State| st.ai.translate_lang = 1)));
 
     // Chat input + send (Enter submits; the button always works).
@@ -486,27 +486,23 @@ pub(crate) fn ai_panel(s: &State, t: tok::Theme, accent: Color) -> El {
     body = body.child(row().key("ai-input-row").w_full().gap(4.0).center_y()
         .child(text_input(&s.ai.input, type_::BODY).key("ai-input")
             .w_full().h(30.0).px(8.0).radius(radius::SM)
-            .fill(t.control_track).color(t.text)
-            .placeholder("Ask, or /summarize /translate /continue /rewrite", t.text_secondary)
+            .fill(tk.control_track).color(tk.text)
+            .placeholder("Ask, or /summarize /translate /continue /rewrite", tk.text_secondary)
             .on_edit(|st: &mut State| &mut st.ai.input)
             .on_submit(|st: &mut State, _tx: &mut Tx| chat_send(st)))
         .child(text("Send").key("ai-send").font(type_::LABEL)
-            .color(if disabled { t.text_secondary } else { accent })
-            .px(10.0).py(4.0).radius(radius::SM).fill(t.control_track)
+            .color(if disabled { tk.text_secondary } else { tk.accent })
+            .px(10.0).py(4.0).radius(radius::SM).fill(tk.control_track)
             .on_press(|st: &mut State| chat_send(st))));
 
     col().key("ai-panel").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(t.card)
+        .radius(radius::MD).fill(tk.card)
         .child(row().key("ai-head").w_full().gap(8.0).center_y()
-            .child(text("AI").key("ai-title").font(type_::SECTION).color(t.text_secondary))
+            .child(text("AI").key("ai-title").font(type_::SECTION).color(tk.text_secondary))
             .child(el().key("ai-head-spacer").grow(1.0))
             .child(text("Notes").key("ai-close").font(type_::LABEL)
-                .color(t.text_secondary).px(10.0).py(4.0)
+                .color(tk.text_secondary).px(10.0).py(4.0)
                 .on_press(|st: &mut State| st.ai.open = false)))
         .child(body)
 }
 
-/// Warning red for configuration errors (same tone as the sync errors).
-fn oklch_warn() -> Color {
-    rune::oklch(0.62, 0.19, 25.0)
-}

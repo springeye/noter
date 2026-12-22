@@ -8,8 +8,8 @@
 //! static demo library.
 //!
 //! Mirrors `rune/examples/web-hello`: lib with `start()` (wasm-bindgen start on
-//! wasm32), thin `main.rs` bin for desktop. Colors are inlined from
-//! `design mockups/workspace.html` tokens for this phase.
+//! wasm32), thin `main.rs` bin for desktop. All colors come from
+//! [`crate::theme::TokenTable`] (built-in Light/Dark, plus theme packs).
 
 #![forbid(unsafe_code)]
 
@@ -17,14 +17,16 @@
 mod ai;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugins;
+mod theme;
 
 use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_task_at_line};
 
 use rune::tok::{self, radius, type_};
 use rune::{
-    AppSpec, Color, Cx, El, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text,
+    AppSpec, Color, Cx, El, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text,
     text_input,
 };
+use crate::theme::TokenTable;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,15 +42,6 @@ use noter_storage::StorageBackend;
 use noter_sync_client::SyncClient;
 #[cfg(not(target_arch = "wasm32"))]
 use noter_sync_executor::{SyncExecutor, SyncReport};
-
-/// Accent from the design mockup (`--color-accent`), light / dark.
-fn accent(dark: bool) -> Color {
-    if dark { oklch(0.802, 0.161, 86.0) } else { oklch(0.666, 0.157, 58.0) }
-}
-/// Success green for the static "Synced" sync status.
-fn sync_ok() -> Color {
-    oklch(0.72, 0.17, 150.0)
-}
 
 /// Which panes are visible: editor only / editor + preview / preview only.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -335,6 +328,7 @@ struct State {
     #[cfg(not(target_arch = "wasm32"))]
     toast_at: Option<Instant>,
     /// User preferences (json file on desktop, defaults on wasm).
+    theme_packs: Vec<crate::theme::ThemePack>,
     settings: Settings,
     /// AI section form fields (in-memory; persisted only on "Save").
     ai_base_edit: TextEdit,
@@ -678,6 +672,9 @@ enum SyncPress {
 #[cfg_attr(not(target_arch = "wasm32"), serde(default))]
 struct Settings {
     theme: u8,
+    /// Selected theme pack name (None = built-in Light/Dark/system theme);
+    /// a chosen pack overrides the built-in token table.
+    theme_pack: Option<String>,
     body_font: u8,
     lang: u8,
     editor_font: u8,
@@ -700,6 +697,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: 0,
+            theme_pack: None,
             body_font: 1,
             lang: 0,
             editor_font: 1,
@@ -844,6 +842,7 @@ fn init_desktop() -> Option<State> {
         ai_base_edit: TextEdit::new(settings.ai_base_url.clone()),
         ai_model_edit: TextEdit::new(settings.ai_model.clone()),
         ai_key_edit: TextEdit::new(String::new()),
+        theme_packs: theme::load_theme_packs(&noter_home()),
         settings,
     })
 }
@@ -896,6 +895,7 @@ impl State {
             #[cfg(target_arch = "wasm32")]
             save: (),
             settings_open: false,
+            theme_packs: Vec::new(),
             settings: Settings::default(),
             ai_base_edit: TextEdit::new(String::new()),
             ai_model_edit: TextEdit::new(String::new()),
@@ -1368,17 +1368,17 @@ fn inline_text(inlines: &[Inline]) -> String {
 /// appending to `body` and returning it.
 fn render_blocks(
     body: rune::El,
-    t: tok::Theme,
+    tk: TokenTable,
     blocks: &[Block],
 ) -> rune::El {
     let mut body = body;
     for b in blocks {
-        body = render_block(body, t, b);
+        body = render_block(body, tk, b);
     }
     body
 }
 
-fn render_block(body: rune::El, t: tok::Theme, b: &Block) -> rune::El {
+fn render_block(body: rune::El, tk: TokenTable, b: &Block) -> rune::El {
     match b {
         Block::Heading { level, inlines } => {
             let line = inline_text(inlines);
@@ -1387,22 +1387,22 @@ fn render_block(body: rune::El, t: tok::Theme, b: &Block) -> rune::El {
                 2 => (15.0, 600.0),
                 _ => (14.0, 600.0),
             };
-            body.child(text(line).font(tok::TextStyle::new(size, weight)).color(t.text))
+            body.child(text(line).font(tok::TextStyle::new(size, weight)).color(tk.text))
         }
         Block::Paragraph { inlines } => body.child(
-            text(inline_text(inlines)).font(type_::BODY).color(t.text_secondary),
+            text(inline_text(inlines)).font(type_::BODY).color(tk.text_secondary),
         ),
         Block::CodeBlock { language, code, .. } => {
             let mut col = col().gap(4.0)
                 .pl(12.0).pr(8.0).py(4.0)
                 .radius(radius::SM)
-                .fill(t.control_track);
+                .fill(tk.control_track);
             if let Some(lang) = language {
                 col = col.child(text(lang.clone()).font(type_::LABEL)
-                    .color(t.text_secondary));
+                    .color(tk.text_secondary));
             }
             col = col.child(text(code.clone()).font(type_::BODY)
-                .color(t.text_secondary));
+                .color(tk.text_secondary));
             body.child(col)
         }
         Block::List { ordered, start, items } => {
@@ -1411,7 +1411,7 @@ fn render_block(body: rune::El, t: tok::Theme, b: &Block) -> rune::El {
                 let (prefix, color, line) = match item.task {
                     Some(done) => {
                         let mark = if done { "☑" } else { "☐" };
-                        (format!("{mark} "), if done { t.text_secondary } else { t.text },
+                        (format!("{mark} "), if done { tk.text_secondary } else { tk.text },
                          inline_text(&list_item_text(item)))
                     }
                     None => {
@@ -1420,7 +1420,7 @@ fn render_block(body: rune::El, t: tok::Theme, b: &Block) -> rune::El {
                         } else {
                             "• ".to_string()
                         };
-                        (mark, t.text_secondary, inline_text(&list_item_text(item)))
+                        (mark, tk.text_secondary, inline_text(&list_item_text(item)))
                     }
                 };
                 list = list.child(text(format!("{prefix}{line}"))
@@ -1431,9 +1431,9 @@ fn render_block(body: rune::El, t: tok::Theme, b: &Block) -> rune::El {
         Block::BlockQuote { blocks } => {
             // Indented + secondary color to distinguish from body text.
             let mut inner = col().gap(6.0);
-            inner = render_blocks(inner, t, blocks);
+            inner = render_blocks(inner, tk, blocks);
             body.child(el().pl(12.0).pr(4.0).py(4.0)
-                .radius(radius::SM).fill(t.control_track)
+                .radius(radius::SM).fill(tk.control_track)
                 .child(inner))
         }
         Block::Table { .. } | Block::ThematicBreak => body,
@@ -1458,44 +1458,46 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(not(target_arch = "wasm32"))]
     s.snapshot_edits();
 
-    // settings page theme preference: 1 force light, 2 force dark, 0 follow system; switches
-    // rune's token theme directly (tok::theme + accent), applying app-wide.
+    // Theme resolution: settings page theme preference — 1 force light,
+    // 2 force dark, 0 follow system; the resolved Light/Dark base table is
+    // then overridden by the selected theme pack (a pack wins over the
+    // built-in preference), applying app-wide through the single TokenTable
+    // every view consumes.
     let dark = match s.settings.theme {
         1 => false,
         2 => true,
         _ => cx.system_dark(),
     };
-    let t = tok::theme(dark);
-    let accent = accent(dark);
+    let tk = theme::effective_tokens(dark, s.settings.theme_pack.as_deref(), &s.theme_packs);
     let [top, right, bottom, left] = cx.safe_area();
 
-    col().w_full().h_full().fill(t.bg)
+    col().w_full().h_full().fill(tk.background)
         .pt(8.0 + top).pr(8.0 + right).pb(8.0 + bottom).pl(8.0 + left)
         .gap(8.0)
-        .child(top_bar(s, t, accent))
+        .child(top_bar(s, tk))
         .children(if sync_panel_open(s) {
-            Some(el().key("sync-panel-host").w_full().child(sync_panel(s, t, accent)))
+            Some(el().key("sync-panel-host").w_full().child(sync_panel(s, tk)))
         } else {
             None
         })
-        .children(plugins_overlay(s, t, accent))
+        .children(plugins_overlay(s, tk))
         .children(if s.settings_open {
             // settings page fills the main area (sidebar tree kept).
             Some(el().key("settings").grow(1.0).h_full()
-                .child(settings_pane(s, t, accent)))
+                .child(settings_pane(s, tk)))
         } else if s.todo_view {
             // Todo aggregate view fills the main area (sidebar tree kept).
-            Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, t, accent)))
+            Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, tk)))
         } else {
             Some(row().key("workspace").w_full().grow(1.0).min_h(0.0).gap(8.0)
-                .child(el().key("sidebar").w(260.0).h_full().child(side_panel(s, t, accent)))
+                .child(el().key("sidebar").w(260.0).h_full().child(side_panel(s, tk)))
                 .children(if s.mode != Mode::Preview {
-                    Some(el().key("editor").grow(1.0).h_full().child(editor_pane(s, t)))
+                    Some(el().key("editor").grow(1.0).h_full().child(editor_pane(s, tk)))
                 } else {
                     None
                 })
                 .children(if s.mode != Mode::Edit {
-                    Some(el().key("preview").grow(1.0).h_full().child(preview_pane(s, t)))
+                    Some(el().key("preview").grow(1.0).h_full().child(preview_pane(s, tk)))
                 } else {
                     None
                 }))
@@ -1503,12 +1505,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 /// Top bar: app title, mode switcher, todo entry, static sync status.
-fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
+fn top_bar(s: &State, tk: TokenTable) -> El {
     let button = |mode: Mode, active: bool| {
         text(mode.label()).key(mode.label()).font(type_::LABEL)
-            .color(if active { accent } else { t.text_secondary })
+            .color(if active { tk.accent } else { tk.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
-            .fill(if active { t.card } else { Color::TRANSPARENT })
+            .fill(if active { tk.card } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| {
                 st.mode = mode;
                 st.todo_view = false;
@@ -1522,35 +1524,35 @@ fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
     let todo_total = open_count(&s.notes, true) + open_count(&s.notes, false);
     let todo_done = open_count(&s.notes, true);
     row().key("topbar").w_full().h(44.0).px(12.0).gap(8.0).center_y()
-        .radius(radius::MD).fill(t.card)
-        .child(text("noter").key("brand").font(type_::TITLE).color(accent))
+        .radius(radius::MD).fill(tk.card)
+        .child(text("noter").key("brand").font(type_::TITLE).color(tk.accent))
         .child(button(Mode::Edit, !s.todo_view && s.mode == Mode::Edit))
         .child(button(Mode::Split, !s.todo_view && s.mode == Mode::Split))
         .child(button(Mode::Preview, !s.todo_view && s.mode == Mode::Preview))
         .child(text("Tasks").key("todos-entry").font(type_::LABEL)
-            .color(if s.todo_view { accent } else { t.text_secondary })
+            .color(if s.todo_view { tk.accent } else { tk.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
-            .fill(if s.todo_view { t.card } else { Color::TRANSPARENT })
+            .fill(if s.todo_view { tk.card } else { Color::TRANSPARENT })
             .on_press(|st: &mut State| { st.todo_view = true; st.settings_open = false; }))
         .child(text(format!("{todo_done}/{todo_total}")).key("todos-badge")
-            .font(type_::SECTION).color(t.text_secondary))
+            .font(type_::SECTION).color(tk.text_secondary))
         .child(el().key("spacer").grow(1.0))
-        .child(ai_entry(s, t, accent))
-        .child(plugins_entry(s, t, accent))
+        .child(ai_entry(s, tk))
+        .child(plugins_entry(s, tk))
         .child(text("⚙ Settings").key("settings-entry").font(type_::LABEL)
-            .color(if s.settings_open { accent } else { t.text_secondary })
+            .color(if s.settings_open { tk.accent } else { tk.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
-            .fill(if s.settings_open { t.card } else { Color::TRANSPARENT })
+            .fill(if s.settings_open { tk.card } else { Color::TRANSPARENT })
             .on_press(|st: &mut State| st.settings_open = !st.settings_open))
-        .child(sync_area(s, t, accent))
+        .child(sync_area(s, tk))
 }
 
 /// Right end of the top bar: live sync status on desktop, static marker on
 /// wasm. Desktop chip actions: open the panel / retry / manual sync / refresh.
 #[cfg(not(target_arch = "wasm32"))]
-fn sync_area(s: &State, t: tok::Theme, accent: Color) -> El {
+fn sync_area(s: &State, tk: TokenTable) -> El {
     let Some(ui) = s.sync_ui_snapshot() else {
-        return text("Local library").key("sync").font(type_::LABEL).color(t.text_secondary);
+        return text("Local library").key("sync").font(type_::LABEL).color(tk.text_secondary);
     };
     let chip = |label: String, color: Color, act: SyncPress| {
         text(label).key("sync").font(type_::LABEL).color(color)
@@ -1558,27 +1560,27 @@ fn sync_area(s: &State, t: tok::Theme, accent: Color) -> El {
             .on_press(move |st: &mut State| st.sync_press(act))
     };
     if ui.syncing {
-        chip("Syncing…".to_string(), t.text_secondary, SyncPress::TogglePanel)
+        chip("Syncing…".to_string(), tk.text_secondary, SyncPress::TogglePanel)
     } else if ui.error.is_some() {
-        chip("Sync failed (click to retry)".to_string(), oklch(0.62, 0.19, 25.0), SyncPress::Retry)
+        chip("Sync failed (click to retry)".to_string(), tk.danger, SyncPress::Retry)
     } else if let (Some(rep), Some(at)) = (&ui.report, ui.at_unix) {
         let removed = rep.deleted_local + rep.deleted_remote;
         chip(
             format!("↑{} ↓{} 🗑{} ⚠{} · {}", rep.pushed, rep.pulled, removed, rep.conflicts, fmt_clock(at)),
-            sync_ok(),
+            tk.sync_ok,
             SyncPress::Refresh,
         )
     } else if let Some(email) = &ui.email {
-        chip(format!("{email} · Click to sync"), sync_ok(), SyncPress::SyncNow)
+        chip(format!("{email} · Click to sync"), tk.sync_ok, SyncPress::SyncNow)
     } else {
-        chip("Sync".to_string(), accent, SyncPress::TogglePanel)
+        chip("Sync".to_string(), tk.accent, SyncPress::TogglePanel)
     }
 }
 
 /// wasm keeps the old static status marker.
 #[cfg(target_arch = "wasm32")]
-fn sync_area(_s: &State, _t: tok::Theme, _accent: Color) -> El {
-    text("Synced").key("sync").font(type_::LABEL).color(sync_ok())
+fn sync_area(_s: &State, tk: TokenTable) -> El {
+    text("Synced").key("sync").font(type_::LABEL).color(tk.sync_ok)
 }
 
 /// Connection panel visibility (desktop only).
@@ -1596,26 +1598,26 @@ fn sync_panel_open(_s: &State) -> bool {
 /// actions, the login error line and the conflict file list from the last
 /// sync. Rendered as a card row under the top bar (rune has no modal layer).
 #[cfg(not(target_arch = "wasm32"))]
-fn sync_panel(s: &State, t: tok::Theme, accent: Color) -> El {
+fn sync_panel(s: &State, tk: TokenTable) -> El {
     let ui = s.sync_ui_snapshot().unwrap_or_default();
     let field = |key: &'static str, label: &'static str, edit: &TextEdit,
                  lens: fn(&mut State) -> &mut TextEdit| {
         row().key(key).w_full().gap(8.0).center_y()
             .child(text(label).key(format!("{key}-label"))
-                .font(type_::LABEL).color(t.text_secondary).w(56.0))
+                .font(type_::LABEL).color(tk.text_secondary).w(56.0))
             .child(text_input(edit, type_::BODY).key(format!("{key}-input"))
                 .w_full().h(30.0).px(8.0).radius(radius::SM)
-                .fill(t.control_track).color(t.text)
+                .fill(tk.control_track).color(tk.text)
                 .on_edit(lens))
     };
     let mut body = col().key("sync-panel").w_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(t.card)
+        .radius(radius::MD).fill(tk.card)
         .child(row().key("sync-panel-head").w_full().center_y().gap(8.0)
             .child(text("Connect sync server").key("sync-panel-title")
-                .font(type_::SECTION).color(t.text_secondary))
+                .font(type_::SECTION).color(tk.text_secondary))
             .child(el().key("sync-panel-spacer").grow(1.0))
             .child(text("Collapse").key("sync-panel-close").font(type_::LABEL)
-                .color(t.text_secondary).px(10.0).py(4.0)
+                .color(tk.text_secondary).px(10.0).py(4.0)
                 .on_press(|st: &mut State| st.sync_panel = false)));
     body = body
         .child(field("sync-f-server", "Server", &s.sync_server, |st| &mut st.sync_server))
@@ -1623,31 +1625,31 @@ fn sync_panel(s: &State, t: tok::Theme, accent: Color) -> El {
         .child(field("sync-f-pass", "Password", &s.sync_pass, |st| &mut st.sync_pass))
         .child(row().key("sync-panel-actions").w_full().gap(8.0).center_y()
             .child(text(if ui.email.is_some() { "Signed in; sign in again to switch accounts" } else { "Sign in" })
-                .key("sync-login").font(type_::LABEL).color(accent)
-                .px(10.0).py(4.0).radius(radius::SM).fill(t.control_track)
+                .key("sync-login").font(type_::LABEL).color(tk.accent)
+                .px(10.0).py(4.0).radius(radius::SM).fill(tk.control_track)
                 .on_press(|st: &mut State| st.desktop_login()))
             .children(if ui.email.is_some() {
                 Some(text("Sign out").key("sync-logout").font(type_::LABEL)
-                    .color(t.text_secondary).px(10.0).py(4.0)
+                    .color(tk.text_secondary).px(10.0).py(4.0)
                     .on_press(|st: &mut State| st.desktop_logout()))
             } else {
                 None
             }));
     if let Some(err) = &ui.login_error {
         body = body.child(text(err.clone()).key("sync-login-error")
-            .font(type_::LABEL).color(oklch(0.62, 0.19, 25.0)));
+            .font(type_::LABEL).color(tk.danger));
     }
     if let Some(err) = &ui.error {
         body = body.child(text(format!("Last sync failed: {err}")).key("sync-error")
-            .font(type_::LABEL).color(oklch(0.62, 0.19, 25.0)));
+            .font(type_::LABEL).color(tk.danger));
     }
     if !ui.conflict_paths.is_empty() {
         let mut list = col().key("sync-conflicts").w_full().gap(2.0)
             .child(text("Conflict files (a copy kept on both the local side and the server):").key("sync-conflicts-title")
-                .font(type_::LABEL).color(t.text_secondary));
+                .font(type_::LABEL).color(tk.text_secondary));
         for (i, p) in ui.conflict_paths.iter().enumerate() {
             list = list.child(text(p.clone()).key(format!("sync-conflict-{i}"))
-                .font(type_::BODY).color(oklch(0.62, 0.19, 25.0)));
+                .font(type_::BODY).color(tk.danger));
         }
         body = body.child(list);
     }
@@ -1655,13 +1657,13 @@ fn sync_panel(s: &State, t: tok::Theme, accent: Color) -> El {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn sync_panel(_s: &State, _t: tok::Theme, _accent: Color) -> El {
+fn sync_panel(_s: &State, _tk: TokenTable) -> El {
     el()
 }
 
 /// Static muted note line under a settings section.
-fn settings_note(txt: &str, t: tok::Theme) -> El {
-    text(txt.to_string()).font(type_::LABEL).color(t.text_secondary)
+fn settings_note(txt: &str, tk: TokenTable) -> El {
+    text(txt.to_string()).font(type_::LABEL).color(tk.text_secondary)
 }
 
 /// One labeled option-pill row; `pick` writes the chosen index into the
@@ -1672,8 +1674,7 @@ fn settings_opt_row(
     opts: &[&str],
     cur: usize,
     pick: fn(&mut Settings, usize),
-    t: tok::Theme,
-    accent: Color,
+    tk: TokenTable,
 ) -> El {
     let mut pills = row().key(format!("{key}-pills")).gap(4.0).center_y();
     for (i, opt) in opts.iter().enumerate() {
@@ -1681,25 +1682,25 @@ fn settings_opt_row(
         pills = pills.child(
             text((*opt).to_string()).key(format!("{key}-opt-{i}"))
                 .font(type_::LABEL)
-                .color(if active { accent } else { t.text_secondary })
+                .color(if active { tk.accent } else { tk.text_secondary })
                 .px(8.0).py(3.0).radius(radius::SM)
-                .fill(if active { t.control_track } else { Color::TRANSPARENT })
+                .fill(if active { tk.control_track } else { Color::TRANSPARENT })
                 .on_press(move |st: &mut State| st.set_settings(|g| pick(g, i))),
         );
     }
     row().key(format!("{key}-row")).w_full().gap(8.0).center_y()
         .child(text(label.to_string()).key(format!("{key}-label"))
-            .font(type_::LABEL).color(t.text_secondary).w(120.0))
+            .font(type_::LABEL).color(tk.text_secondary).w(120.0))
         .child(pills)
 }
 
 /// One labeled static value row.
-fn settings_info_row(key: &str, label: &str, value: String, t: tok::Theme) -> El {
+fn settings_info_row(key: &str, label: &str, value: String, tk: TokenTable) -> El {
     row().key(key).w_full().gap(8.0).center_y()
         .child(text(label.to_string()).key(format!("{key}-label"))
-            .font(type_::LABEL).color(t.text_secondary).w(120.0))
+            .font(type_::LABEL).color(tk.text_secondary).w(120.0))
         .child(text(value).key(format!("{key}-value"))
-            .font(type_::BODY).color(t.text))
+            .font(type_::BODY).color(tk.text))
 }
 
 /// One labeled text input row (same pattern as the connection panel).
@@ -1708,33 +1709,33 @@ fn settings_input_row(
     label: &'static str,
     edit: &TextEdit,
     lens: fn(&mut State) -> &mut TextEdit,
-    t: tok::Theme,
+    tk: TokenTable,
 ) -> El {
     row().key(key).w_full().gap(8.0).center_y()
         .child(text(label.to_string()).key(format!("{key}-label"))
-            .font(type_::LABEL).color(t.text_secondary).w(120.0))
+            .font(type_::LABEL).color(tk.text_secondary).w(120.0))
         .child(text_input(edit, type_::BODY).key(format!("{key}-input"))
             .w(280.0).h(30.0).px(8.0).radius(radius::SM)
-            .fill(t.control_track).color(t.text)
+            .fill(tk.control_track).color(tk.text)
             .on_edit(lens))
 }
 
 /// A card section: title + rows, same card token as the other panes.
-fn settings_section(key: &'static str, title: &'static str, rows: Vec<El>, t: tok::Theme) -> El {
+fn settings_section(key: &'static str, title: &'static str, rows: Vec<El>, tk: TokenTable) -> El {
     let mut body = col().key(format!("{key}-body")).w_full().gap(8.0);
     for r in rows {
         body = body.child(r);
     }
     col().key(key).w_full().gap(8.0).padding(12.0)
-        .radius(radius::MD).fill(t.card)
+        .radius(radius::MD).fill(tk.card)
         .child(text(title.to_string()).key(format!("{key}-title"))
-            .font(type_::SECTION).color(t.text))
+            .font(type_::SECTION).color(tk.text))
         .child(body)
 }
 
 /// Settings page: eight sections filling the main area. Visual language
 /// follows the design-system MASTER cards/pills (same tokens as the panes).
-fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
+fn settings_pane(s: &State, tk: TokenTable) -> El {
     let g = &s.settings;
     let mut body = col().key("settings-body").w_full().gap(8.0);
 
@@ -1742,48 +1743,74 @@ fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
     body = body.child(settings_section("set-appearance", "Appearance", vec![
         settings_opt_row("set-theme", "Theme",
             &["Follow system", "Light", "Dark"], g.theme as usize,
-            |g, i| g.theme = i as u8, t, accent),
+            |g, i| g.theme = i as u8, tk),
         settings_opt_row("set-body-font", "Body font size",
             &["Small", "Medium", "Large"], g.body_font as usize,
-            |g, i| g.body_font = i as u8, t, accent),
+            |g, i| g.body_font = i as u8, tk),
         settings_opt_row("set-lang", "Language",
             &["Chinese", "English"], g.lang as usize,
-            |g, i| g.lang = i as u8, t, accent),
-        settings_note("Body font size and language are persisted only this milestone; applying them to UI copy and rendering is deferred.", t),
-    ], t));
+            |g, i| g.lang = i as u8, tk),
+        // Theme packs (desktop): pure-data JSON files under
+        // <data directory>/themes/*.json; a chosen pack overrides the
+        // built-in Light/Dark token table (it wins over the theme
+        // preference above). "Built-in" clears the choice.
+        row().key("set-pack").w_full().gap(8.0).center_y()
+            .child(text("Theme pack").key("set-pack-label").font(type_::LABEL)
+                .color(tk.text_secondary).w(120.0))
+            .child(row().key("set-pack-pills").gap(4.0).center_y()
+                .child(text("Built-in").key("set-pack-builtin").font(type_::LABEL)
+                    .color(if g.theme_pack.is_none() { tk.accent } else { tk.text_secondary })
+                    .px(8.0).py(3.0).radius(radius::SM)
+                    .fill(if g.theme_pack.is_none() { tk.control_track } else { Color::TRANSPARENT })
+                    .on_press(|st: &mut State| st.set_settings(|g| g.theme_pack = None)))
+                .children(s.theme_packs.iter().enumerate().map(|(i, pack)| {
+                    let name = pack.name.clone();
+                    let active = g.theme_pack.as_ref() == Some(&pack.name);
+                    text(name.clone()).key(format!("set-pack-{i}")).font(type_::LABEL)
+                        .color(if active { tk.accent } else { tk.text_secondary })
+                        .px(8.0).py(3.0).radius(radius::SM)
+                        .fill(if active { tk.control_track } else { Color::TRANSPARENT })
+                        .on_press(move |st: &mut State| {
+                            let name = name.clone();
+                            st.set_settings(move |g| g.theme_pack = Some(name));
+                        })
+                }).collect::<Vec<_>>())),
+        settings_note("Body font size and language are persisted only this milestone; applying them to UI copy and rendering is deferred.", tk),
+        settings_note("Theme packs are scanned once at startup from <data directory>/themes/*.json (desktop only). Unknown token names are ignored with a warning; a file with an invalid hex/oklch color is skipped. Contrast validation of pack colors is deferred (M2 accessibility work).", tk),
+    ], tk));
 
     // 2. Editor: font size, autosave interval (written back to the SaveCore debounce, effective immediately), tab width placeholder.
     body = body.child(settings_section("set-editor", "Editor", vec![
         settings_opt_row("set-editor-font", "Font size",
             &["Small", "Medium", "Large"], g.editor_font as usize,
-            |g, i| g.editor_font = i as u8, t, accent),
+            |g, i| g.editor_font = i as u8, tk),
         settings_opt_row("set-autosave", "Autosave interval",
             &["300 ms", "800 ms", "2000 ms"],
             match g.autosave_ms { 300 => 0, 2000 => 2, _ => 1 },
-            |g, i| g.autosave_ms = [300, 800, 2000][i], t, accent),
+            |g, i| g.autosave_ms = [300, 800, 2000][i], tk),
         settings_opt_row("set-tab", "Tab width",
             &["2", "4", "8"],
             match g.tab_width { 2 => 0, 8 => 2, _ => 1 },
-            |g, i| g.tab_width = [2u8, 4, 8][i], t, accent),
-        settings_note("The autosave interval is the disk write-back debounce and takes effect immediately; font size and tab width are persisted only this milestone.", t),
-    ], t));
+            |g, i| g.tab_width = [2u8, 4, 8][i], tk),
+        settings_note("The autosave interval is the disk write-back debounce and takes effect immediately; font size and tab width are persisted only this milestone.", tk),
+    ], tk));
 
     // 3. Sync: server address, auto-sync toggle (SSE trigger gate), interval placeholder, data directory.
     let mut sync_rows = vec![
-        settings_info_row("set-sync-server", "Server address", s.server_display(), t),
+        settings_info_row("set-sync-server", "Server address", s.server_display(), tk),
         settings_opt_row("set-auto-sync", "Auto sync",
             &["On", "Off"], if g.auto_sync { 0 } else { 1 },
-            |g, i| g.auto_sync = i == 0, t, accent),
+            |g, i| g.auto_sync = i == 0, tk),
         settings_info_row("set-sync-interval", "Sync interval",
-            "Every 5 minutes (placeholder; this milestone is manual + server-event triggered only)".to_string(), t),
+            "Every 5 minutes (placeholder; this milestone is manual + server-event triggered only)".to_string(), tk),
     ];
     #[cfg(not(target_arch = "wasm32"))]
     sync_rows.push(settings_info_row(
-        "set-sync-home", "Data directory", noter_home().display().to_string(), t));
+        "set-sync-home", "Data directory", noter_home().display().to_string(), tk));
     #[cfg(target_arch = "wasm32")]
     sync_rows.push(settings_info_row(
-        "set-sync-home", "Data directory", "Desktop only".to_string(), t));
-    body = body.child(settings_section("set-sync", "Sync", sync_rows, t));
+        "set-sync-home", "Data directory", "Desktop only".to_string(), tk));
+    body = body.child(settings_section("set-sync", "Sync", sync_rows, tk));
 
     // 4. Account: current email + sign out (when signed in on desktop).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1795,38 +1822,38 @@ fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
     let account = "Not signed in (wasm demo has no sync)".to_string();
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut account_rows = vec![
-        settings_info_row("set-account", "Current account", account.to_string(), t),
+        settings_info_row("set-account", "Current account", account.to_string(), tk),
     ];
     #[cfg(not(target_arch = "wasm32"))]
     if s.sync_ui_snapshot().is_some_and(|ui| ui.email.is_some()) {
         account_rows.push(
             text("Sign out".to_string()).key("set-logout").font(type_::LABEL)
-                .color(oklch(0.62, 0.19, 25.0)).px(10.0).py(4.0).radius(radius::SM)
-                .fill(t.control_track)
+                .color(tk.danger).px(10.0).py(4.0).radius(radius::SM)
+                .fill(tk.control_track)
                 .on_press(|st: &mut State| st.desktop_logout()));
     }
-    body = body.child(settings_section("set-account-card", "Account", account_rows, t));
+    body = body.child(settings_section("set-account-card", "Account", account_rows, tk));
 
     // 5. AI: provider / base URL / model / key (no plaintext echo), saved to the local settings file.
     body = body.child(settings_section("set-ai-card", "AI", vec![
         settings_opt_row("set-ai-provider", "Provider",
             &["OpenAI-compatible", "Anthropic", "Ollama"], g.ai_provider as usize,
-            |g, i| g.ai_provider = i as u8, t, accent),
+            |g, i| g.ai_provider = i as u8, tk),
         settings_input_row("set-ai-base", "Base URL", &s.ai_base_edit,
-            |st| &mut st.ai_base_edit, t),
+            |st| &mut st.ai_base_edit, tk),
         settings_input_row("set-ai-model", "Model", &s.ai_model_edit,
-            |st| &mut st.ai_model_edit, t),
+            |st| &mut st.ai_model_edit, tk),
         settings_input_row("set-ai-key", "API Key", &s.ai_key_edit,
-            |st| &mut st.ai_key_edit, t),
+            |st| &mut st.ai_key_edit, tk),
         settings_info_row("set-ai-key-state", "Key status",
-            if g.ai_key.is_empty() { "Not set".to_string() } else { "Set".to_string() }, t),
+            if g.ai_key.is_empty() { "Not set".to_string() } else { "Set".to_string() }, tk),
         row().key("set-ai-actions").w_full().gap(8.0).center_y()
             .child(text("Save AI settings".to_string()).key("set-ai-save")
-                .font(type_::LABEL).color(accent).px(10.0).py(4.0)
-                .radius(radius::SM).fill(t.control_track)
+                .font(type_::LABEL).color(tk.accent).px(10.0).py(4.0)
+                .radius(radius::SM).fill(tk.control_track)
                 .on_press(|st: &mut State| st.save_ai_settings()))
-            .child(settings_note("Leave the key empty to keep it; no plaintext echo. This milestone is form + persistence only, no calls are made. The key is currently stored in plaintext in the local settings file; keyring integration is deferred.", t)),
-    ], t));
+            .child(settings_note("Leave the key empty to keep it; no plaintext echo. This milestone is form + persistence only, no calls are made. The key is currently stored in plaintext in the local settings file; keyring integration is deferred.", tk)),
+    ], tk));
 
     // 6. Plugins: discovered registry (desktop, wasmtime host); placeholder on wasm.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1835,7 +1862,7 @@ fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
         let mut plugin_rows: Vec<El> = Vec::new();
         if p.entries.is_empty() {
             plugin_rows.push(settings_note(
-                "No plugins found (each plugin lives in <data directory>/plugins/<id>/plugin.json).", t));
+                "No plugins found (each plugin lives in <data directory>/plugins/<id>/plugin.json).", tk));
         }
         for (i, e) in p.entries.iter().enumerate() {
             let name = e.manifest.name.clone();
@@ -1844,14 +1871,14 @@ fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
             plugin_rows.push(
                 row().key(format!("set-plugin-{i}")).w_full().gap(8.0).center_y()
                     .child(text(format!("{} v{}", e.manifest.name, e.manifest.version))
-                        .key(format!("set-plugin-name-{i}")).font(type_::BODY).color(t.text))
+                        .key(format!("set-plugin-name-{i}")).font(type_::BODY).color(tk.text))
                     .child(text(badges).key(format!("set-plugin-perms-{i}"))
-                        .font(type_::LABEL).color(t.text_secondary))
+                        .font(type_::LABEL).color(tk.text_secondary))
                     .child(el().key(format!("set-plugin-spacer-{i}")).grow(1.0))
                     .child(text(if enabled { "On" } else { "Off" })
                         .key(format!("set-plugin-toggle-{i}")).font(type_::LABEL)
-                        .color(if enabled { accent } else { t.text_secondary })
-                        .px(8.0).py(3.0).radius(radius::SM).fill(t.control_track)
+                        .color(if enabled { tk.accent } else { tk.text_secondary })
+                        .px(8.0).py(3.0).radius(radius::SM).fill(tk.control_track)
                         .on_press(move |st: &mut State| {
                             crate::plugins::lock_plugins(&st.plugins)
                                 .set_enabled(&name, !enabled);
@@ -1860,25 +1887,24 @@ fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
         }
         for (i, err) in p.load_errors.iter().enumerate() {
             plugin_rows.push(text(err.clone()).key(format!("set-plugin-err-{i}"))
-                .font(type_::LABEL).color(oklch(0.62, 0.19, 25.0)));
+                .font(type_::LABEL).color(tk.danger));
         }
         plugin_rows.push(settings_note(
-            "Enable/disable is in-memory this milestone: disabled plugins' commands, panels and event hooks are skipped by the plugin host.", t));
-        body = body.child(settings_section("set-plugins", "Plugins", plugin_rows, t));
+            "Enable/disable is in-memory this milestone: disabled plugins' commands, panels and event hooks are skipped by the plugin host.", tk));
+        body = body.child(settings_section("set-plugins", "Plugins", plugin_rows, tk));
     }
     #[cfg(target_arch = "wasm32")]
     {
         body = body.child(settings_section("set-plugins", "Plugins", vec![
-            settings_note("The plugin system is planned for M2 and not available in this version.", t),
-        ], t));
+            settings_note("The plugin system is planned for M2 and not available in this version.", tk),
+        ], tk));
     }
 
     // 7. Shortcuts: generated from the central SHORTCUTS table (the same
     // source that binds the window-level handlers in `handle_shortcut`).
     let mut key_rows = vec![settings_info_row(
         "set-keys-note", "Note",
-        "Window-level shortcuts; work while the editor is focused (Ctrl = the primary modifier, \u{2318} on macOS)".to_string(),
-        t),
+        "Window-level shortcuts; work while the editor is focused (Ctrl = the primary modifier, \u{2318} on macOS)".to_string(), tk),
     ];
     for def in SHORTCUTS {
         let status = if def.bound { "Bound" } else { "Planned" };
@@ -1886,36 +1912,36 @@ fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
             &format!("set-key-{}", def.label),
             def.label,
             format!("{} ({status})", def.action),
-            t,
+            tk,
         ));
     }
-    body = body.child(settings_section("set-keys", "Shortcuts", key_rows, t));
+    body = body.child(settings_section("set-keys", "Shortcuts", key_rows, tk));
 
     // 8. About.
     body = body.child(settings_section("set-about", "About", vec![
-        settings_info_row("set-about-ver", "Version", env!("CARGO_PKG_VERSION").to_string(), t),
+        settings_info_row("set-about-ver", "Version", env!("CARGO_PKG_VERSION").to_string(), tk),
         settings_info_row("set-about-desc", "Description",
-            "noter — a local-first notes + todo app (built on rune)".to_string(), t),
+            "noter — a local-first notes + todo app (built on rune)".to_string(), tk),
         settings_info_row("set-about-url", "Source",
-            "https://github.com/springeye/noter".to_string(), t),
-    ], t));
+            "https://github.com/springeye/noter".to_string(), tk),
+    ], tk));
 
     col().key("settings-pane").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(t.card)
+        .radius(radius::MD).fill(tk.card)
         .child(row().key("settings-head").w_full().gap(8.0).center_y()
             .child(text("Settings").key("settings-title")
-                .font(type_::SECTION).color(t.text_secondary))
+                .font(type_::SECTION).color(tk.text_secondary))
             .child(el().key("settings-head-spacer").grow(1.0))
             .child(text("Close").key("settings-close").font(type_::LABEL)
-                .color(t.text_secondary).px(10.0).py(4.0)
+                .color(tk.text_secondary).px(10.0).py(4.0)
                 .on_press(|st: &mut State| st.settings_open = false)))
         .child(el().key("settings-scroll").w_full().grow(1.0).min_h(0.0)
-            .radius(radius::SM).fill(t.control_track).padding(8.0)
+            .radius(radius::SM).fill(tk.control_track).padding(8.0)
             .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
 /// Aggregated todo view: tasks from every note, grouped by source file.
-fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
+fn todo_pane(s: &State, tk: TokenTable) -> El {
     // One toggle closes a task; the count from the top bar is mirrored here
     // via a per-filter tally shown in the filter row.
     let count_done = |notes: &[NoteDoc]| {
@@ -1929,9 +1955,9 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
 
     let filter_button = |f: TaskFilter, active: bool| {
         text(f.label()).key(f.label()).font(type_::LABEL)
-            .color(if active { accent } else { t.text_secondary })
+            .color(if active { tk.accent } else { tk.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
-            .fill(if active { t.control_track } else { Color::TRANSPARENT })
+            .fill(if active { tk.control_track } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| st.filter = f)
     };
 
@@ -1955,14 +1981,14 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
         let mut group = col().key(format!("group-{path}")).w_full().gap(4.0);
         group = group.child(row().key(format!("group-head-{path}")).w_full().gap(8.0).center_y()
             .child(text(note.path.clone()).key(format!("group-title-{path}"))
-                .font(type_::SECTION).color(t.text))
+                .font(type_::SECTION).color(tk.text))
             .child(text(format!("{done_in_note}/{}", tasks.len()))
                 .key(format!("group-badge-{path}")).font(type_::SECTION)
-                .color(t.text_secondary)));
+                .color(tk.text_secondary)));
         for task in visible {
             let line = task.line;
             let mark = if task.checked { "☑" } else { "☐" };
-            let mark_color = if task.checked { sync_ok() } else { accent };
+            let mark_color = if task.checked { tk.sync_ok } else { tk.accent };
             let task_path = path.clone();
             // Only the checkbox glyph toggles the task; the rest of the row
             // takes no press (no accidental toggles while selecting text).
@@ -1971,22 +1997,22 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
                 .fill(Color::TRANSPARENT)
                 .child(el().key(format!("task-mark-{path}-{line}"))
                     .px(4.0).py(2.0).radius(radius::SM)
-                    .hover(t.control_track)
+                    .hover(tk.control_track)
                     .on_press(move |st: &mut State| st.toggle_task(task_path.clone(), line))
                     .child(text(mark).font(type_::BODY).color(mark_color)))
                 .child(text(task.text.clone()).key(format!("task-text-{path}-{line}"))
                     .font(type_::BODY)
-                    .color(if task.checked { t.text_secondary } else { t.text }));
+                    .color(if task.checked { tk.text_secondary } else { tk.text }));
             if !task.tags.is_empty() {
                 task_row = task_row.child(text(task.tags.iter()
                         .map(|tag| format!("#{tag}")).collect::<Vec<_>>().join(" "))
                     .key(format!("task-tags-{path}-{line}"))
-                    .font(type_::SECTION).color(t.text_secondary));
+                    .font(type_::SECTION).color(tk.text_secondary));
             }
             group = group.child(task_row);
         }
         body = body.child(el().key(format!("group-card-{path}")).w_full()
-            .padding(8.0).radius(radius::MD).fill(t.card).child(group));
+            .padding(8.0).radius(radius::MD).fill(tk.card).child(group));
     }
 
     if shown == 0 {
@@ -1994,21 +2020,21 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
             TaskFilter::All => "No tasks in any notes yet; write a - [ ] todo line in a note.",
             TaskFilter::Open => "No open tasks; all done 🎉",
             TaskFilter::Done => "No completed tasks yet.",
-        }).key("todo-empty").font(type_::BODY).color(t.text_secondary));
+        }).key("todo-empty").font(type_::BODY).color(tk.text_secondary));
     }
 
     col().key("todo-pane").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(t.card)
+        .radius(radius::MD).fill(tk.card)
         .child(row().key("todo-head").w_full().gap(8.0).center_y()
             .child(text("Tasks").key("todo-title").font(type_::SECTION)
-                .color(t.text_secondary))
+                .color(tk.text_secondary))
             .child(text(format!("{done_total}/{all_total}")).key("todo-total-badge")
-                .font(type_::SECTION).color(t.text_secondary))
+                .font(type_::SECTION).color(tk.text_secondary))
             .child(filter_button(TaskFilter::All, s.filter == TaskFilter::All))
             .child(filter_button(TaskFilter::Open, s.filter == TaskFilter::Open))
             .child(filter_button(TaskFilter::Done, s.filter == TaskFilter::Done)))
         .child(el().key("todo-scroll").w_full().grow(1.0).min_h(0.0)
-            .radius(radius::SM).fill(t.control_track).padding(8.0)
+            .radius(radius::SM).fill(tk.control_track).padding(8.0)
             .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
@@ -2016,13 +2042,11 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
 /// Desktop adds an inline per-note soft-delete button and an expandable
 /// `.trash` section (list + restore + whole-trash "Empty" with a two-step
 /// confirm). wasm keeps the folded placeholder (no disk backend).
-fn sidebar(s: &State, t: tok::Theme, accent: Color) -> El {
-    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-    let accent = accent;
+fn sidebar(s: &State, tk: TokenTable) -> El {
     let mut list = col().key("tree").w_full().gap(2.0);
     for item in &s.tree {
         let selected = s.selected.as_deref() == Some(item.key.as_str());
-        let label_color = if item.trash { t.text_secondary } else { t.text };
+        let label_color = if item.trash { tk.text_secondary } else { tk.text };
         let prefix = if item.dir {
             if item.trash && !s.trash_open { "▸ " } else { "▾ " }
         } else {
@@ -2034,7 +2058,7 @@ fn sidebar(s: &State, t: tok::Theme, accent: Color) -> El {
         let mut row = row().key(format!("tree-{}", item.key)).w_full().h(32.0)
             .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
             .radius(radius::SM)
-            .fill(if selected { t.control_track } else { Color::TRANSPARENT })
+            .fill(if selected { tk.control_track } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| {
                 if is_file {
                     st.select_note(&row_key);
@@ -2053,9 +2077,9 @@ fn sidebar(s: &State, t: tok::Theme, accent: Color) -> El {
             if s.trash_open {
                 // Two-step confirm: first press arms ("Confirm?"), second purges.
                 let (label, color) = if s.trash_confirm_empty {
-                    ("Confirm?", oklch(0.62, 0.19, 25.0))
+                    ("Confirm?", tk.danger)
                 } else {
-                    ("Empty", t.text_secondary)
+                    ("Empty", tk.text_secondary)
                 };
                 row = row.child(text(label).key("trash-empty").font(type_::LABEL)
                     .color(color).px(6.0)
@@ -2068,7 +2092,7 @@ fn sidebar(s: &State, t: tok::Theme, accent: Color) -> El {
             let del_key = item.key.clone();
             row = row.child(el().key(format!("del-spacer-{}", item.key)).grow(1.0))
                 .child(text("✕").key(format!("del-{}", item.key)).font(type_::LABEL)
-                    .color(t.text_secondary).px(6.0)
+                    .color(tk.text_secondary).px(6.0)
                     .on_press(move |st: &mut State| st.delete_note(&del_key)));
         }
         list = list.child(row);
@@ -2080,7 +2104,7 @@ fn sidebar(s: &State, t: tok::Theme, accent: Color) -> El {
     if s.trash_open {
         if s.trash_items.is_empty() {
             list = list.child(text("  (trash is empty)").key("trash-empty-note")
-                .font(type_::LABEL).color(t.text_secondary));
+                .font(type_::LABEL).color(tk.text_secondary));
         }
         for (i, p) in s.trash_items.iter().enumerate() {
             let restore_path = p.clone();
@@ -2088,10 +2112,10 @@ fn sidebar(s: &State, t: tok::Theme, accent: Color) -> El {
                 row().key(format!("trash-item-{i}")).w_full().h(28.0)
                     .pl(24.0).pr(8.0).gap(6.0).center_y()
                     .child(text(p.clone()).key(format!("trash-item-label-{i}"))
-                        .font(type_::BODY).color(t.text_secondary))
+                        .font(type_::BODY).color(tk.text_secondary))
                     .child(el().key(format!("trash-item-spacer-{i}")).grow(1.0))
                     .child(text("Restore").key(format!("trash-restore-{i}"))
-                        .font(type_::LABEL).color(accent).px(6.0)
+                        .font(type_::LABEL).color(tk.accent).px(6.0)
                         .on_press(move |st: &mut State| {
                             st.restore_note(restore_path.clone())
                         })),
@@ -2113,49 +2137,49 @@ fn sidebar(s: &State, t: tok::Theme, accent: Color) -> El {
                 .unwrap_or_default();
             list = list.child(
                 col().key(format!("plugin-panel-{}", panel.id)).w_full().gap(4.0)
-                    .padding(8.0).radius(radius::SM).fill(t.control_track)
+                    .padding(8.0).radius(radius::SM).fill(tk.control_track)
                     .child(text(panel.title.clone()).key(format!("plugin-panel-title-{}", panel.id))
-                        .font(type_::LABEL).color(t.text))
+                        .font(type_::LABEL).color(tk.text))
                     .child(text(format!("{plugin} · {perms}"))
                         .key(format!("plugin-panel-perms-{}", panel.id))
-                        .font(type_::LABEL).color(t.text_secondary))
+                        .font(type_::LABEL).color(tk.text_secondary))
                     .child(text("(panel content placeholder — plugin host)")
                         .key(format!("plugin-panel-body-{}", panel.id))
-                        .font(type_::LABEL).color(t.text_secondary)),
+                        .font(type_::LABEL).color(tk.text_secondary)),
             );
         }
         if !p.event_log.is_empty() {
             let mut log = col().key("plugin-events").w_full().gap(2.0)
                 .child(text("Plugin events (envelope round-trips)").key("plugin-events-title")
-                    .font(type_::LABEL).color(t.text_secondary));
+                    .font(type_::LABEL).color(tk.text_secondary));
             for (i, line) in p.event_log.iter().enumerate() {
                 log = log.child(text(line.clone()).key(format!("plugin-event-{i}"))
-                    .font(type_::LABEL).color(t.text_secondary));
+                    .font(type_::LABEL).color(tk.text_secondary));
             }
             list = list.child(log);
         }
     }
     col().key("sidebar").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(t.card)
+        .radius(radius::MD).fill(tk.card)
         .child(text("Contents").key("sidebar-title").font(type_::SECTION)
-            .color(t.text_secondary))
+            .color(tk.text_secondary))
         .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))
 }
 
 /// Middle pane: multi-line Rune text input bound to the selected note.
-fn editor_pane(s: &State, t: tok::Theme) -> El {
+fn editor_pane(s: &State, tk: TokenTable) -> El {
     let title = s.selected.clone().unwrap_or_else(|| "Untitled.md".to_string());
     let edit = s.selected_edit();
     col().key("editor").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(t.card)
+        .radius(radius::MD).fill(tk.card)
         .child(text(title).key("editor-title").font(type_::SECTION)
-            .color(t.text_secondary))
+            .color(tk.text_secondary))
         .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0).radius(radius::SM)
-            .fill(t.control_track)
+            .fill(tk.control_track)
             .child(text_input(edit, tok::type_::BODY)
                 .key("editor-input")
                 .w_full().h_full().padding(8.0)
-                .color(t.text)
+                .color(tk.text)
                 .on_edit(|st: &mut State| {
                     // Snapshot now too: this runs before the runtime applies
                     // the edit, so the revision diff picks up the previous
@@ -2167,37 +2191,37 @@ fn editor_pane(s: &State, t: tok::Theme) -> El {
 }
 
 /// Right pane: "Preview" title + noter-markdown tree rendered as styled blocks.
-fn preview_pane(s: &State, t: tok::Theme) -> El {
+fn preview_pane(s: &State, tk: TokenTable) -> El {
     let doc: Document = noter_markdown::parse_document_tree(&s.selected_edit().text);
     let empty = doc.blocks.is_empty();
-    let mut body = render_blocks(col().key("preview-body").w_full().gap(8.0), t, &doc.blocks);
+    let mut body = render_blocks(col().key("preview-body").w_full().gap(8.0), tk, &doc.blocks);
     if empty {
         body = body.child(text("(empty document)").key("preview-empty").font(type_::BODY)
-            .color(t.text_secondary));
+            .color(tk.text_secondary));
     }
     col().key("preview").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(t.card)
+        .radius(radius::MD).fill(tk.card)
         .child(text("Preview").key("preview-title").font(type_::SECTION)
-            .color(t.text_secondary))
+            .color(tk.text_secondary))
         .child(col().key("preview-scroll").w_full().grow(1.0).min_h(0.0).radius(radius::SM)
-            .fill(t.control_track).padding(8.0)
+            .fill(tk.control_track).padding(8.0)
             .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
 /// Sidebar slot: the note tree, or the AI chat panel while it is open.
 #[cfg(not(target_arch = "wasm32"))]
-fn side_panel(s: &State, t: tok::Theme, accent: Color) -> El {
+fn side_panel(s: &State, tk: TokenTable) -> El {
     if s.ai.open {
-        crate::ai::ai_panel(s, t, accent)
+        crate::ai::ai_panel(s, tk)
     } else {
-        sidebar(s, t, accent)
+        sidebar(s, tk)
     }
 }
 
 /// wasm keeps the static demo path: no AI panel.
 #[cfg(target_arch = "wasm32")]
-fn side_panel(s: &State, t: tok::Theme, _accent: Color) -> El {
-    sidebar(s, t, _accent)
+fn side_panel(s: &State, tk: TokenTable) -> El {
+    sidebar(s, tk)
 }
 
 /// Top-bar AI entry: desktop delegates to the AI panel module; wasm omits it.
@@ -2206,30 +2230,30 @@ use crate::ai::ai_entry;
 
 /// wasm top bar has no AI entry (the panel is desktop-only this milestone).
 #[cfg(target_arch = "wasm32")]
-fn ai_entry(_s: &State, _t: tok::Theme, _accent: Color) -> El {
+fn ai_entry(_s: &State, _tk: TokenTable) -> El {
     el()
 }
 
 /// Top-bar "Plugins" entry: dropdown toggle on desktop; wasm omits it.
 #[cfg(not(target_arch = "wasm32"))]
-fn plugins_entry(s: &State, t: tok::Theme, accent: Color) -> El {
+fn plugins_entry(s: &State, tk: TokenTable) -> El {
     let open = s.plugins_menu_open;
     text("Plugins").key("plugins-entry").font(type_::LABEL)
-        .color(if open { accent } else { t.text_secondary })
+        .color(if open { tk.accent } else { tk.text_secondary })
         .px(10.0).py(4.0).radius(radius::SM)
-        .fill(if open { t.card } else { Color::TRANSPARENT })
+        .fill(if open { tk.card } else { Color::TRANSPARENT })
         .on_press(|st: &mut State| st.plugins_menu_open = !st.plugins_menu_open)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn plugins_entry(_s: &State, _t: tok::Theme, _accent: Color) -> El {
+fn plugins_entry(_s: &State, _tk: TokenTable) -> El {
     el()
 }
 
 /// Card row under the top bar: the Plugins command dropdown and the toast,
 /// desktop only. `None` (nothing rendered) when both are inactive.
 #[cfg(not(target_arch = "wasm32"))]
-fn plugins_overlay(s: &State, t: tok::Theme, accent: Color) -> Option<El> {
+fn plugins_overlay(s: &State, tk: TokenTable) -> Option<El> {
     let toast = s.toast();
     if !s.plugins_menu_open && toast.is_none() {
         return None;
@@ -2238,13 +2262,13 @@ fn plugins_overlay(s: &State, t: tok::Theme, accent: Color) -> Option<El> {
     if s.plugins_menu_open {
         let p = crate::plugins::lock_plugins(&s.plugins);
         let mut card = col().key("plugins-menu").w_full().padding(8.0).gap(6.0)
-            .radius(radius::MD).fill(t.card)
+            .radius(radius::MD).fill(tk.card)
             .child(text("Plugin commands").key("plugins-menu-title")
-                .font(type_::SECTION).color(t.text_secondary));
+                .font(type_::SECTION).color(tk.text_secondary));
         let cmds = p.enabled_commands();
         if cmds.is_empty() {
             card = card.child(text("No plugin commands registered (disabled plugins are skipped).")
-                .key("plugins-menu-empty").font(type_::BODY).color(t.text_secondary));
+                .key("plugins-menu-empty").font(type_::BODY).color(tk.text_secondary));
         }
         for (plugin, cmd) in &cmds {
             let label = match &cmd.hotkey_hint {
@@ -2254,8 +2278,8 @@ fn plugins_overlay(s: &State, t: tok::Theme, accent: Color) -> Option<El> {
             let (plugin, id, title) = (plugin.clone(), cmd.id.clone(), cmd.title.clone());
             card = card.child(
                 text(label).key(format!("plugin-cmd-{}", cmd.id)).font(type_::BODY)
-                    .color(t.text).px(8.0).py(4.0).radius(radius::SM)
-                    .hover(t.control_track)
+                    .color(tk.text).px(8.0).py(4.0).radius(radius::SM)
+                    .hover(tk.control_track)
                     .on_press(move |st: &mut State| {
                         st.run_plugin_command(plugin.clone(), title.clone(), id.clone())
                     }),
@@ -2264,14 +2288,14 @@ fn plugins_overlay(s: &State, t: tok::Theme, accent: Color) -> Option<El> {
         body = body.child(card);
     }
     if let Some(msg) = toast {
-        body = body.child(text(msg).key("toast").font(type_::LABEL).color(accent)
-            .px(10.0).py(6.0).radius(radius::MD).fill(t.card));
+        body = body.child(text(msg).key("toast").font(type_::LABEL).color(tk.accent)
+            .px(10.0).py(6.0).radius(radius::MD).fill(tk.card));
     }
     Some(body)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn plugins_overlay(_s: &State, _t: tok::Theme, _accent: Color) -> Option<El> {
+fn plugins_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
     None
 }
 
