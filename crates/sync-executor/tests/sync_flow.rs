@@ -59,7 +59,7 @@ async fn push_echo_ok(
                     .collect()
             })
             .unwrap_or_default();
-        ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": results }))
+        ResponseTemplate::new(200).set_body_json(serde_json::Value::Array(results))
     })
     .up_to_n_times(1)
     .expect(expect_calls)
