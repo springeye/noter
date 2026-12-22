@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use axum::{Json, extract::State, response::Sse};
+use axum::{Json, extract::State, http::StatusCode, response::Sse};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures_core::Stream;
@@ -94,6 +94,28 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Fixed-window push rate limit: at most `state.rate_limit` requests per
+/// user per 60s window. Returns the 429 error when the budget is exhausted.
+async fn check_push_rate(state: &SharedState, user_id: i64) -> Result<(), ApiError> {
+    let mut counters = state.push_counters.lock().await;
+    let now = now_secs() as u64;
+    let window_start = now - (now % 60);
+    let entry = counters.entry(user_id).or_insert((0, window_start));
+    if entry.1 != window_start {
+        *entry = (0, window_start);
+    }
+    entry.0 += 1;
+    if entry.0 > state.rate_limit {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": format!("rate limit exceeded: max {} push requests per minute", state.rate_limit)
+            })),
+        ));
+    }
+    Ok(())
+}
+
 /// POST /api/sync/push — verify each entry (blake3 hash + size + path safety),
 /// persist content to disk, upsert file_meta, then broadcast one "changed"
 /// signal to the user's SSE connections if anything was accepted.
@@ -102,6 +124,8 @@ pub async fn push(
     user: crate::auth::AuthUser,
     Json(changes): Json<Vec<PushEntry>>,
 ) -> Result<Json<Vec<PushResult>>, ApiError> {
+    check_push_rate(&state, user.user_id).await?;
+
     let mut results = Vec::with_capacity(changes.len());
     let mut accepted = false;
 
@@ -113,6 +137,17 @@ pub async fn push(
                 continue;
             }
         };
+
+        if !entry.deleted && entry.size > state.max_file_size {
+            results.push(PushResult::reject(
+                entry.path,
+                format!(
+                    "file too large: {} bytes exceeds limit of {} bytes",
+                    entry.size, state.max_file_size
+                ),
+            ));
+            continue;
+        }
 
         if entry.deleted {
             storage::delete_file(&state, user.user_id, &path).await;
@@ -135,6 +170,17 @@ pub async fn push(
                 continue;
             }
         };
+        if content.len() as u64 > state.max_file_size {
+            results.push(PushResult::reject(
+                path,
+                format!(
+                    "file too large: {} bytes exceeds limit of {} bytes",
+                    content.len(),
+                    state.max_file_size
+                ),
+            ));
+            continue;
+        }
         let actual_hash = FileSnapshot::hash_content(&content);
         if actual_hash != entry.hash {
             results.push(PushResult::reject(

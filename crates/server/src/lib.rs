@@ -37,9 +37,24 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub jwt_secret: String,
     pub events: Mutex<HashMap<i64, broadcast::Sender<()>>>,
+    /// Push: reject entries whose file exceeds this many bytes
+    /// (NOTER_MAX_FILE_SIZE, default 5 MB).
+    pub max_file_size: u64,
+    /// Push: max requests per user per 60s fixed window
+    /// (NOTER_RATE_LIMIT, default 60); excess returns 429.
+    pub rate_limit: u32,
+    /// Per-user push rate counters: user_id -> (count, window_start_secs).
+    pub push_counters: Mutex<HashMap<i64, (u32, u64)>>,
 }
 
 pub type SharedState = Arc<AppState>;
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
 
 impl AppState {
     pub fn new(pool: sqlx::PgPool, data_dir: PathBuf, jwt_secret: String) -> Self {
@@ -48,6 +63,9 @@ impl AppState {
             data_dir,
             jwt_secret,
             events: Mutex::new(HashMap::new()),
+            max_file_size: env_u64("NOTER_MAX_FILE_SIZE", 5 * 1024 * 1024),
+            rate_limit: env_u64("NOTER_RATE_LIMIT", 60) as u32,
+            push_counters: Mutex::new(HashMap::new()),
         }
     }
 }

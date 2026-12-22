@@ -19,12 +19,19 @@ fn hash_hex(content: &str) -> String {
 }
 
 fn app(pool: sqlx::PgPool, dir: &std::path::Path) -> Router {
-    let state: SharedState = SharedState::new(AppState::new(
-        pool,
-        dir.to_path_buf(),
-        "test-secret".to_string(),
-    ));
-    router(state)
+    app_with(pool, dir, |_| {})
+}
+
+/// Like `app`, but lets a test tweak limits (file size cap, rate limit)
+/// before the router is built.
+fn app_with(
+    pool: sqlx::PgPool,
+    dir: &std::path::Path,
+    tweak: impl FnOnce(&mut AppState),
+) -> Router {
+    let mut state = AppState::new(pool, dir.to_path_buf(), "test-secret".to_string());
+    tweak(&mut state);
+    router(SharedState::new(state))
 }
 
 /// GET/POST helper returning (status, parsed JSON body).
@@ -348,4 +355,55 @@ async fn sse_receives_changed_signal(pool: sqlx::PgPool) {
     let text = String::from_utf8_lossy(&buf);
     assert!(text.starts_with("HTTP/1.1 200 OK"));
     assert!(text.contains("text/event-stream"));
+}
+
+#[sqlx::test]
+async fn push_rejects_oversized_file(pool: sqlx::PgPool) {
+    ensure_schema(&pool).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_with(pool, dir.path(), |s| s.max_file_size = 64);
+    let token = register_and_login(app.clone(), "big@example.com", "password123").await;
+
+    // File above the cap -> per-entry reject with an explanatory reason.
+    let big = "x".repeat(100);
+    let (status, body) = push_one(app.clone(), &token, "notes/big.md", Some(&big)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["path"], "notes/big.md");
+    assert_eq!(body[0]["ok"], false);
+    let reason = body[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("file too large"), "reason: {reason}");
+    assert!(reason.contains("64"), "reason must state the limit: {reason}");
+
+    // Small files still go through; oversized one must not exist server-side.
+    let (status, body) = push_one(app.clone(), &token, "notes/small.md", Some("tiny")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["ok"], true);
+    let (_, body) = pull(app, &token, json!([])).await;
+    let pulls = body["to_pull"].as_array().unwrap();
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(pulls[0]["path"], "notes/small.md");
+}
+
+#[sqlx::test]
+async fn push_rate_limit_returns_429(pool: sqlx::PgPool) {
+    ensure_schema(&pool).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_with(pool, dir.path(), |s| s.rate_limit = 3);
+    let token = register_and_login(app.clone(), "rl@example.com", "password123").await;
+
+    // First 3 requests within the window pass.
+    for i in 0..3 {
+        let (status, _) = push_one(app.clone(), &token, &format!("notes/f{i}.md"), Some("c")).await;
+        assert_eq!(status, StatusCode::OK, "request {i} should pass");
+    }
+    // 4th request -> 429 {"error": ...}
+    let (status, body) = push_one(app.clone(), &token, "notes/f3.md", Some("c")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(body["error"].as_str().unwrap().contains("rate limit"));
+
+    // Other users are not throttled by this user's budget.
+    let other = register_and_login(app.clone(), "rl2@example.com", "password123").await;
+    let (status, body) = push_one(app, &other, "notes/other.md", Some("c")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["ok"], true);
 }
