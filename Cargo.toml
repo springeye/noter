@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/app",
+    "crates/app-android",
     "crates/storage",
     "crates/sync-engine",
     "crates/server",

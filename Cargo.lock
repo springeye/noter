@@ -1806,17 +1806,31 @@ dependencies = [
 name = "noter-app"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "futures-util",
  "noter-ai",
  "noter-markdown",
+ "noter-plugin-api",
+ "noter-plugin-host",
  "noter-storage",
  "noter-sync-client",
  "noter-sync-executor",
+ "reqwest",
  "rune",
  "serde",
  "serde_json",
  "tokio",
  "wasm-bindgen",
+ "wasmtime",
+ "wat",
+ "wiremock",
+]
+
+[[package]]
+name = "noter-app-android"
+version = "0.1.0"
+dependencies = [
+ "rune",
 ]
 
 [[package]]
