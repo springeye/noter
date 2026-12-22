@@ -39,19 +39,27 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Strip app member + rune path dep from workspace
+        # Even with --manifest-path, cargo loads the root workspace (member
+        # crates use `workspace = true`). crates/app and the rune path dep in
+        # workspace.dependencies therefore break resolution in CI. Temporarily
+        # remove them and drop the stale lockfile so cargo re-resolves.
+        run: |
+          sed -i '/"crates\/app",/d' Cargo.toml
+          sed -i '/^rune = /d' Cargo.toml
+          rm Cargo.lock
       - name: Test library crates + server (with PostgreSQL)
-        # Use --manifest-path per crate: `cargo test -p` at the repo root
-        # resolves the whole workspace, and crates/app depends on the local
-        # .verify/rune path dependency which does not exist in CI.
+        # Use --manifest-path per crate: none of these depend on rune/noter-app.
         run: |
           for crate in storage sync-engine markdown sync-client ai sync-executor; do
             cargo test --manifest-path "crates/$crate/Cargo.toml"
           done
           cargo test --manifest-path crates/server/Cargo.toml
 
-  # Experimental: app check. rune is pinned to a local .verify/ clone
-  # (commit 02cee232); CI reproduces it by a shallow clone, but upstream
-  # rune may move/break at any time, so failures here do not block CI.
+  # Experimental: app check. rune is pinned locally in .verify/ (commit
+  # 02cee232); CI clones rune's main tip instead, which may drift from the
+  # local pin. Upstream rune may move/break at any time, so failures here
+  # do not block CI.
   app-check-experimental:
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -59,14 +67,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Clone rune into .verify/ (pinned)
-        # Fetch-by-SHA fails ("couldn't find remote ref 02cee232"): GitHub
-        # does not advertise arbitrary commit SHAs unless allow-any-commit
-        # style upload is enabled on the server. A blobless clone still gets
-        # the full commit/tag graph, so any pinned SHA is checkout-able,
-        # while staying much smaller than a full clone.
-        run: |
-          git clone --filter=blob:none https://github.com/anomalyco/rune .verify
-          git -C .verify checkout 02cee232
+      - name: Clone rune into .verify/
+        # A depth-1 clone of main tip is the most reliable way to get rune in
+        # CI; the local .verify/ pin (02cee232) may drift from CI's tip, and
+        # any breakage here is tolerated via continue-on-error.
+        run: git clone --depth 1 https://github.com/anomalyco/rune .verify
       - name: Check app crate
         run: cargo check -p noter-app
