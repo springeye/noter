@@ -12,11 +12,89 @@ skeleton: boundaries and compile gates only, no business logic yet.
 | `crates/app` | Rune UI app shell (three-pane App Shell placeholder). Builds for desktop (`main.rs` bin) and wasm32 (`cdylib` + `wasm-bindgen` start). |
 | `crates/storage` | `StorageBackend` async trait (list/read/write/delete/stat) + in-memory implementation. Desktop uses a disk backend later; web gets IndexedDB; both behind the same trait. |
 | `crates/sync-engine` | Pure snapshot comparison core shared by clients and server: `FileSnapshot` (path + blake3 hash + mtime), `diff()` producing PushNew / PullNew / Conflict. No I/O. |
-| `crates/server` | Axum server skeleton. `/healthz` live; `auth` / `sync` / `storage` modules are placeholders. |
+| `crates/server` | Axum server: accounts (argon2 + JWT), file sync API (push/pull/SSE), disk content store + PostgreSQL metadata index. See "Server" section below. |
 
 Dependency flow: `server` will embed `sync-engine`; `app` uses `storage` +
 `sync-engine`; none of the logic crates depend on Rune, so both UI targets and
 the server reuse them.
+
+## Server (crates/server)
+
+Rust (Axum + PostgreSQL + sqlx). File contents live on server disk under
+`data/<user_id>/<path>`; PostgreSQL holds accounts + per-file metadata
+(path / blake3 hash / size / deleted flag). Snapshot comparison reuses the
+pure `noter-sync-engine::diff` core. Schema is created idempotently at startup
+(`CREATE TABLE IF NOT EXISTS`).
+
+### Start PostgreSQL (docker)
+
+```pwsh
+docker run -d --name noter-pg -p 127.0.0.1:15432:5432 `
+  -e POSTGRES_USER=noter -e POSTGRES_PASSWORD=noter -e POSTGRES_DB=noter `
+  postgres:16-alpine
+# later: docker start noter-pg
+```
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `NOTER_DATABASE_URL` | `postgres://noter:noter@127.0.0.1:15432/noter` | PostgreSQL connection string; server exits with a clear error if unreachable |
+| `NOTER_JWT_SECRET` | `noter-dev-secret-change-me` | JWT HS256 signing secret — set a real one in production |
+| `NOTER_DATA_DIR` | `data` | Root directory for uploaded file contents |
+| `NOTER_ADDR` | `127.0.0.1:18080` | Listen address |
+
+`.env` mirrors these for local dev (gitignored). The server does NOT load
+`.env` itself; set the vars in the environment or pass them inline.
+
+### Run
+
+```pwsh
+$env:NOTER_DATABASE_URL='postgres://noter:noter@127.0.0.1:15432/noter'
+cargo run -p noter-server          # then: curl http://127.0.0.1:18080/healthz
+```
+
+### Tests
+
+Integration tests need the noter-pg container running. `#[sqlx::test]` creates
+one throwaway database per test against `DATABASE_URL` and drops it after.
+
+```pwsh
+$env:DATABASE_URL='postgres://noter:noter@127.0.0.1:15432/noter'
+cargo test -p noter-server
+```
+
+### API 一览（iteration 2 wire contract）
+
+所有错误响应统一为 `{ "error": "..." }`；受保护端点要求
+`Authorization: Bearer <token>` 头。`hash` 均为 blake3 hex（小写），
+`content_base64` 为标准 base64。
+
+| 端点 | 请求 | 成功响应 | 失败 |
+|---|---|---|---|
+| `GET /healthz` | — | `200` `"ok"` | — |
+| `POST /api/auth/register` | `{email, password}`（密码≥8位） | `201 {id, email}` | `400 {error}` 邮箱格式/密码过短；`409 {error}` 邮箱已注册 |
+| `POST /api/auth/login` | `{email, password}` | `200 {token}`（JWT HS256，7天有效） | `401 {error}` |
+| `GET /api/auth/me` | Bearer | `200 {id, email}` | `401 {error}` |
+| `POST /api/sync/push` | Bearer + 变更清单数组 `[{path, hash, size, content_base64, deleted}]` | `200 [{path, ok, reason?}]`（reason 仅在 `ok:false` 时出现） | `401 {error}`；服务端故障 `500 {error}` |
+| `POST /api/sync/pull` | Bearer + `{snapshots: [{path, hash}]}` | `200 {to_pull: [{path, hash, size, content_base64}], to_delete: [path], conflicts: [path]}` | 同上 |
+| `GET /api/sync/sse` | Bearer | `200` `text/event-stream`，每个 push 落库后广播一条 `event: changed`（内容仅信号，不补发） | `401 {error}` |
+
+行为细节：
+
+- **push**：逐条校验路径安全（拒绝绝对路径/`..`）、blake3 哈希与 size 一致后写盘
+  并更新 `file_meta`，单条失败不影响其它条目（返回 `ok:false` + reason）。
+  `deleted: true` 时无需 `content_base64`，删除磁盘文件并标记元数据。
+- **pull**：以空 base 调用 sync-engine `diff`——服务器独有 → `to_pull`（带内容）；
+  两侧 hash 不同 → `conflicts`；`conflicts` 中的路径**同时**出现在 `to_pull`
+  （带服务器内容），客户端据此物化 `xxx.conflict.md`，绝不丢数据。
+  客户端独有路径不返回（客户端自行 push）。
+- **SSE**：内容只有信号；断线重连不补发，客户端全量 pull 比对即可。
+
+### Tables
+
+- `users(id BIGSERIAL PK, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at BIGINT NOT NULL)`
+- `file_meta(id BIGSERIAL PK, user_id BIGINT NOT NULL REFERENCES users(id), path TEXT NOT NULL, hash TEXT NOT NULL, size BIGINT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT FALSE, updated_at BIGINT NOT NULL, UNIQUE(user_id, path))`
 
 ## Rune dependency style
 

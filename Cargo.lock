@@ -978,7 +978,7 @@ dependencies = [
 name = "noter-app"
 version = "0.1.0"
 dependencies = [
- "comrak",
+ "noter-markdown",
  "rune",
  "wasm-bindgen",
 ]

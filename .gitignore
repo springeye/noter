@@ -8,3 +8,5 @@ target-app/
 target-markdown/
 target-storage/
 .env
+
+data/

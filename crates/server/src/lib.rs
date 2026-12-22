@@ -1,0 +1,150 @@
+//! noter server: accounts (argon2 + JWT), file sync API, SSE change signals.
+//!
+//! Architecture (per docs/design.md):
+//! - PostgreSQL stores accounts + per-file metadata (path/hash/size/deleted).
+//! - File contents live on server disk under `data/<user_id>/<path>`.
+//! - Snapshot comparison reuses the pure `noter-sync-engine::diff` core.
+//! - SSE pushes a bare "changed" signal per user; clients then re-diff.
+
+#![forbid(unsafe_code)]
+
+pub mod auth;
+pub mod storage;
+pub mod sync;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::{Json, Router, http::StatusCode, routing::{get, post}};
+use tokio::sync::{Mutex, broadcast};
+
+/// Uniform error response body: `{"error": "..."}`.
+pub type ApiError = (StatusCode, Json<serde_json::Value>);
+
+/// Build an ApiError from a displayable failure (internal server errors).
+pub fn server_error(e: impl std::fmt::Display) -> ApiError {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": e.to_string() })),
+    )
+}
+
+/// Shared application state. `events` maps user_id -> broadcast sender so
+/// every SSE connection of a user receives each change signal.
+pub struct AppState {
+    pub pool: sqlx::PgPool,
+    pub data_dir: PathBuf,
+    pub jwt_secret: String,
+    pub events: Mutex<HashMap<i64, broadcast::Sender<()>>>,
+}
+
+pub type SharedState = Arc<AppState>;
+
+impl AppState {
+    pub fn new(pool: sqlx::PgPool, data_dir: PathBuf, jwt_secret: String) -> Self {
+        Self {
+            pool,
+            data_dir,
+            jwt_secret,
+            events: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// Broadcast a bare change signal to all live SSE connections of `user_id`.
+/// Errors are ignored (no listeners / lagged receivers): clients re-diff on
+/// connect, so missed signals are harmless by design.
+pub fn notify_changed(state: &SharedState, user_id: i64) {
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let mut map = state.events.lock().await;
+        let sender = map
+            .entry(user_id)
+            .or_insert_with(|| broadcast::channel(64).0);
+        // Dropping the returned receiver is fine: sender must stay alive.
+        let _ = sender.send(());
+    });
+}
+
+/// Idempotent schema bootstrap. Chosen over sqlx::migrate to keep the deploy
+/// surface minimal for iteration 2; called once at startup and in tests.
+pub async fn ensure_schema(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS users (
+            id            BIGSERIAL PRIMARY KEY,
+            email         TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            created_at    BIGINT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS file_meta (
+            id         BIGSERIAL PRIMARY KEY,
+            user_id    BIGINT NOT NULL REFERENCES users(id),
+            path       TEXT NOT NULL,
+            hash       TEXT NOT NULL,
+            size       BIGINT NOT NULL,
+            deleted    BOOLEAN NOT NULL DEFAULT FALSE,
+            updated_at BIGINT NOT NULL,
+            UNIQUE (user_id, path)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Full API router with state applied.
+pub fn router(state: SharedState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/api/auth/register", post(auth::register))
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/me", get(auth::me))
+        .route("/api/sync/push", post(sync::push))
+        .route("/api/sync/pull", post(sync::pull))
+        .route("/api/sync/sse", get(sync::sse))
+        .with_state(state)
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+pub async fn run() {
+    let addr = std::env::var("NOTER_ADDR").unwrap_or_else(|_| "127.0.0.1:18080".to_string());
+    let db_url = std::env::var("NOTER_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://noter:noter@127.0.0.1:15432/noter".to_string());
+    let jwt_secret =
+        std::env::var("NOTER_JWT_SECRET").unwrap_or_else(|_| "noter-dev-secret-change-me".to_string());
+    let data_dir = std::env::var("NOTER_DATA_DIR").unwrap_or_else(|_| "data".to_string());
+
+    let pool = match sqlx::postgres::PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&db_url)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "FATAL: cannot connect to PostgreSQL at {db_url}: {e}\n\
+                 Start the dev database first (see README.md):\n  \
+                 docker run -d --name noter-pg -p 127.0.0.1:15432:5432 \
+                 -e POSTGRES_USER=noter -e POSTGRES_PASSWORD=noter -e POSTGRES_DB=noter postgres:16-alpine"
+            );
+            std::process::exit(1);
+        }
+    };
+    println!("connected to PostgreSQL");
+
+    ensure_schema(&pool).await.expect("schema bootstrap failed");
+
+    let state = SharedState::new(AppState::new(pool, PathBuf::from(data_dir), jwt_secret));
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind failed");
+    println!("noter-server listening on http://{addr}");
+    axum::serve(listener, router(state)).await.expect("serve failed");
+}

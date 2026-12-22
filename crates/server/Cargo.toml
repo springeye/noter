@@ -7,5 +7,17 @@ license.workspace = true
 [dependencies]
 axum = { workspace = true }
 tokio = { workspace = true }
+tokio-stream = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+futures-core = { workspace = true }
+argon2 = { workspace = true }
+jsonwebtoken = { workspace = true }
+base64 = { workspace = true }
+noter-sync-engine = { path = "../sync-engine" }
 
 [dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+blake3 = { workspace = true }
