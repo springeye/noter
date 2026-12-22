@@ -1,7 +1,11 @@
 //! noter app shell: three-pane workspace (sidebar tree / editor / preview) with a
-//! top bar switching between Edit / Split / Preview modes. Static demo data only:
-//! no persistence, no sync. Preview renders the editor's Markdown through comrak
-//! into simple plain-text blocks.
+//! top bar switching between Edit / Split / Preview modes.
+//!
+//! Desktop: the note library is loaded at startup from a local directory
+//! (`NOTER_HOME`, falling back to `./notes` next to the executable) through
+//! [`noter_storage::DiskBackend`], and edits are written back with an ~800 ms
+//! debounce on a background thread. wasm32 has no disk backend: it keeps the
+//! static demo library.
 //!
 //! Mirrors `rune/examples/web-hello`: lib with `start()` (wasm-bindgen start on
 //! wasm32), thin `main.rs` bin for desktop. Colors are inlined from
@@ -9,13 +13,19 @@
 
 #![forbid(unsafe_code)]
 
-
 use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_task_at_line};
 
 use rune::tok::{self, radius, type_};
 use rune::{
     AppSpec, Color, Cx, El, ScrollSpec, TextEdit, col, el, oklch, row, text, text_input,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use noter_storage::StorageBackend;
 
 /// Accent from the design mockup (`--color-accent`), light / dark.
 fn accent(dark: bool) -> Color {
@@ -44,42 +54,54 @@ impl Mode {
     }
 }
 
-/// One selectable row in the static sidebar tree.
-struct TreeItem {
-    key: &'static str,
-    label: &'static str,
+/// One selectable row in the sidebar tree (built from the loaded library).
+struct TreeRow {
+    key: String,
+    label: String,
     depth: f32,
     dir: bool,
     /// Renders muted + struck-through style (the `.trash` node).
     trash: bool,
 }
 
-const TREE: &[TreeItem] = &[
-    TreeItem { key: "notes", label: "工作笔记", depth: 0.0, dir: true, trash: false },
-    TreeItem { key: "n1", label: "项目计划.md", depth: 1.0, dir: false, trash: false },
-    TreeItem { key: "n2", label: "会议记录.md", depth: 1.0, dir: false, trash: false },
-    TreeItem { key: "n3", label: "随想.md", depth: 1.0, dir: false, trash: false },
-    TreeItem { key: "sub", label: "子目录", depth: 1.0, dir: true, trash: false },
-    TreeItem { key: "n4", label: "调研笔记.md", depth: 2.0, dir: false, trash: false },
-    TreeItem { key: "trash", label: ".trash", depth: 0.0, dir: true, trash: true },
-];
-
-/// Sample Markdown loaded into the editor (includes task-list lines).
-const SAMPLE_MD: &str = "# 项目计划
-
-noter 三栏主界面的阶段性计划。
-
-## 待办
-
-- [x] 搭建应用壳（Rune）
-- [x] 目录树静态节点
-- [ ] 编辑器接入同步引擎
-- [ ] 预览富排版
-
-> 阶段产物，样式先内联，后续接入 design-system token。
-
-更多背景见 `docs/design.md`。
-";
+/// Build the tree rows for a sorted list of note paths: one row per ancestor
+/// directory (first time it appears) plus one row per file, then the folded
+/// `.trash` pseudo-entry.
+fn build_tree(paths: &[String]) -> Vec<TreeRow> {
+    let mut rows = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
+    for path in paths {
+        let segs: Vec<&str> = path.split('/').collect();
+        for d in 1..segs.len() {
+            let dir = segs[..d].join("/");
+            if !dirs.contains(&dir) {
+                dirs.push(dir.clone());
+                rows.push(TreeRow {
+                    key: dir.clone(),
+                    label: segs[d - 1].to_string(),
+                    depth: (d - 1) as f32,
+                    dir: true,
+                    trash: false,
+                });
+            }
+        }
+        rows.push(TreeRow {
+            key: path.clone(),
+            label: segs.last().copied().unwrap_or(path).to_string(),
+            depth: (segs.len().saturating_sub(1)) as f32,
+            dir: false,
+            trash: false,
+        });
+    }
+    rows.push(TreeRow {
+        key: ".trash".to_string(),
+        label: ".trash".to_string(),
+        depth: 0.0,
+        dir: true,
+        trash: true,
+    });
+    rows
+}
 
 /// Filter applied to the aggregated todo view.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,15 +121,23 @@ impl TaskFilter {
     }
 }
 
-/// One demo note contributing tasks to the aggregated todo view.
+/// One note of the library. The editable state lives in the note itself, so
+/// typing in the editor updates the aggregated todo view in real time.
 struct NoteDoc {
-    path: &'static str,
-    text: String,
+    path: String,
+    text: TextEdit,
 }
 
+/// Demo library used on wasm and as the desktop fallback (backend unusable or
+/// empty-without-seed). Same content as the previous static phase.
+const NOTE_PATHS: &[&str] = &[
+    "工作笔记/项目计划.md",
+    "工作笔记/会议记录.md",
+    "工作笔记/随想.md",
+    "工作笔记/子目录/调研笔记.md",
+];
+
 const TODO_NOTES: &[&str] = &[
-    // "工作笔记/项目计划.md" — same content as SAMPLE_MD (kept as separate copy
-    // so toggling in the todo view never shifts the editor demo).
     "# 项目计划
 
 noter 三栏主界面的阶段性计划。
@@ -153,36 +183,312 @@ noter 三栏主界面的阶段性计划。
 
 fn demo_notes() -> Vec<NoteDoc> {
     TODO_NOTES.iter().enumerate()
-        .map(|(i, md)| NoteDoc { path: NOTE_PATHS[i], text: (*md).to_string() })
+        .map(|(i, md)| NoteDoc { path: NOTE_PATHS[i].to_string(), text: TextEdit::new(*md) })
         .collect()
 }
 
-const NOTE_PATHS: &[&str] = &[
-    "工作笔记/项目计划.md",
-    "工作笔记/会议记录.md",
-    "工作笔记/随想.md",
-    "工作笔记/子目录/调研笔记.md",
-];
+/// Sample notes seeded into a fresh (empty) note home on desktop.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const WELCOME_MD: &str = "# 欢迎
+
+这是 noter 的本地笔记库，所有文件就保存在笔记目录里。
+
+- 直接编辑，内容会在停止输入约 0.8 秒后自动保存
+- 在左侧目录树点击任意笔记即可打开
+";
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const TASKS_MD: &str = "# 待办示例
+
+任务视图会聚合所有笔记里的 - [ ] 待办。
+
+- [ ] 在左侧打开「欢迎」看看预览 #ui
+- [ ] 把这个示例改成你自己的清单 #idea
+- [x] 完成第一次启动 #done
+";
 
 struct State {
     /// `None` = workspace (three-pane), `Some(_)` = aggregated todo view.
     todo_view: bool,
     mode: Mode,
-    selected: &'static str,
-    editor: TextEdit,
+    selected: Option<String>,
+    /// Spare edit state used when nothing is selected (keeps the lens total).
+    scratch: TextEdit,
     notes: Vec<NoteDoc>,
+    tree: Vec<TreeRow>,
     filter: TaskFilter,
+    /// Desktop: shared debounced-save core (`None` on wasm / demo fallback).
+    #[cfg(not(target_arch = "wasm32"))]
+    save: Option<Arc<Mutex<SaveCore>>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(target_arch = "wasm32")]
+    save: (),
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
+// ---------------------------------------------------------------------------
+// Desktop persistence: load + debounced write-back through DiskBackend.
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+const DEBOUNCE: Duration = Duration::from_millis(800);
+
+/// One pending (not yet flushed) note write.
+#[cfg(not(target_arch = "wasm32"))]
+struct Pending {
+    path: String,
+    text: String,
+    at: Instant,
+}
+
+/// Shared between the UI thread and the writer thread. The UI side snapshots
+/// the focused editor whenever its [`TextEdit::content_revision`] moved (the
+/// `on_edit` lens is a getter and may run before an edit lands, so the
+/// revision diff — checked in the lens and again every view build — captures
+/// the real trailing content ~800 ms after typing stops).
+#[cfg(not(target_arch = "wasm32"))]
+struct SaveCore {
+    backend: Arc<noter_storage::DiskBackend>,
+    rt: Arc<tokio::runtime::Runtime>,
+    /// Last editor revision observed for the currently open note.
+    last_rev: u64,
+    pending: Option<Pending>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SaveCore {
+    /// Diff the editor revision and snapshot a pending write when it moved.
+    /// Called from the `on_edit` lens and from every view build.
+    fn observe(&mut self, path: Option<&str>, editor: &TextEdit) {
+        let rev = editor.content_revision();
+        if rev == self.last_rev {
+            return;
+        }
+        self.last_rev = rev;
+        let Some(path) = path else { return };
+        self.pending = Some(Pending {
+            path: path.to_string(),
+            text: editor.text.clone(),
+            at: Instant::now(),
+        });
+    }
+
+    /// After switching notes (fresh `TextEdit`), re-baseline the revision so
+    /// opening a note never schedules a redundant write of unchanged content.
+    fn resync(&mut self, editor: &TextEdit) {
+        self.last_rev = editor.content_revision();
+    }
+}
+
+/// `NOTER_HOME` if set (non-empty), else `./notes` beside the executable.
+#[cfg(not(target_arch = "wasm32"))]
+fn noter_home() -> std::path::PathBuf {
+    if let Ok(home) = std::env::var("NOTER_HOME") {
+        if !home.trim().is_empty() {
+            return std::path::PathBuf::from(home);
+        }
+    }
+    let mut dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    dir.push("notes");
+    dir
+}
+
+/// Spawn the writer thread: flush a pending note ~800 ms after its last edit.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_writer(core: &Arc<Mutex<SaveCore>>) {
+    let core = Arc::clone(core);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let Ok(mut guard) = core.lock() else { continue };
+        let due = guard
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.at.elapsed() >= DEBOUNCE);
+        if !due {
+            continue;
+        }
+        let Some(p) = guard.pending.take() else { continue };
+        let backend = Arc::clone(&guard.backend);
+        let rt = Arc::clone(&guard.rt);
+        drop(guard);
+        if let Err(e) = rt.block_on(backend.write(&p.path, p.text.as_bytes())) {
+            eprintln!("noter: write {} failed: {e}", p.path);
+        }
+    });
+}
+
+/// Desktop startup: open the note home, seed two sample notes when it is
+/// empty, load every `.md` file. `None` falls back to the demo library.
+#[cfg(not(target_arch = "wasm32"))]
+fn init_desktop() -> Option<State> {
+    let backend = noter_storage::DiskBackend::new(noter_home()).ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let rt = Arc::new(rt);
+
+    // Fresh (empty) note home: put two sample notes in so the library, the
+    // editor and the todo view all have something real to show.
+    let empty = rt
+        .block_on(backend.list())
+        .map(|files| files.is_empty())
+        .unwrap_or(false);
+    if empty {
+        let _ = rt.block_on(backend.write("欢迎.md", WELCOME_MD.as_bytes()));
+        let _ = rt.block_on(backend.write("待办示例.md", TASKS_MD.as_bytes()));
+    }
+
+    let paths = rt.block_on(backend.list()).ok()?;
+    let md_paths: Vec<String> = paths.into_iter().filter(|p| p.ends_with(".md")).collect();
+    let mut notes = Vec::new();
+    for path in &md_paths {
+        let bytes = rt.block_on(backend.read(path)).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        notes.push(NoteDoc { path: path.clone(), text: TextEdit::new(text) });
+    }
+    if notes.is_empty() {
+        return None;
+    }
+
+    let selected = notes.first().map(|n| n.path.clone());
+    let tree = build_tree(&md_paths);
+    let last_rev = notes
+        .first()
+        .map(|n| n.text.content_revision())
+        .unwrap_or(0);
+    let save = Arc::new(Mutex::new(SaveCore {
+        backend: Arc::new(backend),
+        rt,
+        last_rev,
+        pending: None,
+    }));
+    spawn_writer(&save);
+
+    Some(State {
+        todo_view: false,
+        mode: Mode::Split,
+        selected,
+        scratch: TextEdit::new(String::new()),
+        notes,
+        tree,
+        filter: TaskFilter::All,
+        save: Some(save),
+    })
+}
+
+impl State {
+    /// Build the initial state: real library on desktop, demo library on wasm
+    /// or when the desktop backend is unusable.
+    fn init() -> State {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(state) = init_desktop() {
+            return state;
+        }
+        let notes = demo_notes();
+        let paths: Vec<String> = notes.iter().map(|n| n.path.clone()).collect();
+        let selected = notes.first().map(|n| n.path.clone());
+        State {
             todo_view: false,
             mode: Mode::Split,
-            selected: "n1",
-            editor: TextEdit::new(SAMPLE_MD),
-            notes: demo_notes(),
+            selected,
+            scratch: TextEdit::new(String::new()),
+            notes,
+            tree: build_tree(&paths),
             filter: TaskFilter::All,
+            #[cfg(not(target_arch = "wasm32"))]
+            save: None,
+            #[cfg(target_arch = "wasm32")]
+            save: (),
+        }
+    }
+
+    /// The edit state of the selected note (or the scratch buffer).
+    fn selected_edit(&self) -> &TextEdit {
+        let sel = self.selected.as_deref();
+        self.notes
+            .iter()
+            .find(|n| Some(n.path.as_str()) == sel)
+            .map(|n| &n.text)
+            .unwrap_or(&self.scratch)
+    }
+
+    /// `on_edit` lens: edit the selected note's text in place, so the todo
+    /// view and preview always see the live content.
+    fn editor_lens(&mut self) -> &mut TextEdit {
+        let sel = self.selected.clone();
+        match sel.and_then(|p| self.notes.iter_mut().find(|n| n.path == p)) {
+            Some(note) => &mut note.text,
+            None => &mut self.scratch,
+        }
+    }
+
+    /// Snapshot the focused editor into the debounced save slot when its
+    /// content revision moved. Runs from the `on_edit` lens and the view build.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn snapshot_edits(&self) {
+        let Some(save) = &self.save else { return };
+        if let Ok(mut core) = save.lock() {
+            core.observe(self.selected.as_deref(), self.selected_edit());
+        }
+    }
+
+    /// Open a note from the tree. Prefers the in-memory cache (no file I/O on
+    /// the UI thread); falls back to a backend read for uncached paths.
+    fn select_note(&mut self, path: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.notes.iter().any(|n| n.path == path) {
+            if let Some(save) = &self.save {
+                if let Ok(core) = save.lock() {
+                    let cached = core
+                        .rt
+                        .block_on(core.backend.read(path))
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok());
+                    if let Some(text) = cached {
+                        self.notes.push(NoteDoc { path: path.to_string(), text: TextEdit::new(text) });
+                    }
+                }
+            }
+        }
+        if self.notes.iter().any(|n| n.path == path) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(note) = self.notes.iter().find(|n| n.path == path) {
+                if let Some(save) = &self.save {
+                    if let Ok(mut core) = save.lock() {
+                        core.resync(&note.text);
+                    }
+                }
+            }
+            self.selected = Some(path.to_string());
+        }
+    }
+
+    /// Toggle one task line in the todo view and schedule the write-back.
+    fn toggle_task(&mut self, path: String, line: usize) {
+        {
+            let Some(note) = self.notes.iter_mut().find(|n| n.path == path) else {
+                return;
+            };
+            let text = toggle_task_at_line(&note.text.text, line);
+            note.text = TextEdit::new(text);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(save) = &self.save {
+            let text = self
+                .notes
+                .iter()
+                .find(|n| n.path == path)
+                .map(|n| n.text.text.clone());
+            if let (Ok(mut core), Some(text)) = (save.lock(), text) {
+                core.pending = Some(Pending {
+                    path,
+                    text,
+                    at: Instant::now(),
+                });
+            }
         }
     }
 }
@@ -306,6 +612,12 @@ fn list_item_text(item: &ListItem) -> Vec<Inline> {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Catch the trailing edit on rebuilds too: the lens may run before the
+    // runtime applies the change, and Split/Preview rebuild whenever the
+    // editor text they render changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    s.snapshot_edits();
+
     let dark = cx.system_dark();
     let t = tok::theme(dark);
     let accent = accent(dark);
@@ -344,7 +656,7 @@ fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
             .on_press(move |st: &mut State| { st.mode = mode; st.todo_view = false; })
     };
     let open_count = |notes: &[NoteDoc], done: bool| {
-        notes.iter().map(|n| extract_tasks(&n.text)).flatten()
+        notes.iter().map(|n| extract_tasks(&n.text.text)).flatten()
             .filter(|task| task.checked == done).count()
     };
     let todo_total = open_count(&s.notes, true) + open_count(&s.notes, false);
@@ -366,16 +678,16 @@ fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
         .child(text("已同步").key("sync").font(type_::LABEL).color(sync_ok()))
 }
 
-/// Aggregated todo view: tasks from every demo note, grouped by source file.
+/// Aggregated todo view: tasks from every note, grouped by source file.
 fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
     // One toggle closes a task; the count from the top bar is mirrored here
     // via a per-filter tally shown in the filter row.
     let count_done = |notes: &[NoteDoc]| {
-        notes.iter().map(|n| extract_tasks(&n.text)).flatten()
+        notes.iter().map(|n| extract_tasks(&n.text.text)).flatten()
             .filter(|task| task.checked).count()
     };
     let count_all = |notes: &[NoteDoc]| {
-        notes.iter().map(|n| extract_tasks(&n.text)).flatten().count()
+        notes.iter().map(|n| extract_tasks(&n.text.text)).flatten().count()
     };
     let (done_total, all_total) = (count_done(&s.notes), count_all(&s.notes));
 
@@ -390,7 +702,7 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
     let mut body = col().key("todo-body").w_full().gap(8.0);
     let mut shown = 0usize;
     for note in &s.notes {
-        let tasks = extract_tasks(&note.text);
+        let tasks = extract_tasks(&note.text.text);
         let visible: Vec<_> = tasks.iter()
             .filter(|task| match s.filter {
                 TaskFilter::All => true,
@@ -403,10 +715,10 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
         }
         shown += visible.len();
         let done_in_note = tasks.iter().filter(|task| task.checked).count();
-        let path = note.path;
+        let path = note.path.clone();
         let mut group = col().key(format!("group-{path}")).w_full().gap(4.0);
         group = group.child(row().key(format!("group-head-{path}")).w_full().gap(8.0).center_y()
-            .child(text(path).key(format!("group-title-{path}"))
+            .child(text(note.path.clone()).key(format!("group-title-{path}"))
                 .font(type_::SECTION).color(t.text))
             .child(text(format!("{done_in_note}/{}", tasks.len()))
                 .key(format!("group-badge-{path}")).font(type_::SECTION)
@@ -415,14 +727,11 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
             let line = task.line;
             let mark = if task.checked { "☑" } else { "☐" };
             let mark_color = if task.checked { sync_ok() } else { accent };
+            let task_path = path.clone();
             let mut task_row = row().key(format!("task-{path}-{line}")).w_full()
                 .px(8.0).py(4.0).gap(8.0).center_y().radius(radius::SM)
                 .fill(Color::TRANSPARENT)
-                .on_press(move |st: &mut State| {
-                    if let Some(note) = st.notes.iter_mut().find(|n| n.path == path) {
-                        note.text = toggle_task_at_line(&note.text, line);
-                    }
-                })
+                .on_press(move |st: &mut State| st.toggle_task(task_path.clone(), line))
                 .child(text(mark).key(format!("task-mark-{path}-{line}"))
                     .font(type_::BODY).color(mark_color))
                 .child(text(task.text.clone()).key(format!("task-text-{path}-{line}"))
@@ -463,19 +772,24 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
             .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
-/// Left pane: static two-level note tree plus collapsed `.trash`; click selects.
+/// Left pane: the note tree built from the loaded library; click opens a note.
 fn sidebar(s: &State, t: tok::Theme) -> El {
     let mut list = col().key("tree").w_full().gap(2.0);
-    for item in TREE {
-        let key = item.key;
-        let selected = s.selected == key;
+    for item in &s.tree {
+        let selected = s.selected.as_deref() == Some(item.key.as_str());
         let label_color = if item.trash { t.text_secondary } else { t.text };
         let prefix = if item.dir { "▾ " } else { "  " };
-        let mut row = row().key(format!("tree-{key}")).w_full().h(32.0)
+        let row_key = item.key.clone();
+        let is_file = !item.dir && !item.trash;
+        let mut row = row().key(format!("tree-{}", item.key)).w_full().h(32.0)
             .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
             .radius(radius::SM)
             .fill(if selected { t.control_track } else { Color::TRANSPARENT })
-            .on_press(move |st: &mut State| st.selected = key)
+            .on_press(move |st: &mut State| {
+                if is_file {
+                    st.select_note(&row_key);
+                }
+            })
             .child(text(format!("{prefix}{}", item.label))
                 .font(if item.dir { type_::LABEL } else { type_::BODY })
                 .color(label_color));
@@ -493,24 +807,33 @@ fn sidebar(s: &State, t: tok::Theme) -> El {
         .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))
 }
 
-/// Middle pane: multi-line Rune text input loaded with the sample Markdown.
+/// Middle pane: multi-line Rune text input bound to the selected note.
 fn editor_pane(s: &State, t: tok::Theme) -> El {
+    let title = s.selected.clone().unwrap_or_else(|| "Untitled.md".to_string());
+    let edit = s.selected_edit();
     col().key("editor").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(t.card)
-        .child(text("Untitled.md").key("editor-title").font(type_::SECTION)
+        .child(text(title).key("editor-title").font(type_::SECTION)
             .color(t.text_secondary))
         .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0).radius(radius::SM)
             .fill(t.control_track)
-            .child(text_input(&s.editor, tok::type_::BODY)
+            .child(text_input(edit, tok::type_::BODY)
                 .key("editor-input")
                 .w_full().h_full().padding(8.0)
                 .color(t.text)
-                .on_edit(|st: &mut State| &mut st.editor)))
+                .on_edit(|st: &mut State| {
+                    // Snapshot now too: this runs before the runtime applies
+                    // the edit, so the revision diff picks up the previous
+                    // edit's content; the view build catches the trailing one.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    st.snapshot_edits();
+                    st.editor_lens()
+                })))
 }
 
 /// Right pane: "预览" title + noter-markdown tree rendered as styled blocks.
 fn preview_pane(s: &State, t: tok::Theme) -> El {
-    let doc: Document = noter_markdown::parse_document_tree(&s.editor.text);
+    let doc: Document = noter_markdown::parse_document_tree(&s.selected_edit().text);
     let empty = doc.blocks.is_empty();
     let mut body = render_blocks(col().key("preview-body").w_full().gap(8.0), t, &doc.blocks);
     if empty {
@@ -528,6 +851,6 @@ fn preview_pane(s: &State, t: tok::Theme) -> El {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
-    let app = rune::App::new(AppSpec::new("noter", (1280.0, 800.0), State::default, view));
+    let app = rune::App::new(AppSpec::new("noter", (1280.0, 800.0), State::init, view));
     app.run();
 }

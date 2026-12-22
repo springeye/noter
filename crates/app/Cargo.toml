@@ -11,5 +11,10 @@ crate-type = ["cdylib", "rlib"]
 rune = { workspace = true }
 noter-markdown = { path = "../markdown" }
 
+# Desktop-only: local-disk persistence (wasm keeps the static demo path).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+noter-storage = { path = "../storage" }
+tokio = { workspace = true }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }
