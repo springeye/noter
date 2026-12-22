@@ -109,6 +109,9 @@ All variables in one place. `Where read` says which binary parses it and when.
 | `NOTER_MAX_FILE_SIZE` | `5242880` (5 MB) | server startup (`AppState::new`) | Max accepted file size per push entry in bytes; larger files are rejected with `ok:false` + reason |
 | `NOTER_RATE_LIMIT` | `60` | server startup (`AppState::new`) | Max push requests per user per 60s fixed window; excess requests get `429 {error}` |
 | `NOTER_CORS_ORIGINS` | unset | server startup (`run()`) | CORS origin policy for cross-origin Web clients — see "CORS" below |
+| `NOTER_GITHUB_CLIENT_ID` | unset | server startup (`AppState::new`) | GitHub OAuth app client id; all three `NOTER_GITHUB_*` vars must be set or `/api/auth/github` returns `501 {error: "github oauth not configured"}` |
+| `NOTER_GITHUB_SECRET` | unset | server startup (`AppState::new`) | GitHub OAuth app client secret |
+| `NOTER_GITHUB_REDIRECT_URL` | unset | server startup (`AppState::new`) | Frontend URL GitHub redirects back to; also the base of the post-login redirect (`<url>#token=<jwt>`) |
 | `DATABASE_URL` | — | `#[sqlx::test]` (tests only) | Base connection string for the throwaway per-test databases; the server itself never reads it |
 
 `.env` mirrors the `NOTER_*` vars for local dev (gitignored). The server does
@@ -181,6 +184,8 @@ values are lowercase blake3 hex; `content_base64` is standard base64.
 | `POST /api/auth/register` | `{email, password}` (password ≥ 8 chars) | `201 {id, email}` | `400 {error}` invalid email / password too short; `409 {error}` email already registered |
 | `POST /api/auth/login` | `{email, password}` | `200 {token}` (JWT HS256, valid 7 days) | `401 {error}` |
 | `GET /api/auth/me` | Bearer | `200 {id, email}` | `401 {error}` |
+| `GET /api/auth/github` | — | `302` to GitHub authorize page (requires the three `NOTER_GITHUB_*` vars) | `501 {error}` when OAuth is not configured |
+| `GET /api/auth/github/callback?code=...` | — | `302` to `<NOTER_GITHUB_REDIRECT_URL>#token=<jwt>`; frontend reads the token from the URL fragment | `400 {error}` bad GitHub exchange / no usable email; `501 {error}` not configured |
 | `POST /api/sync/push` | Bearer + array of changes `[{path, hash, size, content_base64, deleted}]` | `200 [{path, ok, reason?}]` (`reason` present only when `ok:false`) | `401 {error}`; over rate limit `429 {error}`; server fault `500 {error}` |
 | `POST /api/sync/pull` | Bearer + `{snapshots: [{path, hash}]}` | `200 {to_pull: [{path, hash, size, content_base64}], to_delete: [path], conflicts: [path]}` | same as above |
 | `GET /api/sync/sse` | Bearer | `200` `text/event-stream`; one `event: changed` is broadcast after each push is persisted (signal-only payload, no replay) | `401 {error}` |

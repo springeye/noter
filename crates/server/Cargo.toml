@@ -15,6 +15,7 @@ futures-core = { workspace = true }
 argon2 = { workspace = true }
 jsonwebtoken = { workspace = true }
 base64 = { workspace = true }
+reqwest = { workspace = true }
 tower-http = { version = "0.6", features = ["cors"] }
 noter-sync-engine = { path = "../sync-engine" }
 
@@ -22,3 +23,4 @@ noter-sync-engine = { path = "../sync-engine" }
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 blake3 = { workspace = true }
+wiremock = "0.6"

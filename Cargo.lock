@@ -1880,6 +1880,7 @@ dependencies = [
  "futures-core",
  "jsonwebtoken",
  "noter-sync-engine",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
@@ -1888,6 +1889,7 @@ dependencies = [
  "tokio-stream",
  "tower",
  "tower-http",
+ "wiremock",
 ]
 
 [[package]]

@@ -10,6 +10,7 @@
 
 pub mod auth;
 pub mod cors;
+pub mod oauth;
 pub mod storage;
 pub mod sync;
 
@@ -46,6 +47,19 @@ pub struct AppState {
     pub rate_limit: u32,
     /// Per-user push rate counters: user_id -> (count, window_start_secs).
     pub push_counters: Mutex<HashMap<i64, (u32, u64)>>,
+    /// GitHub OAuth client id (NOTER_GITHUB_CLIENT_ID); None = OAuth disabled.
+    pub github_client_id: Option<String>,
+    /// GitHub OAuth client secret (NOTER_GITHUB_SECRET).
+    pub github_client_secret: Option<String>,
+    /// Frontend URL GitHub redirects back to (NOTER_GITHUB_REDIRECT_URL);
+    /// also the fragment-redirect target after a successful callback.
+    pub github_redirect_url: Option<String>,
+    /// GitHub web base (token/authorize endpoints). Overridable in tests.
+    pub github_web_base: String,
+    /// GitHub REST API base (/user, /user/emails). Overridable in tests.
+    pub github_api_base: String,
+    /// Shared HTTP client for outbound OAuth calls.
+    pub http_client: reqwest::Client,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -67,6 +81,12 @@ impl AppState {
             max_file_size: env_u64("NOTER_MAX_FILE_SIZE", 5 * 1024 * 1024),
             rate_limit: env_u64("NOTER_RATE_LIMIT", 60) as u32,
             push_counters: Mutex::new(HashMap::new()),
+            github_client_id: std::env::var("NOTER_GITHUB_CLIENT_ID").ok(),
+            github_client_secret: std::env::var("NOTER_GITHUB_SECRET").ok(),
+            github_redirect_url: std::env::var("NOTER_GITHUB_REDIRECT_URL").ok(),
+            github_web_base: "https://github.com".to_string(),
+            github_api_base: "https://api.github.com".to_string(),
+            http_client: reqwest::Client::new(),
         }
     }
 }
@@ -123,6 +143,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/auth/register", post(auth::register))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/me", get(auth::me))
+        .route("/api/auth/github", get(oauth::github_start))
+        .route("/api/auth/github/callback", get(oauth::github_callback))
         .route("/api/sync/push", post(sync::push))
         .route("/api/sync/pull", post(sync::pull))
         .route("/api/sync/sse", get(sync::sse))

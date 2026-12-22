@@ -81,7 +81,7 @@ impl FromRequestParts<SharedState> for AuthUser {
     }
 }
 
-fn issue_token(state: &SharedState, user_id: i64) -> Result<String, ApiError> {
+pub(crate) fn issue_token(state: &SharedState, user_id: i64) -> Result<String, ApiError> {
     let exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() + 7 * 24 * 3600)
@@ -167,6 +167,17 @@ pub async fn login(
 
     let token = match found {
         Some((id, stored)) => {
+            // Empty password_hash marks an OAuth-only account: there is no
+            // local password to verify, so fail with an explicit message
+            // instead of a generic 401.
+            if stored.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "this account signs in with GitHub OAuth; password login is not available"
+                    })),
+                ));
+            }
             let parsed = PasswordHash::new(&stored).map_err(server_error)?;
             let ok = Argon2::default()
                 .verify_password(req.password.as_bytes(), &parsed)
