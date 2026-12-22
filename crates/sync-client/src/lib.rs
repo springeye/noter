@@ -5,7 +5,7 @@
 //! - POST /api/auth/login    {email,password} -> 200 {token}
 //! - GET  /api/auth/me (Bearer)               -> 200 {id,email}
 //! - POST /api/sync/push (Bearer) [{path,hash,size,content_base64,deleted}]
-//!     -> {results:[{path,ok,reason?}]}
+//!     -> [{path,ok,reason?}] (bare array — keep in sync with the server!)
 //! - POST /api/sync/pull (Bearer) {snapshots:[{path,hash}]}
 //!     -> {to_pull:[{path,hash,size,content_base64}], to_delete:[path], conflicts:[path]}
 //! - GET  /api/sync/sse (Bearer) -> text/event-stream, event "changed"
@@ -226,9 +226,12 @@ impl SyncClient {
     /// POST /api/sync/push. Returns one result per entry, in order.
     pub async fn push(&self, entries: Vec<PushEntry>) -> Result<Vec<PushResult>, Error> {
         let _ = self.require_token()?;
-        let resp: PushResponse =
+        // Wire contract: the server responds with a BARE ARRAY of results
+        // ([{path, ok, reason?}]), NOT a {"results": [...]} wrapper — see
+        // crates/server/src/sync.rs push handler and the README API table.
+        let results: Vec<PushResult> =
             self.send_json(reqwest::Method::POST, "/api/sync/push", Some(&entries)).await?;
-        Ok(resp.results)
+        Ok(results)
     }
 
     /// POST /api/sync/pull. `snapshots` is the client's local (path, hash)
@@ -301,12 +304,6 @@ impl SyncClient {
 
         response.json().await.map_err(Error::from)
     }
-}
-
-/// Body of POST /api/sync/push.
-#[derive(Debug, Deserialize)]
-struct PushResponse {
-    results: Vec<PushResult>,
 }
 
 /// Body of POST /api/sync/pull. Private; exists only to shape the request.
@@ -427,12 +424,11 @@ mod tests {
             .and(body_partial_json(serde_json::json!([
                 {"path": "a.md", "hash": "h1", "size": 3, "content_base64": "YWJj", "deleted": false},
                 {"path": "b.md", "hash": "h2", "deleted": true}])))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "results": [
-                    {"path": "a.md", "ok": true},
-                    {"path": "b.md", "ok": false, "reason": "bad path"}
-                ]
-            })))
+            // Server responds with a bare array (wire contract).
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"path": "a.md", "ok": true},
+                {"path": "b.md", "ok": false, "reason": "bad path"}
+            ])))
             .expect(1)
             .mount(&server)
             .await;
@@ -509,9 +505,8 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/sync/push"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "results": [{"path": "a.md", "ok": true, "future_field": 42}]
-            })))
+            .respond_with(ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([{"path": "a.md", "ok": true, "future_field": 42}])))
             .mount(&server)
             .await;
 
