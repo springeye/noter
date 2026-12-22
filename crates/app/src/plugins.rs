@@ -33,7 +33,8 @@ use noter_plugin_api::{
     CommandDef, Envelope, EnvelopeBody, EventSubscription, PanelDef, PanelSlot, Permission,
     PluginError, PluginManifest, API_VERSION,
 };
-use noter_plugin_host::{HostApi, MockHostApi, WasmtimePlugin};
+use noter_plugin_host::{HostApi, WasmtimePlugin};
+use noter_storage::StorageBackend;
 
 /// Plugin id of the bundled demo plugin.
 pub const DEMO_PLUGIN_ID: &str = "demo-plugin";
@@ -66,6 +67,136 @@ const DEMO_PLUGIN_WAT: &str = r#"
     (i32.const 131072)))
 "#;
 
+/// Real host-side API: serves plugin `notes.read` / `notes.write` through
+/// the app's shared [`crate::SaveCore`] (DiskBackend + debounced writer
+/// thread). `network.fetch` is not supported this milestone (the network
+/// proxy is deferred to a later iteration).
+///
+/// Concurrency: calls arrive from the plugin worker (wasmtime call), so
+/// every disk access clones the backend/runtime handles out of the
+/// `SaveCore` mutex and blocks on the dedicated IO runtime — the same
+/// pattern the writer thread and sync hooks use. No lock is held across
+/// an awaited/blocking IO call, and the lock order is always
+/// plugins → SaveCore (never the reverse), so no deadlock is possible.
+pub struct AppHostApi {
+    /// Shared save core (`None` in demo fallback mode: no disk home).
+    save: Option<Arc<Mutex<crate::SaveCore>>>,
+    /// External (plugin) writes pending application to the UI note cache.
+    /// Drained on the UI thread by `State::drain_plugin_writes` during the
+    /// view build: open editors get their `TextEdit` replaced and any
+    /// debounced pending write for the same path is dropped, so the writer
+    /// thread cannot clobber the plugin write with stale editor content.
+    inbox: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl AppHostApi {
+    /// Build the real host api on top of the app's save core.
+    pub fn new(save: Option<Arc<Mutex<crate::SaveCore>>>) -> Self {
+        AppHostApi { save, inbox: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    /// Take the external writes accumulated so far (UI-thread drain).
+    pub fn take_writes(&self) -> Vec<(String, String)> {
+        let mut inbox = self
+            .inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *inbox)
+    }
+}
+
+impl HostApi for AppHostApi {
+    fn handle(
+        &self,
+        _plugin: &str,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, PluginError> {
+        match method {
+            "notes.read" => {
+                let Some(save) = &self.save else {
+                    return Err(PluginError::Envelope(
+                        "note storage unavailable (demo mode has no disk home)".into(),
+                    ));
+                };
+                let path = params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        PluginError::Envelope("params.path must be a string".into())
+                    })?;
+                // Prefer a not-yet-flushed editor edit over the stale disk
+                // copy so a read never lags behind pending typing.
+                {
+                    let core = save.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(p) = &core.pending {
+                        if p.path == path {
+                            return Ok(serde_json::json!({
+                                "path": path,
+                                "content": p.text,
+                            }));
+                        }
+                    }
+                }
+                let (backend, rt) = {
+                    let core = save.lock().unwrap_or_else(|e| e.into_inner());
+                    (Arc::clone(&core.backend), Arc::clone(&core.rt))
+                };
+                let bytes = rt
+                    .block_on(backend.read(path))
+                    .map_err(|e| PluginError::Envelope(format!("read failed: {e}")))?;
+                let content = String::from_utf8(bytes).map_err(|_| {
+                    PluginError::Envelope("note is not valid UTF-8".into())
+                })?;
+                Ok(serde_json::json!({ "path": path, "content": content }))
+            }
+            "notes.write" => {
+                let Some(save) = &self.save else {
+                    return Err(PluginError::Envelope(
+                        "note storage unavailable (demo mode has no disk home)".into(),
+                    ));
+                };
+                let path = params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        PluginError::Envelope("params.path must be a string".into())
+                    })?;
+                let content = params
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        PluginError::Envelope("params.content must be a string".into())
+                    })?;
+                let (backend, rt) = {
+                    let core = save.lock().unwrap_or_else(|e| e.into_inner());
+                    (Arc::clone(&core.backend), Arc::clone(&core.rt))
+                };
+                rt.block_on(backend.write(path, content.as_bytes()))
+                    .map_err(|e| PluginError::Envelope(format!("write failed: {e}")))?;
+                self.inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((path.to_owned(), content.to_owned()));
+                Ok(serde_json::json!({ "status": "ok" }))
+            }
+            // Registration / subscription points: accepted (the app reads
+            // its static extension-point table; the ABI has no discovery
+            // flow yet), no storage needed.
+            "ui.registerPanel" | "commands.register" | "events.subscribe" => {
+                Ok(serde_json::json!({ "status": "ok" }))
+            }
+            // Deferred: the network proxy ships in a later iteration.
+            "network.fetch" => Err(PluginError::Envelope(
+                "network.fetch is not supported yet".into(),
+            )),
+            other => Err(PluginError::Envelope(format!(
+                "unknown host method `{other}`"
+            ))),
+        }
+    }
+}
+
 /// One instantiated plugin: the wasmtime instance plus the static
 /// extension points it contributes (see `extension_points_for`).
 struct HostedPlugin {
@@ -80,16 +211,17 @@ struct HostedPlugin {
 /// the BTreeMap-free `entries` vec below).
 struct WasmHost {
     engine: Engine,
-    /// Host-side request servicing. `MockHostApi` is the working default
-    /// until the app wires its real note/network backend in.
-    api: Arc<dyn HostApi>,
+    /// Host-side request servicing: the real app backend (note reads and
+    /// writes through the shared SaveCore; `network.fetch` unsupported).
+    api: Arc<AppHostApi>,
     plugins: BTreeMap<String, HostedPlugin>,
 }
 
 impl WasmHost {
     /// Engine failure is practically unreachable; an empty host simply
-    /// instantiates nothing.
-    fn new() -> Self {
+    /// instantiates nothing. `save` is the app's shared debounced-save
+    /// core (`None` in demo fallback mode: every note request errors).
+    fn new(save: Option<Arc<Mutex<crate::SaveCore>>>) -> Self {
         let engine = WasmtimePlugin::engine().unwrap_or_else(|_| {
             // A throwaway config-less engine; every later instantiate call
             // will fail with its own load error.
@@ -97,7 +229,7 @@ impl WasmHost {
         });
         WasmHost {
             engine,
-            api: Arc::new(MockHostApi::new()),
+            api: Arc::new(AppHostApi::new(save)),
             plugins: BTreeMap::new(),
         }
     }
@@ -122,7 +254,7 @@ impl WasmHost {
             manifest,
             &caps,
             wasm,
-            Arc::clone(&self.api),
+            Arc::clone(&self.api) as Arc<dyn HostApi>,
         )?;
         self.plugins.insert(
             manifest.name.clone(),
@@ -185,7 +317,7 @@ impl Plugins {
     /// Empty registry (demo fallback state: no disk home to scan).
     pub fn empty() -> Self {
         Plugins {
-            host: WasmHost::new(),
+            host: WasmHost::new(None),
             entries: Vec::new(),
             load_errors: Vec::new(),
             event_log: Vec::new(),
@@ -195,12 +327,22 @@ impl Plugins {
 
     /// Scan `<root>/plugins/*/plugin.json`, seed the demo plugin when it
     /// is missing, validate every manifest and instantiate each entry
-    /// wasm in the shared wasmtime engine.
-    pub fn load(root: &Path) -> Plugins {
+    /// wasm in the shared wasmtime engine. `save` is the app's shared
+    /// debounced-save core backing the real host api.
+    pub fn load(
+        root: &Path,
+        save: Option<Arc<Mutex<crate::SaveCore>>>,
+    ) -> Plugins {
         let plugins_dir = plugin_dir(root);
         seed_demo_plugin(&plugins_dir);
 
-        let mut out = Plugins::empty();
+        let mut out = Plugins {
+            host: WasmHost::new(save),
+            entries: Vec::new(),
+            load_errors: Vec::new(),
+            event_log: Vec::new(),
+            corr: 0,
+        };
         let Ok(dir_iter) = std::fs::read_dir(&plugins_dir) else {
             // No plugins directory (or unreadable): empty state, not an error.
             return out;
@@ -283,6 +425,25 @@ impl Plugins {
         if let Some(e) = self.entries.iter_mut().find(|e| e.manifest.name == name) {
             e.enabled = enabled;
         }
+    }
+
+    /// Direct host-api call, bypassing the wasm guest (used by tests and
+    /// available for future host-side plumbing). Capability checks still
+    /// apply on the guest path; this raw entry point is for trusted use.
+    #[allow(dead_code)] // test helper; kept pub for future host plumbing
+    pub fn host_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, PluginError> {
+        self.host.api.handle("host", method, &params)
+    }
+
+    /// Take the external (plugin) note writes accumulated since the last
+    /// drain. The UI thread calls this during the view build and applies
+    /// them to the open-editor cache (see `State::drain_plugin_writes`).
+    pub fn take_plugin_writes(&self) -> Vec<(String, String)> {
+        self.host.api.take_writes()
     }
 
     /// Fire a host event: every enabled plugin subscribed to `ev` gets one
@@ -451,7 +612,7 @@ mod tests {
     fn load_discovers_demo_plugin_and_registers_points() {
         let root = std::env::temp_dir().join(format!("noter-plugins-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let mut p = Plugins::load(&root);
+        let mut p = Plugins::load(&root, None);
         assert_eq!(p.entries.len(), 1, "demo plugin must be seeded + discovered");
         assert_eq!(p.entries[0].manifest.name, DEMO_PLUGIN_ID);
         assert!(p.load_errors.is_empty(), "{:?}", p.load_errors);
@@ -492,7 +653,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let p = Plugins::load(&root);
+        let p = Plugins::load(&root, None);
         // The demo plugin is seeded, instantiated and discovered; the bad
         // one is skipped into load_errors.
         assert_eq!(p.entries.len(), 1);
@@ -507,7 +668,7 @@ mod tests {
         let demo_dir = root.join("plugins").join(DEMO_PLUGIN_ID);
         std::fs::create_dir_all(&demo_dir).unwrap();
         // Reuse the seeded demo wasm with a future api_version manifest.
-        let p = Plugins::load(&root);
+        let p = Plugins::load(&root, None);
         assert_eq!(p.entries.len(), 1);
         let wasm = std::fs::read(demo_dir.join("demo.wasm")).unwrap();
         let stale_dir = root.join("plugins").join("stale-plugin");
@@ -521,7 +682,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(stale_dir.join("stale.wasm"), wasm).unwrap();
-        let mut p = Plugins::load(&root);
+        let mut p = Plugins::load(&root, None);
         assert_eq!(p.entries.len(), 1, "only the demo plugin must load");
         assert_eq!(p.load_errors.len(), 1);
         assert!(p.load_errors[0].contains("api version incompatible"));
@@ -536,7 +697,7 @@ mod tests {
         // The wat-compiled seed binary must instantiate on its own.
         let root = std::env::temp_dir().join(format!("noter-plugins-wasm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let p = Plugins::load(&root);
+        let p = Plugins::load(&root, None);
         assert!(p.load_errors.is_empty());
         let wasm = std::fs::read(root.join("plugins").join(DEMO_PLUGIN_ID).join("demo.wasm")).unwrap();
         let engine = WasmtimePlugin::engine().unwrap();
@@ -553,7 +714,7 @@ mod tests {
             &manifest,
             &caps,
             &wasm,
-            Arc::new(MockHostApi::new()),
+            Arc::new(AppHostApi::new(None)),
         )
         .unwrap();
         let resp = plugin
@@ -568,6 +729,80 @@ mod tests {
             EnvelopeBody::Response { result } => assert_eq!(result["status"], "ok"),
             other => panic!("expected response envelope, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plugin_host_api_reads_and_writes_real_notes() {
+        let root =
+            std::env::temp_dir().join(format!("noter-plugins-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let backend = noter_storage::DiskBackend::new(&root).unwrap();
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        rt.block_on(backend.write("Welcome.md", b"# Welcome")).unwrap();
+        let save = Arc::new(Mutex::new(crate::SaveCore {
+            backend: Arc::new(backend),
+            rt,
+            last_rev: 0,
+            pending: None,
+            client: crate::SyncClient::new(crate::DEFAULT_SERVER).unwrap(),
+            base_url: String::new(),
+            sync_busy: false,
+            debounce: std::time::Duration::from_millis(800),
+        }));
+        let mut p = Plugins::load(&root, Some(Arc::clone(&save)));
+
+        // notes.read round-trips the real file content.
+        let got = p
+            .host_call("notes.read", serde_json::json!({ "path": "Welcome.md" }))
+            .unwrap();
+        assert_eq!(got["content"], "# Welcome");
+
+        // notes.write lands on disk through the backend and reads back.
+        let st = p
+            .host_call(
+                "notes.write",
+                serde_json::json!({ "path": "From Plugin.md", "content": "hello" }),
+            )
+            .unwrap();
+        assert_eq!(st["status"], "ok");
+        let got = p
+            .host_call("notes.read", serde_json::json!({ "path": "From Plugin.md" }))
+            .unwrap();
+        assert_eq!(got["content"], "hello");
+        let on_disk = std::fs::read(root.join("From Plugin.md")).unwrap();
+        assert_eq!(on_disk, b"hello", "the plugin write must hit the real disk");
+
+        // The write is queued once for the UI note cache, then drained.
+        assert_eq!(
+            p.take_plugin_writes(),
+            vec![("From Plugin.md".to_string(), "hello".to_string())]
+        );
+        assert!(p.take_plugin_writes().is_empty());
+
+        // A pending editor edit wins over the stale disk copy.
+        {
+            let mut core = save.lock().unwrap();
+            core.pending = Some(crate::Pending {
+                path: "Welcome.md".into(),
+                text: "# Draft".into(),
+                at: std::time::Instant::now(),
+            });
+        }
+        let got = p
+            .host_call("notes.read", serde_json::json!({ "path": "Welcome.md" }))
+            .unwrap();
+        assert_eq!(got["content"], "# Draft");
+
+        // network.fetch is unsupported this milestone.
+        let err = p.host_call("network.fetch", serde_json::json!({})).unwrap_err();
+        assert!(err.to_string().contains("not supported"), "{err}");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

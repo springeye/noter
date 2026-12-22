@@ -804,8 +804,9 @@ fn init_desktop() -> Option<State> {
     // Plugin registry: scan <home>/plugins/*/plugin.json and instantiate
     // each entry wasm in the wasmtime host (demo plugin is seeded on
     // first run). Shared with the sync hook.
-    let plugins: crate::plugins::SharedPlugins =
-        Arc::new(Mutex::new(crate::plugins::Plugins::load(&noter_home())));
+    let plugins: crate::plugins::SharedPlugins = Arc::new(Mutex::new(
+        crate::plugins::Plugins::load(&noter_home(), Some(Arc::clone(&save))),
+    ));
     let handles = Arc::new(SyncHandles {
         core: Arc::clone(&save),
         ui: Arc::new(Mutex::new(SyncUi::default())),
@@ -1040,6 +1041,8 @@ impl State {
         if self.trash_open {
             self.trash_load();
         }
+        crate::plugins::lock_plugins(&self.plugins)
+            .on_event(noter_plugin_api::EventSubscription::NoteChanged);
     }
 
     /// Restore a soft-deleted note to its original path, then refresh the
@@ -1057,6 +1060,8 @@ impl State {
         }
         self.refresh_library();
         self.trash_load();
+        crate::plugins::lock_plugins(&self.plugins)
+            .on_event(noter_plugin_api::EventSubscription::NoteChanged);
     }
 
     /// Empty the whole trash (`DiskBackend::purge`). Two-step confirm: the
@@ -1098,10 +1103,16 @@ impl State {
     /// thread). No-op on wasm (no disk backend) and in demo fallback mode.
     #[cfg(not(target_arch = "wasm32"))]
     fn flush_pending_save(&mut self) {
+        // Apply any plugin writes first so a same-path pending editor write
+        // does not immediately clobber the plugin's content.
+        self.drain_plugin_writes();
         self.snapshot_edits();
         // Plugin event hook: user-triggered save.
         crate::plugins::lock_plugins(&self.plugins)
             .on_event(noter_plugin_api::EventSubscription::SaveRequested);
+        // The event dispatch may itself write through notes.write: drop the
+        // pending editor write for any path a plugin just wrote.
+        self.drain_plugin_writes();
         let Some(save) = &self.save else { return };
         let Ok(mut core) = save.lock() else { return };
         let Some(p) = core.pending.take() else { return };
@@ -1138,6 +1149,9 @@ impl State {
     fn run_plugin_command(&mut self, plugin: String, title: String, id: String) {
         let cmd = noter_plugin_api::CommandDef { id, title, hotkey_hint: None };
         let msg = crate::plugins::lock_plugins(&self.plugins).run_command(&plugin, &cmd);
+        // A command may write notes through notes.write: apply them to the
+        // editor cache before the next view build.
+        self.drain_plugin_writes();
         self.toast_text = Some(msg);
         self.toast_at = Some(Instant::now());
         self.plugins_menu_open = false;
@@ -1299,6 +1313,7 @@ impl State {
     /// Reload the library from disk after a sync: pick up pulled/conflict
     /// files and rebuild the tree. Open notes keep their in-memory edits
     /// (only new paths are read; existing entries are never clobbered).
+    /// Fires the plugin `NoteChanged` event when new notes appeared.
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_library(&mut self) {
         let Some(h) = &self.sync else { return };
@@ -1312,10 +1327,12 @@ impl State {
                 Err(_) => return,
             }
         };
+        let mut added = false;
         for path in &md {
             if self.notes.iter().any(|n| &n.path == path) {
                 continue;
             }
+            added = true;
             let core = match h.core.lock() {
                 Ok(c) => c,
                 Err(_) => return,
@@ -1330,6 +1347,42 @@ impl State {
             }
         }
         self.tree = build_tree(&md);
+        if added {
+            crate::plugins::lock_plugins(&self.plugins)
+                .on_event(noter_plugin_api::EventSubscription::NoteChanged);
+        }
+    }
+
+    /// Apply plugin note writes to the UI note cache: replace the open
+    /// editor's `TextEdit` for the written path (so the editor shows the
+    /// plugin's content), drop any debounced pending write for it (the
+    /// writer thread must not clobber the plugin write with stale editor
+    /// content) and re-baseline the revision when the affected note is
+    /// selected. Runs on the UI thread during the view build.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drain_plugin_writes(&mut self) {
+        let writes = {
+            let p = crate::plugins::lock_plugins(&self.plugins);
+            p.take_plugin_writes()
+        };
+        if writes.is_empty() {
+            return;
+        }
+        for (path, content) in writes {
+            if let Some(note) = self.notes.iter_mut().find(|n| n.path == path) {
+                note.text = TextEdit::new(content.clone());
+                if let Some(save) = &self.save {
+                    if let Ok(mut core) = save.lock() {
+                        if core.pending.as_ref().is_some_and(|p| p.path == path) {
+                            core.pending = None;
+                        }
+                        if self.selected.as_deref() == Some(path.as_str()) {
+                            core.resync(&note.text);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
