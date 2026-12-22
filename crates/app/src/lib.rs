@@ -13,6 +13,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
+mod ai;
+
 use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_task_at_line};
 
 use rune::tok::{self, radius, type_};
@@ -242,6 +245,9 @@ struct State {
     sync_pass: TextEdit,
     /// Settings page visibility (fills the main area).
     settings_open: bool,
+    /// Desktop AI chat panel (M1: desktop only; wasm keeps the demo).
+    #[cfg(not(target_arch = "wasm32"))]
+    ai: crate::ai::AiPanel,
     /// User preferences (json file on desktop, defaults on wasm).
     settings: Settings,
     /// AI section form fields (in-memory; persisted only on "Save").
@@ -714,6 +720,7 @@ fn init_desktop() -> Option<State> {
     spawn_sse_watcher(&handles);
 
     Some(State {
+        ai: crate::ai::AiPanel::default(),
         todo_view: false,
         mode: Mode::Split,
         selected,
@@ -747,6 +754,8 @@ impl State {
         let paths: Vec<String> = notes.iter().map(|n| n.path.clone()).collect();
         let selected = notes.first().map(|n| n.path.clone());
         State {
+            #[cfg(not(target_arch = "wasm32"))]
+            ai: crate::ai::AiPanel::default(),
             todo_view: false,
             mode: Mode::Split,
             selected,
@@ -1201,7 +1210,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, t, accent)))
         } else {
             Some(row().key("workspace").w_full().grow(1.0).min_h(0.0).gap(8.0)
-                .child(el().key("sidebar").w(260.0).h_full().child(sidebar(s, t)))
+                .child(el().key("sidebar").w(260.0).h_full().child(side_panel(s, t, accent)))
                 .children(if s.mode != Mode::Preview {
                     Some(el().key("editor").grow(1.0).h_full().child(editor_pane(s, t)))
                 } else {
@@ -1248,6 +1257,7 @@ fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
         .child(text(format!("{todo_done}/{todo_total}")).key("todos-badge")
             .font(type_::SECTION).color(t.text_secondary))
         .child(el().key("spacer").grow(1.0))
+        .child(ai_entry(s, t, accent))
         .child(text("⚙ Settings").key("settings-entry").font(type_::LABEL)
             .color(if s.settings_open { accent } else { t.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
@@ -1747,8 +1757,44 @@ fn preview_pane(s: &State, t: tok::Theme) -> El {
             .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
+/// Sidebar slot: the note tree, or the AI chat panel while it is open.
+#[cfg(not(target_arch = "wasm32"))]
+fn side_panel(s: &State, t: tok::Theme, accent: Color) -> El {
+    if s.ai.open {
+        crate::ai::ai_panel(s, t, accent)
+    } else {
+        sidebar(s, t)
+    }
+}
+
+/// wasm keeps the static demo path: no AI panel.
+#[cfg(target_arch = "wasm32")]
+fn side_panel(s: &State, t: tok::Theme, _accent: Color) -> El {
+    sidebar(s, t)
+}
+
+/// Top-bar AI entry: desktop delegates to the AI panel module; wasm omits it.
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ai::ai_entry;
+
+/// wasm top bar has no AI entry (the panel is desktop-only this milestone).
+#[cfg(target_arch = "wasm32")]
+fn ai_entry(_s: &State, _t: tok::Theme, _accent: Color) -> El {
+    el()
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
-    let app = rune::App::new(AppSpec::new("noter", (1280.0, 800.0), State::init, view));
+    #[allow(unused_mut)]
+    let mut spec = AppSpec::new("noter", (1280.0, 800.0), State::init, view);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // AI answers land on the worker pool; wake + drain them here.
+        spec.setup = Some(|s: &mut State, waker| crate::ai::setup_ai(s, waker));
+        spec.poll = Some(|s: &mut State, _now: f64, tx: &mut rune::Tx| {
+            crate::ai::poll_ai(s, tx)
+        });
+    }
+    let app = rune::App::new(spec);
     app.run();
 }

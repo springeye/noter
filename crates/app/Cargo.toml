@@ -11,12 +11,13 @@ crate-type = ["cdylib", "rlib"]
 rune = { workspace = true }
 noter-markdown = { path = "../markdown" }
 
-# Desktop-only: local-disk persistence + real sync chain (wasm keeps the
-# static demo path and never links the sync stack).
+# Desktop-only: local-disk persistence + real sync chain + AI (wasm keeps the
+# static demo path and never links these).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 noter-storage = { path = "../storage" }
 noter-sync-client = { path = "../sync-client" }
 noter-sync-executor = { path = "../sync-executor" }
+noter-ai = { path = "../ai" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { workspace = true }
 serde = { workspace = true }
