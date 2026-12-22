@@ -114,19 +114,19 @@ All variables in one place. `Where read` says which binary parses it and when.
 `.env` mirrors the `NOTER_*` vars for local dev (gitignored). The server does
 NOT load `.env` itself; set the vars in the environment or pass them inline.
 
-#### CORS（Web 端跨域调用）
+#### CORS (cross-origin Web clients)
 
-wasm/Web 客户端经浏览器跨域访问 API 时需配置 CORS，通过环境变量
-`NOTER_CORS_ORIGINS` 控制：
+When a wasm/Web client calls the API from the browser across origins, CORS
+must be configured via the `NOTER_CORS_ORIGINS` environment variable:
 
-| 取值 | 行为 |
+| Value | Behavior |
 |---|---|
-| 未设置 | 开发默认：允许所有 origin（启动时输出 WARNING） |
-| 空字符串 | 完全关闭 CORS 头 |
-| 逗号分隔列表 | 仅允许列出的 origin，如 `"http://localhost:8080,https://noter.example.com"` |
+| unset | Development default: all origins allowed (a WARNING is logged at startup) |
+| empty string | CORS headers fully disabled |
+| comma-separated list | Only the listed origins are allowed, e.g. `"http://localhost:8080,https://noter.example.com"` |
 
-允许请求头：`Authorization`、`Content-Type`；允许方法：`GET`、`POST`、`OPTIONS`。
-生产环境务必显式设置 origin 列表。
+Allowed request headers: `Authorization`, `Content-Type`. Allowed methods:
+`GET`, `POST`, `OPTIONS`. Always set an explicit origin list in production.
 
 ### Run
 
@@ -145,37 +145,44 @@ $env:DATABASE_URL='postgres://noter:noter@127.0.0.1:15432/noter'
 cargo test -p noter-server
 ```
 
-### API 一览（iteration 2 wire contract）
+### API overview (iteration 2 wire contract)
 
-所有错误响应统一为 `{ "error": "..." }`；受保护端点要求
-`Authorization: Bearer <token>` 头。`hash` 均为 blake3 hex（小写），
-`content_base64` 为标准 base64。
+All error responses share the uniform body `{ "error": "..." }`; protected
+endpoints require an `Authorization: Bearer <token>` header. All `hash`
+values are lowercase blake3 hex; `content_base64` is standard base64.
 
-| 端点 | 请求 | 成功响应 | 失败 |
+| Endpoint | Request | Success response | Failure |
 |---|---|---|---|
 | `GET /healthz` | — | `200` `"ok"` | — |
-| `POST /api/auth/register` | `{email, password}`（密码≥8位） | `201 {id, email}` | `400 {error}` 邮箱格式/密码过短；`409 {error}` 邮箱已注册 |
-| `POST /api/auth/login` | `{email, password}` | `200 {token}`（JWT HS256，7天有效） | `401 {error}` |
+| `POST /api/auth/register` | `{email, password}` (password ≥ 8 chars) | `201 {id, email}` | `400 {error}` invalid email / password too short; `409 {error}` email already registered |
+| `POST /api/auth/login` | `{email, password}` | `200 {token}` (JWT HS256, valid 7 days) | `401 {error}` |
 | `GET /api/auth/me` | Bearer | `200 {id, email}` | `401 {error}` |
-| `POST /api/sync/push` | Bearer + 变更清单数组 `[{path, hash, size, content_base64, deleted}]` | `200 [{path, ok, reason?}]`（reason 仅在 `ok:false` 时出现） | `401 {error}`；超出限流 `429 {error}`；服务端故障 `500 {error}` |
-| `POST /api/sync/pull` | Bearer + `{snapshots: [{path, hash}]}` | `200 {to_pull: [{path, hash, size, content_base64}], to_delete: [path], conflicts: [path]}` | 同上 |
-| `GET /api/sync/sse` | Bearer | `200` `text/event-stream`，每个 push 落库后广播一条 `event: changed`（内容仅信号，不补发） | `401 {error}` |
+| `POST /api/sync/push` | Bearer + array of changes `[{path, hash, size, content_base64, deleted}]` | `200 [{path, ok, reason?}]` (`reason` present only when `ok:false`) | `401 {error}`; over rate limit `429 {error}`; server fault `500 {error}` |
+| `POST /api/sync/pull` | Bearer + `{snapshots: [{path, hash}]}` | `200 {to_pull: [{path, hash, size, content_base64}], to_delete: [path], conflicts: [path]}` | same as above |
+| `GET /api/sync/sse` | Bearer | `200` `text/event-stream`; one `event: changed` is broadcast after each push is persisted (signal-only payload, no replay) | `401 {error}` |
 
-行为细节：
+Behavior details:
 
-- **push**：逐条校验路径安全（拒绝绝对路径/`..`）、blake3 哈希与 size 一致后写盘
-  并更新 `file_meta`，单条失败不影响其它条目（返回 `ok:false` + reason）。
-  `deleted: true` 时无需 `content_base64`，删除磁盘文件并标记元数据。
-  另有两道服务端限制：单文件超过 `NOTER_MAX_FILE_SIZE`（默认 5 MB）按
-  `ok:false` 拒绝该条目；每用户每 60 秒固定窗口最多 `NOTER_RATE_LIMIT`
-  （默认 60）次 push 请求，超限整个请求返回 `429 {error}`。
-- **pull**：以空 base 调用 sync-engine `diff`——服务器独有 → `to_pull`（带内容）；
-  两侧 hash 不同 → `conflicts`。冲突语义见 `docs/adr/ADR-0002`：
-  `conflicts` 中的路径**同时**出现在 `to_pull`（带服务器版本内容），
-  客户端据此把服务器版本物化为 `xxx.conflict.md`（本地版本保留原名），
-  两版并存，绝不丢数据。
-  客户端独有路径不返回（客户端自行 push）。
-- **SSE**：内容只有信号；断线重连不补发，客户端全量 pull 比对即可。
+- **push**: each entry is validated for path safety (absolute paths / `..`
+  are rejected), then the blake3 hash and size are checked before the file
+  is written to disk and `file_meta` updated. A failed entry does not affect
+  other entries in the same request (returns `ok:false` + reason).
+  With `deleted: true`, `content_base64` is not required; the disk file is
+  removed and the metadata flagged. Two server-side limits also apply: an
+  entry larger than `NOTER_MAX_FILE_SIZE` (default 5 MB) is rejected with
+  `ok:false`; each user may send at most `NOTER_RATE_LIMIT` (default 60)
+  push requests per 60-second fixed window, and an exceeding request
+  returns `429 {error}` as a whole.
+- **pull**: `diff` from the sync engine is invoked with an empty base —
+  server-only paths → `to_pull` (with content); hash differs on both sides
+  → `conflicts`. See `docs/adr/ADR-0002` for conflict semantics: paths in
+  `conflicts` appear **both** in `conflicts` and in `to_pull` (with the
+  server version's content), so the client materializes the server version
+  as `xxx.conflict.md` (the local version keeps its original name); both
+  versions coexist and no data is ever lost.
+  Client-only paths are not returned (the client pushes them itself).
+- **SSE**: payloads are signals only; reconnections are not replayed — the
+  client should do a full pull-and-diff instead.
 
 ### Tables
 
