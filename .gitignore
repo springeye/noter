@@ -2,3 +2,9 @@
 
 # rune 本地浅克隆（本地 path 依赖，不入库）
 .verify/
+
+# 并行构建目录与本地环境（可能含凭据）
+target-app/
+target-markdown/
+target-storage/
+.env

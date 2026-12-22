@@ -34,5 +34,8 @@
 ### Issue tracker
 工单在 GitHub Issues（springeye/noter，gh CLI + 7897 代理）。 See `docs/agents/issue-tracker.md`.
 
+### Triage labels
+默认五标签（needs-triage / needs-info / ready-for-agent / ready-for-human / wontfix），标签名即角色名。 See `docs/agents/triage-labels.md`.
+
 ### Domain docs
 single-context：根 `GLOSSARY.md` + `docs/adr/`。 See `docs/agents/domain.md`.
