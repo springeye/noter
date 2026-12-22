@@ -228,6 +228,15 @@ struct State {
     notes: Vec<NoteDoc>,
     tree: Vec<TreeRow>,
     filter: TaskFilter,
+    /// Trash section expanded? (wasm demo keeps it collapsed: no backend.)
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    trash_open: bool,
+    /// Cached soft-deleted paths while the trash section is expanded.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    trash_items: Vec<String>,
+    /// Two-step confirm state for "Empty trash": first press arms it.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    trash_confirm_empty: bool,
     /// Desktop: shared debounced-save core (`None` on wasm / demo fallback).
     #[cfg(not(target_arch = "wasm32"))]
     save: Option<Arc<Mutex<SaveCore>>>,
@@ -728,6 +737,9 @@ fn init_desktop() -> Option<State> {
         notes,
         tree,
         filter: TaskFilter::All,
+        trash_open: false,
+        trash_items: Vec::new(),
+        trash_confirm_empty: false,
         save: Some(save),
         sync: Some(handles),
         sync_panel: false,
@@ -763,6 +775,9 @@ impl State {
             notes,
             tree: build_tree(&paths),
             filter: TaskFilter::All,
+            trash_open: false,
+            trash_items: Vec::new(),
+            trash_confirm_empty: false,
             #[cfg(not(target_arch = "wasm32"))]
             save: None,
             // Demo fallback on desktop: sync stack not wired (no disk home).
@@ -871,6 +886,98 @@ impl State {
                 });
             }
         }
+    }
+
+    // -- desktop trash (M1 soft-delete UI, no-op on wasm) --------------------
+
+    /// Reload the soft-deleted paths from the backend (only `.md` files are
+    /// surfaced; other file types stay invisible this milestone).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn trash_load(&mut self) {
+        let Some(save) = &self.save else { return };
+        let Ok(core) = save.lock() else { return };
+        if let Ok(items) = core.rt.block_on(core.backend.list_trash()) {
+            self.trash_items = items.into_iter().filter(|p| p.ends_with(".md")).collect();
+        }
+    }
+
+    /// Toggle the `.trash` section; (re)load its contents when expanding.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn trash_toggle(&mut self) {
+        self.trash_open = !self.trash_open;
+        self.trash_confirm_empty = false;
+        if self.trash_open {
+            self.trash_load();
+        }
+    }
+
+    /// Soft-delete a note through the backend, then refresh tree, editor
+    /// list and trash contents. The debounced pending write for this path
+    /// is dropped so the writer thread cannot resurrect the file.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn delete_note(&mut self, path: &str) {
+        let Some(save) = &self.save else { return };
+        let ok = match save.lock() {
+            Ok(core) => core.rt.block_on(core.backend.delete(path)).is_ok(),
+            Err(_) => false,
+        };
+        if !ok {
+            eprintln!("noter: delete {path} failed");
+            return;
+        }
+        self.notes.retain(|n| n.path != path);
+        if let Ok(mut core) = save.lock() {
+            if core.pending.as_ref().is_some_and(|p| p.path == path) {
+                core.pending = None;
+            }
+        }
+        if self.selected.as_deref() == Some(path) {
+            self.selected = None;
+        }
+        self.refresh_library();
+        if self.trash_open {
+            self.trash_load();
+        }
+    }
+
+    /// Restore a soft-deleted note to its original path, then refresh the
+    /// tree and library so it can be opened again.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn restore_note(&mut self, path: String) {
+        let Some(save) = &self.save else { return };
+        let ok = match save.lock() {
+            Ok(core) => core.rt.block_on(core.backend.restore(&path)).is_ok(),
+            Err(_) => false,
+        };
+        if !ok {
+            eprintln!("noter: restore {path} failed");
+            return;
+        }
+        self.refresh_library();
+        self.trash_load();
+    }
+
+    /// Empty the whole trash (`DiskBackend::purge`). Two-step confirm: the
+    /// first press only arms the button ("Confirm?"), the second executes.
+    /// Per-item hard delete is not offered: the backend only exposes a
+    /// whole-trash purge (deferred until it gains a per-path variant).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn empty_trash(&mut self) {
+        if !self.trash_confirm_empty {
+            self.trash_confirm_empty = true;
+            return;
+        }
+        let Some(save) = &self.save else { return };
+        let ok = match save.lock() {
+            Ok(core) => core.rt.block_on(core.backend.purge()).is_ok(),
+            Err(_) => false,
+        };
+        self.trash_confirm_empty = false;
+        if !ok {
+            eprintln!("noter: purge trash failed");
+            return;
+        }
+        self.trash_load();
     }
 
     // -- settings page -------------------------------------------------------
@@ -1681,14 +1788,24 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
 }
 
 /// Left pane: the note tree built from the loaded library; click opens a note.
-fn sidebar(s: &State, t: tok::Theme) -> El {
+/// Desktop adds an inline per-note soft-delete button and an expandable
+/// `.trash` section (list + restore + whole-trash "Empty" with a two-step
+/// confirm). wasm keeps the folded placeholder (no disk backend).
+fn sidebar(s: &State, t: tok::Theme, accent: Color) -> El {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    let accent = accent;
     let mut list = col().key("tree").w_full().gap(2.0);
     for item in &s.tree {
         let selected = s.selected.as_deref() == Some(item.key.as_str());
         let label_color = if item.trash { t.text_secondary } else { t.text };
-        let prefix = if item.dir { "▾ " } else { "  " };
+        let prefix = if item.dir {
+            if item.trash && !s.trash_open { "▸ " } else { "▾ " }
+        } else {
+            "  "
+        };
         let row_key = item.key.clone();
         let is_file = !item.dir && !item.trash;
+        let is_trash = item.trash;
         let mut row = row().key(format!("tree-{}", item.key)).w_full().h(32.0)
             .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
             .radius(radius::SM)
@@ -1697,16 +1814,64 @@ fn sidebar(s: &State, t: tok::Theme) -> El {
                 if is_file {
                     st.select_note(&row_key);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if is_trash {
+                    st.trash_toggle();
+                }
             })
             .child(text(format!("{prefix}{}", item.label))
                 .font(if item.dir { type_::LABEL } else { type_::BODY })
                 .color(label_color));
-        if item.trash {
-            row = row.child(el().key("trash-spacer").grow(1.0))
-                .child(text("Folded").key("trash-tag").font(type_::SECTION)
-                    .color(t.text_secondary));
+        if is_trash {
+            row = row.child(el().key("trash-spacer").grow(1.0));
+            #[cfg(not(target_arch = "wasm32"))]
+            if s.trash_open {
+                // Two-step confirm: first press arms ("Confirm?"), second purges.
+                let (label, color) = if s.trash_confirm_empty {
+                    ("Confirm?", oklch(0.62, 0.19, 25.0))
+                } else {
+                    ("Empty", t.text_secondary)
+                };
+                row = row.child(text(label).key("trash-empty").font(type_::LABEL)
+                    .color(color).px(6.0)
+                    .on_press(|st: &mut State| st.empty_trash()));
+            }
+        }
+        // Inline soft-delete affordance (rune has no context menus).
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_file {
+            let del_key = item.key.clone();
+            row = row.child(el().key(format!("del-spacer-{}", item.key)).grow(1.0))
+                .child(text("✕").key(format!("del-{}", item.key)).font(type_::LABEL)
+                    .color(t.text_secondary).px(6.0)
+                    .on_press(move |st: &mut State| st.delete_note(&del_key)));
         }
         list = list.child(row);
+    }
+    // Expanded trash section: one row per soft-deleted note with a restore
+    // action. Single-item hard delete is not offered — DiskBackend only
+    // exposes the whole-trash `purge`; per-path purging is deferred.
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.trash_open {
+        if s.trash_items.is_empty() {
+            list = list.child(text("  (trash is empty)").key("trash-empty-note")
+                .font(type_::LABEL).color(t.text_secondary));
+        }
+        for (i, p) in s.trash_items.iter().enumerate() {
+            let restore_path = p.clone();
+            list = list.child(
+                row().key(format!("trash-item-{i}")).w_full().h(28.0)
+                    .pl(24.0).pr(8.0).gap(6.0).center_y()
+                    .child(text(p.clone()).key(format!("trash-item-label-{i}"))
+                        .font(type_::BODY).color(t.text_secondary))
+                    .child(el().key(format!("trash-item-spacer-{i}")).grow(1.0))
+                    .child(text("Restore").key(format!("trash-restore-{i}"))
+                        .font(type_::LABEL).color(accent).px(6.0)
+                        .on_press(move |st: &mut State| {
+                            st.restore_note(restore_path.clone())
+                        })),
+            );
+        }
     }
     col().key("sidebar").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(t.card)
@@ -1763,14 +1928,14 @@ fn side_panel(s: &State, t: tok::Theme, accent: Color) -> El {
     if s.ai.open {
         crate::ai::ai_panel(s, t, accent)
     } else {
-        sidebar(s, t)
+        sidebar(s, t, accent)
     }
 }
 
 /// wasm keeps the static demo path: no AI panel.
 #[cfg(target_arch = "wasm32")]
 fn side_panel(s: &State, t: tok::Theme, _accent: Color) -> El {
-    sidebar(s, t)
+    sidebar(s, t, _accent)
 }
 
 /// Top-bar AI entry: desktop delegates to the AI panel module; wasm omits it.
