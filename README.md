@@ -47,10 +47,25 @@ All variables in one place. `Where read` says which binary parses it and when.
 | `NOTER_ADDR` | `127.0.0.1:18080` | server startup (`run()`) | Listen address |
 | `NOTER_MAX_FILE_SIZE` | `5242880` (5 MB) | server startup (`AppState::new`) | Max accepted file size per push entry in bytes; larger files are rejected with `ok:false` + reason |
 | `NOTER_RATE_LIMIT` | `60` | server startup (`AppState::new`) | Max push requests per user per 60s fixed window; excess requests get `429 {error}` |
+| `NOTER_CORS_ORIGINS` | unset | server startup (`run()`) | CORS origin policy for cross-origin Web clients — see "CORS" below |
 | `DATABASE_URL` | — | `#[sqlx::test]` (tests only) | Base connection string for the throwaway per-test databases; the server itself never reads it |
 
 `.env` mirrors the `NOTER_*` vars for local dev (gitignored). The server does
 NOT load `.env` itself; set the vars in the environment or pass them inline.
+
+#### CORS（Web 端跨域调用）
+
+wasm/Web 客户端经浏览器跨域访问 API 时需配置 CORS，通过环境变量
+`NOTER_CORS_ORIGINS` 控制：
+
+| 取值 | 行为 |
+|---|---|
+| 未设置 | 开发默认：允许所有 origin（启动时输出 WARNING） |
+| 空字符串 | 完全关闭 CORS 头 |
+| 逗号分隔列表 | 仅允许列出的 origin，如 `"http://localhost:8080,https://noter.example.com"` |
+
+允许请求头：`Authorization`、`Content-Type`；允许方法：`GET`、`POST`、`OPTIONS`。
+生产环境务必显式设置 origin 列表。
 
 ### Run
 
