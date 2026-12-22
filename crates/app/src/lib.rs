@@ -23,9 +23,15 @@ use rune::{
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use futures_util::StreamExt as _;
 #[cfg(not(target_arch = "wasm32"))]
 use noter_storage::StorageBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use noter_sync_client::SyncClient;
+#[cfg(not(target_arch = "wasm32"))]
+use noter_sync_executor::{SyncExecutor, SyncReport};
 
 /// Accent from the design mockup (`--color-accent`), light / dark.
 fn accent(dark: bool) -> Color {
@@ -220,6 +226,18 @@ struct State {
     /// Desktop: shared debounced-save core (`None` on wasm / demo fallback).
     #[cfg(not(target_arch = "wasm32"))]
     save: Option<Arc<Mutex<SaveCore>>>,
+    /// Desktop: sync wiring (client + background threads + shared UI state).
+    #[cfg(not(target_arch = "wasm32"))]
+    sync: Option<Arc<SyncHandles>>,
+    /// Desktop: connection panel visibility.
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_panel: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_server: TextEdit,
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_email: TextEdit,
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_pass: TextEdit,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[cfg(target_arch = "wasm32")]
     save: (),
@@ -231,6 +249,10 @@ struct State {
 
 #[cfg(not(target_arch = "wasm32"))]
 const DEBOUNCE: Duration = Duration::from_millis(800);
+
+/// Default sync server root pre-filled in the connection panel.
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_SERVER: &str = "http://127.0.0.1:18080";
 
 /// One pending (not yet flushed) note write.
 #[cfg(not(target_arch = "wasm32"))]
@@ -252,6 +274,14 @@ struct SaveCore {
     /// Last editor revision observed for the currently open note.
     last_rev: u64,
     pending: Option<Pending>,
+    /// Sync HTTP client; clones share the bearer token. Fresh (no token)
+    /// until the first successful login.
+    client: SyncClient,
+    /// Server root the current client was built for.
+    base_url: String,
+    /// True while a sync round is in flight: the writer thread pauses
+    /// flushing so the executor scans a quiescent tree.
+    sync_busy: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -302,10 +332,15 @@ fn spawn_writer(core: &Arc<Mutex<SaveCore>>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(100));
         let Ok(mut guard) = core.lock() else { continue };
-        let due = guard
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.at.elapsed() >= DEBOUNCE);
+        // A sync round in flight suspends the flush: the pending write is
+        // kept and lands as soon as the round finishes (its debounce has
+        // already elapsed, so it flushes on the next tick after `sync_busy`
+        // clears).
+        let due = !guard.sync_busy
+            && guard
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.at.elapsed() >= DEBOUNCE);
         if !due {
             continue;
         }
@@ -317,6 +352,197 @@ fn spawn_writer(core: &Arc<Mutex<SaveCore>>) {
             eprintln!("noter: write {} failed: {e}", p.path);
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Desktop sync: SyncClient + SyncExecutor wiring, SSE watcher, shared UI state.
+// ---------------------------------------------------------------------------
+
+/// UI-facing sync state, mirrored from the background threads through a
+/// shared mutex and snapshotted on every view build.
+///
+/// Rendered state machine (see [`sync_chip`]):
+/// - `syncing`            → "同步中…"
+/// - `error.is_some()`    → "同步失败（点击重试）"
+/// - report present       → counts + completion time
+/// - logged in, no report → "邮箱（点击同步）"
+/// - otherwise            → "同步" (opens the connection panel)
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+struct SyncUi {
+    /// Logged-in email; `None` until the first successful login.
+    email: Option<String>,
+    /// A sync round is currently running (manual or SSE-triggered).
+    syncing: bool,
+    /// Last sync failure message; sticky until the next successful round.
+    error: Option<String>,
+    /// Report of the last successful round.
+    report: Option<SyncReport>,
+    /// Unix timestamp of that round's completion (for the clock display).
+    at_unix: Option<u64>,
+    /// Local paths of files materialized as conflict copies.
+    conflict_paths: Vec<String>,
+    /// Validation / transport message from the login attempt.
+    login_error: Option<String>,
+}
+
+/// Handles shared between the UI closures and the sync/SSE background
+/// threads. `rt` is a dedicated tokio runtime for all sync-side IO so it
+/// never contends with the writer thread's debounce runtime.
+#[cfg(not(target_arch = "wasm32"))]
+struct SyncHandles {
+    core: Arc<Mutex<SaveCore>>,
+    ui: Arc<Mutex<SyncUi>>,
+    rt: Arc<tokio::runtime::Runtime>,
+    /// Note home root; a fresh [`noter_storage::DiskBackend`] is opened per
+    /// sync round (the executor owns its backend for the round).
+    root: std::path::PathBuf,
+}
+
+/// Clock string (UTC+8) for the sync completion time, avoiding a chrono dep.
+#[cfg(not(target_arch = "wasm32"))]
+fn fmt_clock(unix: u64) -> String {
+    let (h, m, s) = ((unix / 3600 + 8) % 24, (unix / 60) % 60, unix % 60);
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Run one sync round on the caller thread (spawn a std thread first).
+///
+/// Ordering with the debounced write-back: any pending edit is flushed to
+/// disk *before* the executor scans the tree, and the writer thread pauses
+/// while `sync_busy` is set, so the executor sees a quiescent local tree and
+/// new edits typed during the round land afterwards (debounce already
+/// elapsed). Re-entrancy: manual triggers and SSE `changed` events share the
+/// `sync_busy` gate — a round already in flight swallows extra triggers.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_sync(h: &SyncHandles) {
+    let client = {
+        let mut core = match h.core.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if core.sync_busy || core.client.token().is_none() {
+            return;
+        }
+        // 1. Flush the pending write-back so sync sees the last edit.
+        if let Some(p) = core.pending.take() {
+            let backend = Arc::clone(&core.backend);
+            if let Err(e) = h.rt.block_on(backend.write(&p.path, p.text.as_bytes())) {
+                eprintln!("noter: pre-sync write {} failed: {e}", p.path);
+            }
+        }
+        core.sync_busy = true;
+        core.client.clone()
+    };
+    if let Ok(mut ui) = h.ui.lock() {
+        ui.syncing = true;
+        ui.login_error = None;
+    }
+
+    let root = h.root.clone();
+    let result: Result<(SyncReport, Vec<String>), String> = h.rt.block_on(async {
+        let backend = match noter_storage::DiskBackend::new(&root) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("打开本地笔记目录失败: {e}")),
+        };
+        let mut exec = match SyncExecutor::attach(backend, client.clone()).await {
+            Ok(e) => e,
+            Err(e) => return Err(e.to_string()),
+        };
+        let report = exec.sync_once().await.map_err(|e| e.to_string())?;
+        // Conflict copies materialized by the executor (*.conflict-N.*);
+        // surfaced for the UI conflict list.
+        let mut conflict_paths = Vec::new();
+        if report.conflicts > 0 {
+            if let Ok(backend) = noter_storage::DiskBackend::new(&root) {
+                if let Ok(files) = backend.list().await {
+                    conflict_paths =
+                        files.into_iter().filter(|p| p.contains(".conflict-")).collect();
+                }
+            }
+        }
+        Ok((report, conflict_paths))
+    });
+
+    {
+        let mut core = match h.core.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        core.sync_busy = false;
+    }
+    if let Ok(mut ui) = h.ui.lock() {
+        ui.syncing = false;
+        match result {
+            Ok((report, conflict_paths)) => {
+                ui.error = None;
+                ui.report = Some(report);
+                ui.at_unix = Some(unix_now());
+                ui.conflict_paths = conflict_paths;
+            }
+            Err(e) => {
+                ui.error = Some(e);
+            }
+        }
+    }
+}
+
+/// Spawn the SSE watcher: connects to `/api/sync/sse` once a token exists,
+/// triggers one sync round per `changed` event, and silently reconnects in a
+/// simple loop (2 s pause between attempts, including after a dropped
+/// connection). One thread for the app's lifetime; it no-ops while logged
+/// out.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_sse_watcher(h: &Arc<SyncHandles>) {
+    let h = Arc::clone(h);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let client = match h.core.lock() {
+            Ok(core) => core.client.clone(),
+            Err(_) => continue,
+        };
+        if client.token().is_none() {
+            continue;
+        }
+        let stream = match h.rt.block_on(client.sse()) {
+            Ok(s) => s,
+            // No token (logged out) / transport error: retry after the pause.
+            Err(_) => continue,
+        };
+        let mut changed = false;
+        h.rt.block_on(async {
+            // Box::pin: the events stream is not Unpin, StreamExt::next
+            // requires an Unpin receiver.
+            let mut events = Box::pin(stream.events());
+            while let Some(ev) = events.as_mut().next().await {
+                if ev.is_ok() {
+                    changed = true;
+                    break;
+                }
+            }
+        });
+        if changed {
+            run_sync(&h);
+        }
+    });
+}
+
+/// Which action a press on the sync area asks for.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+enum SyncPress {
+    TogglePanel,
+    SyncNow,
+    Retry,
+    Refresh,
 }
 
 /// Desktop startup: open the note home, seed two sample notes when it is
@@ -361,11 +587,29 @@ fn init_desktop() -> Option<State> {
         .unwrap_or(0);
     let save = Arc::new(Mutex::new(SaveCore {
         backend: Arc::new(backend),
-        rt,
+        rt: Arc::clone(&rt),
         last_rev,
         pending: None,
+        client: SyncClient::new(DEFAULT_SERVER).expect("default server url"),
+        base_url: DEFAULT_SERVER.to_string(),
+        sync_busy: false,
     }));
     spawn_writer(&save);
+
+    // Sync side: dedicated runtime + shared UI state + SSE watcher thread.
+    let sync_rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("sync runtime"),
+    );
+    let handles = Arc::new(SyncHandles {
+        core: Arc::clone(&save),
+        ui: Arc::new(Mutex::new(SyncUi::default())),
+        rt: sync_rt,
+        root: noter_home(),
+    });
+    spawn_sse_watcher(&handles);
 
     Some(State {
         todo_view: false,
@@ -376,6 +620,11 @@ fn init_desktop() -> Option<State> {
         tree,
         filter: TaskFilter::All,
         save: Some(save),
+        sync: Some(handles),
+        sync_panel: false,
+        sync_server: TextEdit::new(DEFAULT_SERVER),
+        sync_email: TextEdit::new(String::new()),
+        sync_pass: TextEdit::new(String::new()),
     })
 }
 
@@ -400,6 +649,17 @@ impl State {
             filter: TaskFilter::All,
             #[cfg(not(target_arch = "wasm32"))]
             save: None,
+            // Demo fallback on desktop: sync stack not wired (no disk home).
+            #[cfg(not(target_arch = "wasm32"))]
+            sync: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_panel: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_server: TextEdit::new(String::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_email: TextEdit::new(String::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            sync_pass: TextEdit::new(String::new()),
             #[cfg(target_arch = "wasm32")]
             save: (),
         }
@@ -490,6 +750,139 @@ impl State {
                 });
             }
         }
+    }
+
+    // -- desktop sync (all cfg'd out on wasm) ------------------------------
+
+    /// Snapshot of the shared sync UI state, if sync is wired up.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_ui_snapshot(&self) -> Option<SyncUi> {
+        self.sync.as_ref().and_then(|h| h.ui.lock().ok().map(|g| g.clone()))
+    }
+
+    /// Dispatch a press from the sync chip.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_press(&mut self, act: SyncPress) {
+        match act {
+            SyncPress::TogglePanel => self.sync_panel = !self.sync_panel,
+            SyncPress::SyncNow | SyncPress::Retry => self.desktop_sync_now(),
+            SyncPress::Refresh => self.refresh_library(),
+        }
+    }
+
+    /// Kick one sync round on a background thread (no-op while one runs).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn desktop_sync_now(&mut self) {
+        let Some(h) = self.sync.clone() else { return };
+        std::thread::spawn(move || run_sync(&h));
+    }
+
+    /// Login on a background thread: build a fresh client for the given
+    /// server, POST /api/auth/login, and on success store the client (its
+    /// clones share the token) in the core, then run a first sync round.
+    /// Credentials stay in memory only; nothing is persisted.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn desktop_login(&mut self) {
+        let Some(h) = self.sync.clone() else { return };
+        let server = {
+            let raw = self.sync_server.text.trim().trim_end_matches('/').to_string();
+            if raw.is_empty() { DEFAULT_SERVER.to_string() } else { raw }
+        };
+        let email = self.sync_email.text.trim().to_string();
+        let pass = self.sync_pass.text.clone();
+        if email.is_empty() || pass.is_empty() {
+            if let Ok(mut ui) = h.ui.lock() {
+                ui.login_error = Some("请填写邮箱与密码".to_string());
+            }
+            return;
+        }
+        if let Ok(mut ui) = h.ui.lock() {
+            ui.login_error = Some("登录中…".to_string());
+        }
+        std::thread::spawn(move || {
+            let fail = |msg: String| {
+                if let Ok(mut ui) = h.ui.lock() {
+                    ui.login_error = Some(msg);
+                }
+            };
+            let client = match SyncClient::new(&server) {
+                Ok(c) => c,
+                Err(e) => return fail(format!("登录失败：{e}")),
+            };
+            if let Err(e) = h.rt.block_on(client.login(&email, &pass)) {
+                return fail(format!("登录失败：{e}"));
+            }
+            {
+                let mut core = match h.core.lock() {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                core.client = client;
+                core.base_url = server;
+            }
+            if let Ok(mut ui) = h.ui.lock() {
+                ui.email = Some(email);
+                ui.login_error = None;
+                ui.error = None;
+            }
+            // First sync right after login (pulls the server library down).
+            run_sync(&h);
+        });
+    }
+
+    /// Logout: swap in a fresh tokenless client (the SSE watcher's next
+    /// connect attempt then no-ops) and clear the shared UI state.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn desktop_logout(&mut self) {
+        let Some(h) = self.sync.clone() else { return };
+        if let Ok(mut core) = h.core.lock() {
+            // SyncClient::new only fails on a bad reqwest builder config,
+            // which a previously working base_url rules out in practice; on
+            // the (impossible) failure path we keep the old client.
+            if let Ok(fresh) = SyncClient::new(&core.base_url) {
+                core.client = fresh;
+            }
+        }
+        if let Ok(mut ui) = h.ui.lock() {
+            *ui = SyncUi::default();
+        }
+        self.sync_panel = false;
+    }
+
+    /// Reload the library from disk after a sync: pick up pulled/conflict
+    /// files and rebuild the tree. Open notes keep their in-memory edits
+    /// (only new paths are read; existing entries are never clobbered).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refresh_library(&mut self) {
+        let Some(h) = &self.sync else { return };
+        let md: Vec<String> = {
+            let core = match h.core.lock() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            match core.rt.block_on(core.backend.list()) {
+                Ok(paths) => paths.into_iter().filter(|p| p.ends_with(".md")).collect(),
+                Err(_) => return,
+            }
+        };
+        for path in &md {
+            if self.notes.iter().any(|n| &n.path == path) {
+                continue;
+            }
+            let core = match h.core.lock() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            if let Ok(bytes) = core.rt.block_on(core.backend.read(path)) {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    self.notes.push(NoteDoc {
+                        path: path.clone(),
+                        text: TextEdit::new(text),
+                    });
+                }
+            }
+        }
+        self.tree = build_tree(&md);
     }
 }
 
@@ -627,6 +1020,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pt(8.0 + top).pr(8.0 + right).pb(8.0 + bottom).pl(8.0 + left)
         .gap(8.0)
         .child(top_bar(s, t, accent))
+        .children(if sync_panel_open(s) {
+            Some(el().key("sync-panel-host").w_full().child(sync_panel(s, t, accent)))
+        } else {
+            None
+        })
         .children(if s.todo_view {
             // Todo 聚合视图占满主区域（保留侧栏目录树）。
             Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, t, accent)))
@@ -675,7 +1073,121 @@ fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
         .child(text(format!("{todo_done}/{todo_total}")).key("todos-badge")
             .font(type_::SECTION).color(t.text_secondary))
         .child(el().key("spacer").grow(1.0))
-        .child(text("已同步").key("sync").font(type_::LABEL).color(sync_ok()))
+        .child(sync_area(s, t, accent))
+}
+
+/// Right end of the top bar: live sync status on desktop, static marker on
+/// wasm. Desktop chip actions: open the panel / retry / manual sync / refresh.
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_area(s: &State, t: tok::Theme, accent: Color) -> El {
+    let Some(ui) = s.sync_ui_snapshot() else {
+        return text("本地库").key("sync").font(type_::LABEL).color(t.text_secondary);
+    };
+    let chip = |label: String, color: Color, act: SyncPress| {
+        text(label).key("sync").font(type_::LABEL).color(color)
+            .px(10.0).py(4.0).radius(radius::SM)
+            .on_press(move |st: &mut State| st.sync_press(act))
+    };
+    if ui.syncing {
+        chip("同步中…".to_string(), t.text_secondary, SyncPress::TogglePanel)
+    } else if ui.error.is_some() {
+        chip("同步失败（点击重试）".to_string(), oklch(0.62, 0.19, 25.0), SyncPress::Retry)
+    } else if let (Some(rep), Some(at)) = (&ui.report, ui.at_unix) {
+        let removed = rep.deleted_local + rep.deleted_remote;
+        chip(
+            format!("↑{} ↓{} 🗑{} ⚠{} · {}", rep.pushed, rep.pulled, removed, rep.conflicts, fmt_clock(at)),
+            sync_ok(),
+            SyncPress::Refresh,
+        )
+    } else if let Some(email) = &ui.email {
+        chip(format!("{email} · 点击同步"), sync_ok(), SyncPress::SyncNow)
+    } else {
+        chip("同步".to_string(), accent, SyncPress::TogglePanel)
+    }
+}
+
+/// wasm keeps the old static status marker.
+#[cfg(target_arch = "wasm32")]
+fn sync_area(_s: &State, _t: tok::Theme, _accent: Color) -> El {
+    text("已同步").key("sync").font(type_::LABEL).color(sync_ok())
+}
+
+/// Connection panel visibility (desktop only).
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_panel_open(s: &State) -> bool {
+    s.sync_panel
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_panel_open(_s: &State) -> bool {
+    false
+}
+
+/// Connection panel: server / email / password fields, login (and logout)
+/// actions, the login error line and the conflict file list from the last
+/// sync. Rendered as a card row under the top bar (rune has no modal layer).
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_panel(s: &State, t: tok::Theme, accent: Color) -> El {
+    let ui = s.sync_ui_snapshot().unwrap_or_default();
+    let field = |key: &'static str, label: &'static str, edit: &TextEdit,
+                 lens: fn(&mut State) -> &mut TextEdit| {
+        row().key(key).w_full().gap(8.0).center_y()
+            .child(text(label).key(format!("{key}-label"))
+                .font(type_::LABEL).color(t.text_secondary).w(56.0))
+            .child(text_input(edit, type_::BODY).key(format!("{key}-input"))
+                .w_full().h(30.0).px(8.0).radius(radius::SM)
+                .fill(t.control_track).color(t.text)
+                .on_edit(lens))
+    };
+    let mut body = col().key("sync-panel").w_full().padding(8.0).gap(8.0)
+        .radius(radius::MD).fill(t.card)
+        .child(row().key("sync-panel-head").w_full().center_y().gap(8.0)
+            .child(text("连接同步服务器").key("sync-panel-title")
+                .font(type_::SECTION).color(t.text_secondary))
+            .child(el().key("sync-panel-spacer").grow(1.0))
+            .child(text("收起").key("sync-panel-close").font(type_::LABEL)
+                .color(t.text_secondary).px(10.0).py(4.0)
+                .on_press(|st: &mut State| st.sync_panel = false)));
+    body = body
+        .child(field("sync-f-server", "服务器", &s.sync_server, |st| &mut st.sync_server))
+        .child(field("sync-f-email", "邮箱", &s.sync_email, |st| &mut st.sync_email))
+        .child(field("sync-f-pass", "密码", &s.sync_pass, |st| &mut st.sync_pass))
+        .child(row().key("sync-panel-actions").w_full().gap(8.0).center_y()
+            .child(text(if ui.email.is_some() { "已登录，重新登录可切换账号" } else { "登录" })
+                .key("sync-login").font(type_::LABEL).color(accent)
+                .px(10.0).py(4.0).radius(radius::SM).fill(t.control_track)
+                .on_press(|st: &mut State| st.desktop_login()))
+            .children(if ui.email.is_some() {
+                Some(text("退出登录").key("sync-logout").font(type_::LABEL)
+                    .color(t.text_secondary).px(10.0).py(4.0)
+                    .on_press(|st: &mut State| st.desktop_logout()))
+            } else {
+                None
+            }));
+    if let Some(err) = &ui.login_error {
+        body = body.child(text(err.clone()).key("sync-login-error")
+            .font(type_::LABEL).color(oklch(0.62, 0.19, 25.0)));
+    }
+    if let Some(err) = &ui.error {
+        body = body.child(text(format!("最近一次同步失败：{err}")).key("sync-error")
+            .font(type_::LABEL).color(oklch(0.62, 0.19, 25.0)));
+    }
+    if !ui.conflict_paths.is_empty() {
+        let mut list = col().key("sync-conflicts").w_full().gap(2.0)
+            .child(text("冲突文件（本地与服务器都保留了一版）：").key("sync-conflicts-title")
+                .font(type_::LABEL).color(t.text_secondary));
+        for (i, p) in ui.conflict_paths.iter().enumerate() {
+            list = list.child(text(p.clone()).key(format!("sync-conflict-{i}"))
+                .font(type_::BODY).color(oklch(0.62, 0.19, 25.0)));
+        }
+        body = body.child(list);
+    }
+    body
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_panel(_s: &State, _t: tok::Theme, _accent: Color) -> El {
+    el()
 }
 
 /// Aggregated todo view: tasks from every note, grouped by source file.
