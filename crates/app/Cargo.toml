@@ -7,6 +7,11 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# Named "noter" so the bin and lib targets don't share a Windows .pdb file.
+[[bin]]
+name = "noter"
+path = "src/main.rs"
+
 [dependencies]
 rune = { workspace = true }
 noter-markdown = { path = "../markdown" }
