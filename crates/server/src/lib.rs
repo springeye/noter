@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod cors;
 pub mod storage;
 pub mod sync;
 
@@ -139,6 +140,12 @@ pub async fn run() {
     let jwt_secret =
         std::env::var("NOTER_JWT_SECRET").unwrap_or_else(|_| "noter-dev-secret-change-me".to_string());
     let data_dir = std::env::var("NOTER_DATA_DIR").unwrap_or_else(|_| "data".to_string());
+    if std::env::var("NOTER_CORS_ORIGINS").is_err() {
+        eprintln!(
+            "WARNING: NOTER_CORS_ORIGINS is not set; CORS allows ALL origins (dev default). \
+             Set it to a comma-separated origin list in production, or to an empty string to disable CORS."
+        );
+    }
 
     let pool = match sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
@@ -162,7 +169,16 @@ pub async fn run() {
     ensure_schema(&pool).await.expect("schema bootstrap failed");
 
     let state = SharedState::new(AppState::new(pool, PathBuf::from(data_dir), jwt_secret));
+
+    let app_router = match cors::cors_layer_from_env() {
+        Some(layer) => router(state).layer(layer),
+        None => {
+            println!("CORS disabled (NOTER_CORS_ORIGINS is empty)");
+            router(state)
+        }
+    };
+
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind failed");
     println!("noter-server listening on http://{addr}");
-    axum::serve(listener, router(state)).await.expect("serve failed");
+    axum::serve(listener, app_router).await.expect("serve failed");
 }
