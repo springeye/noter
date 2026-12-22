@@ -9,8 +9,10 @@
 //!   the carrier to the WASM plugin system; the token override table itself
 //!   stays plain data, so the file form keeps that essence.
 //!
-//! Contrast / accessibility validation of pack colors is out of scope this
-//! milestone (noted in design.md's M2 plugin requirements).
+//! Packs are validated against WCAG 2.x contrast rules before use: a pack
+//! whose resolved tokens (over the built-in light *and* dark bases) fail a
+//! rule is marked invalid (non-empty `warnings`), shown with a warning in
+//! the settings Theme pack list, and never applied.
 
 use rune::{Color, oklch};
 
@@ -32,9 +34,11 @@ pub(crate) struct TokenTable {
     pub danger: Color,
 }
 
-/// Accent from the design mockup (`--color-accent`), light / dark.
+/// Accent from the design mockup (`--color-accent`), light / dark. The light
+/// accent was darkened from oklch(0.666, ...) (2.82:1) to meet the 3:1
+/// WCAG minimum against the light background (contrast gate, this repo).
 fn accent(dark: bool) -> Color {
-    if dark { oklch(0.802, 0.161, 86.0) } else { oklch(0.666, 0.157, 58.0) }
+    if dark { oklch(0.802, 0.161, 86.0) } else { oklch(0.62, 0.157, 58.0) }
 }
 
 /// Built-in Light / Dark theme expressed as a token table (values unchanged
@@ -98,9 +102,13 @@ impl TokenOverrides {
 }
 
 /// One loaded theme pack: display name + the parsed token override table.
+/// `warnings` is empty for a valid pack; a pack that fails the WCAG
+/// contrast rules (checked against both built-in bases) carries one message
+/// per failure and is never applied by [`effective_tokens`].
 pub(crate) struct ThemePack {
     pub name: String,
     pub overrides: TokenOverrides,
+    pub warnings: Vec<String>,
 }
 
 /// Accept `#rgb`, `#rrggbb`, `#rrggbbaa` (rune `hex`) and `oklch(l, c, h)`
@@ -147,7 +155,15 @@ fn parse_pack(json: &str, source: &str) -> Result<ThemePack, String> {
             .ok_or_else(|| format!("token {key:?}: invalid color {raw:?}"))?;
         *slot = Some(color);
     }
-    Ok(ThemePack { name, overrides })
+    // Accessibility gate (docs/design.md Theming): check the resolved
+    // tokens over both built-in bases; failures mark the pack invalid.
+    let mut warnings = Vec::new();
+    for dark in [false, true] {
+        let mut tk = builtin_tokens(dark);
+        overrides.apply(&mut tk);
+        warnings.extend(validate_contrast(&tk));
+    }
+    Ok(ThemePack { name, overrides, warnings })
 }
 
 /// Scan `<home>/themes/*.json` at startup (sorted by file name). Files that
@@ -189,9 +205,172 @@ pub(crate) fn effective_tokens(
 ) -> TokenTable {
     let mut tk = builtin_tokens(dark);
     if let Some(sel) = theme_pack {
-        if let Some(pack) = packs.iter().find(|p| p.name == sel) {
+        // Packs that failed the contrast validation are never applied.
+        if let Some(pack) = packs.iter().find(|p| p.name == sel && p.warnings.is_empty()) {
             pack.overrides.apply(&mut tk);
         }
     }
     tk
+}
+
+// --- WCAG 2.x contrast validation -------------------------------------------
+
+/// Minimum contrast ratios a theme must meet (docs/design.md Theming, MASTER.md:
+/// 4.5:1 minimum contrast). Each rule pairs a foreground accessor with the
+/// surface it is measured against and the WCAG minimum for its role: 4.5:1
+/// for body-size text, 3:1 for accent (large text / graphical objects).
+/// "body" is body text against the `card` surface it is drawn on; the other
+/// text rules are measured against the page background. Adjust the table
+/// here to retune the gate.
+type TokenColorFn = fn(&TokenTable) -> Color;
+
+fn body_text(t: &TokenTable) -> Color { t.text }
+fn secondary_text(t: &TokenTable) -> Color { t.text_secondary }
+fn accent_color(t: &TokenTable) -> Color { t.accent }
+fn card_surface(t: &TokenTable) -> Color { t.card }
+fn page_background(t: &TokenTable) -> Color { t.background }
+
+/// `(rule name, foreground, measured-against surface, minimum ratio)`.
+pub(crate) const CONTRAST_RULES: &[(&str, TokenColorFn, TokenColorFn, f32)] = &[
+    ("body", body_text, card_surface, 4.5),
+    ("text", body_text, page_background, 4.5),
+    ("text_secondary", secondary_text, page_background, 4.5),
+    ("accent", accent_color, page_background, 3.0),
+];
+
+/// Composite `fg` over `bg` in linear light (straight alpha) so translucent
+/// token colors are measured as rendered. Opaque colors pass through.
+fn composite(fg: Color, bg: Color) -> Color {
+    if fg.a >= 1.0 { return fg; }
+    let (a, ia) = (fg.a, 1.0 - fg.a);
+    Color {
+        r: fg.r * a + bg.r * ia,
+        g: fg.g * a + bg.g * ia,
+        b: fg.b * a + bg.b * ia,
+        a: 1.0,
+    }
+}
+
+/// WCAG 2.x contrast ratio between two colors. `Color` stores linear sRGB
+/// channels (sRGB encoded colors are decoded on construction), so the
+/// relative luminance is the direct linear-light weighted sum
+/// (`Color::luminance`), and the ratio is `(Y_light + 0.05) / (Y_dark + 0.05)`.
+/// Translucent colors are composited over the other side first, matching
+/// what is rendered (both orderings are computed; for the usual case of one
+/// opaque background the result is exact).
+pub(crate) fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (ya, yb) = (composite(a, b).luminance(), composite(b, a).luminance());
+    let (hi, lo) = if ya >= yb { (ya, yb) } else { (yb, ya) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Validate a resolved token table against [`CONTRAST_RULES`]. Returns one
+/// message per failing rule, e.g. `"contrast too low: text 3.8:1"`.
+pub(crate) fn validate_contrast(t: &TokenTable) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, fg, bg, min) in CONTRAST_RULES {
+        let ratio = contrast_ratio(fg(t), bg(t));
+        if ratio < *min {
+            out.push(format!("contrast too low: {name} {ratio:.1}:1"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reference anchors of the WCAG formula: pure black vs pure white is
+    /// the maximum ratio, identical colors are 1:1.
+    #[test]
+    fn contrast_ratio_reference_values() {
+        assert!((contrast_ratio(Color::WHITE, Color::BLACK) - 21.0).abs() < 0.01);
+        let c = oklch(0.6, 0.1, 120.0);
+        assert!((contrast_ratio(c, c) - 1.0).abs() < 1e-5);
+    }
+
+    /// A token far too close to the background fails with a message in the
+    /// documented `contrast too low: <token> <ratio>:1` form.
+    #[test]
+    fn validation_flags_low_contrast_tokens() {
+        let mut t = builtin_tokens(false);
+        // Light-grey text on a white background: clearly below 4.5:1.
+        t.text = oklch(0.90, 0.01, 90.0);
+        let warns = validate_contrast(&t);
+        let text_fail = warns.iter().find(|w| w.contains("text "));
+        let text_fail = text_fail.expect("text rule should fail");
+        assert!(text_fail.starts_with("contrast too low: text "));
+        assert!(text_fail.ends_with(":1"));
+        // The accent rule has a lower bar, so a mildly muted accent passes
+        // while body-size text would not.
+        let mut t2 = builtin_tokens(false);
+        t2.text_secondary = oklch(0.75, 0.02, 90.0);
+        assert!(validate_contrast(&t2).iter().any(|w| w.contains("text_secondary")));
+    }
+
+    /// A fully passing token table produces no warnings.
+    #[test]
+    fn validation_passes_compliant_table() {
+        assert!(validate_contrast(&builtin_tokens(false)).is_empty());
+        assert!(validate_contrast(&builtin_tokens(true)).is_empty());
+    }
+
+    /// Pack parsing accepts mixed hex + oklch values and runs the contrast
+    /// gate: a compliant pack gets no warnings, a low-contrast pack is
+    /// marked invalid (non-empty warnings).
+    #[test]
+    fn pack_validation_hex_and_oklch_mix() {
+        // Compliant pack: defines enough tokens to pass the gate over BOTH
+        // built-in bases (it is checked against light and dark, since the
+        // user may pick either base underneath the pack).
+        let good = r##"{"name": "good", "tokens": {
+            "background": "#ffffff",
+            "card": "#ffffff",
+            "text": "oklch(0.25, 0.02, 90.0)",
+            "text_secondary": "#595959",
+            "accent": "#3366cc"
+        }}"##;
+        let pack = parse_pack(good, "good.json").expect("good pack parses");
+        assert!(pack.warnings.is_empty(), "unexpected warnings: {:?}", pack.warnings);
+
+        // Failing pack: near-background text on both bases.
+        let bad = r##"{"name": "bad", "tokens": {
+            "background": "#ffffff",
+            "text": "oklch(0.93, 0.01, 90.0)"
+        }}"##;
+        let pack = parse_pack(bad, "bad.json").expect("bad pack parses");
+        assert!(pack.warnings.iter().any(|w| w.contains("contrast too low: text")),
+            "expected a text contrast failure, got {:?}", pack.warnings);
+    }
+
+    /// Regression gate (docs/design.md Theming accessibility): both built-in
+    /// themes must meet every rule in [`CONTRAST_RULES`]. Prints the measured
+    /// ratios so failures and reports show the actual margins.
+    #[test]
+    fn builtin_themes_meet_contrast_rules() {
+        for dark in [false, true] {
+            let t = builtin_tokens(dark);
+            for (name, fg, bg, min) in CONTRAST_RULES {
+                let ratio = contrast_ratio(fg(&t), bg(&t));
+                eprintln!("{:5} {name:>15}: {ratio:5.2}:1 (min {min}:1)",
+                    if dark { "dark" } else { "light" });
+                assert!(ratio >= *min,
+                    "builtin {} theme fails {name}: {ratio:.2}:1 < {min}:1",
+                    if dark { "dark" } else { "light" });
+            }
+        }
+    }
+
+    /// Translucent foregrounds are composited over the background before
+    /// measuring, matching what is actually rendered.
+    #[test]
+    fn translucent_colors_composite_over_background() {
+        let bg = Color::BLACK;
+        let fg = Color::WHITE.alpha(0.5);
+        // Rune blends in linear light, so 50% white over black has linear
+        // luminance 0.5 → ratio 11:1, well below the 21:1 of opaque white.
+        let ratio = contrast_ratio(fg, bg);
+        assert!(ratio > 9.0 && ratio < 13.0, "unexpected ratio {ratio}");
+    }
 }

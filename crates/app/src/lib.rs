@@ -18,6 +18,7 @@ mod ai;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugins;
 mod theme;
+mod wysiwyg;
 
 use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_task_at_line};
 
@@ -1819,8 +1820,13 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
                 .children(s.theme_packs.iter().enumerate().map(|(i, pack)| {
                     let name = pack.name.clone();
                     let active = g.theme_pack.as_ref() == Some(&pack.name);
+                    // Packs that failed the WCAG contrast gate stay visible
+                    // but are tinted with the danger color and never applied.
+                    let invalid = !pack.warnings.is_empty();
                     text(name.clone()).key(format!("set-pack-{i}")).font(type_::LABEL)
-                        .color(if active { tk.accent } else { tk.text_secondary })
+                        .color(if invalid { tk.danger }
+                            else if active { tk.accent }
+                            else { tk.text_secondary })
                         .px(8.0).py(3.0).radius(radius::SM)
                         .fill(if active { tk.control_track } else { Color::TRANSPARENT })
                         .on_press(move |st: &mut State| {
@@ -1828,8 +1834,18 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
                             st.set_settings(move |g| g.theme_pack = Some(name));
                         })
                 }).collect::<Vec<_>>())),
+        // Contrast gate: one danger line per invalid pack, e.g.
+        // "highvis: contrast too low: text 3.8:1".
+        row().key("set-pack-warnings").w_full().gap(4.0)
+            .children(s.theme_packs.iter().enumerate()
+                .filter(|(_, p)| !p.warnings.is_empty())
+                .map(|(i, pack)| {
+                    text(format!("{}: {}", pack.name, pack.warnings.join("; ")))
+                        .key(format!("set-pack-warn-{i}")).font(type_::LABEL)
+                        .color(tk.danger)
+                }).collect::<Vec<_>>()),
         settings_note("Body font size and language are persisted only this milestone; applying them to UI copy and rendering is deferred.", tk),
-        settings_note("Theme packs are scanned once at startup from <data directory>/themes/*.json (desktop only). Unknown token names are ignored with a warning; a file with an invalid hex/oklch color is skipped. Contrast validation of pack colors is deferred (M2 accessibility work).", tk),
+        settings_note("Theme packs are scanned once at startup from <data directory>/themes/*.json (desktop only). Unknown token names are ignored with a warning; a file with an invalid hex/oklch color is skipped. Contrast is validated per WCAG 2.x (body/text/text_secondary >= 4.5:1, accent >= 3:1 against the background): a pack failing it is tinted red, warned below the list and never applied.", tk),
     ], tk));
 
     // 2. Editor: font size, autosave interval (written back to the SaveCore debounce, effective immediately), tab width placeholder.
@@ -2223,24 +2239,35 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
 fn editor_pane(s: &State, tk: TokenTable) -> El {
     let title = s.selected.clone().unwrap_or_else(|| "Untitled.md".to_string());
     let edit = s.selected_edit();
+    // Route C pseudo-WYSIWYG (wysiwyg module): display-only Markdown spans,
+    // marker conceal and code-fence line fills painted over the field; the
+    // source text is never mutated (see the module docs and its fidelity tests).
+    let deco =
+        wysiwyg::ENABLED.then(|| wysiwyg::decorations(&edit.text, &edit.carets(), &tk));
     col().key("editor").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(tk.card)
         .child(text(title).key("editor-title").font(type_::SECTION)
             .color(tk.text_secondary))
         .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0).radius(radius::SM)
             .fill(tk.control_track)
-            .child(text_input(edit, tok::type_::BODY)
-                .key("editor-input")
-                .w_full().h_full().padding(8.0)
-                .color(tk.text)
-                .on_edit(|st: &mut State| {
-                    // Snapshot now too: this runs before the runtime applies
-                    // the edit, so the revision diff picks up the previous
-                    // edit's content; the view build catches the trailing one.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    st.snapshot_edits();
-                    st.editor_lens()
-                })))
+            .child({
+                let input = text_input(edit, tok::type_::BODY)
+                    .key("editor-input")
+                    .w_full().h_full().padding(8.0)
+                    .color(tk.text)
+                    .on_edit(|st: &mut State| {
+                        // Snapshot now too: this runs before the runtime applies
+                        // the edit, so the revision diff picks up the previous
+                        // edit's content; the view build catches the trailing one.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        st.snapshot_edits();
+                        st.editor_lens()
+                    });
+                match deco {
+                    Some(d) => input.spans(d.spans).conceal(d.conceal).line_fills(d.fills),
+                    None => input,
+                }
+            }))
 }
 
 /// Right pane: "Preview" title + noter-markdown tree rendered as styled blocks.

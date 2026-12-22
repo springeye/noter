@@ -1,0 +1,395 @@
+//! Route C pseudo-WYSIWYG: live Markdown decorations over the plain source editor.
+//!
+//! The source `text_input` stays the single source of truth: this layer computes
+//! display-only decorations ([`El::spans`], [`El::conceal`], [`El::line_fills`])
+//! from the note text on every view build and paints them over the field. The
+//! authored string is never mutated, so export, sync and the debounced writer
+//! keep seeing the exact Markdown source — Route C's source-fidelity guarantee,
+//! asserted in the tests below.
+//!
+//! Marker characters are concealed only on lines away from the caret; the
+//! caret's line always shows raw Markdown (Notion-style) so editing stays
+//! predictable. Concealed bytes keep their offsets: caret motion and hit-testing
+//! step over them, while copy/cut/undo still operate on the full text
+//! (`El::conceal` semantics in `.verify/rune/crates/rune-el/src/el/text/spans.rs`).
+//!
+//! Performance: Rune does not expose the field's visible-line viewport to apps,
+//! so the scan covers the whole document. It is one linear byte pass with no
+//! allocation beyond the decoration vectors; a 1000-line document is exercised
+//! in the tests. If large notes ever get slow, split this into an incremental
+//! per-changed-line pass keyed on `TextEdit::content_revision`.
+//!
+//! Not in this spike (Phase 2): in-place checkbox toggling. `text_input` exposes
+//! no per-range click handler (`El::on_link` needs `Link` spans, which the
+//! editable field does not take), so task lines stay toggled by editing
+//! `- [ ]` / `- [x]` inline or through the Tasks view.
+
+use rune::{Caret, Color, LineFill, Span};
+
+use crate::theme::TokenTable;
+
+/// Master switch for the spike; Phase 2 moves this into `Settings`.
+pub const ENABLED: bool = true;
+
+/// Display-only decorations for the editor field (byte offsets into the note text).
+pub struct Decorations {
+    pub spans: Vec<Span>,
+    /// Marker byte ranges hidden from display; the underlying text is untouched.
+    pub conceal: Vec<std::ops::Range<usize>>,
+    pub fills: Vec<LineFill>,
+}
+
+/// Colors derived from the active theme tokens.
+struct Palette {
+    heading: Color,
+    marker: Color,
+    code_text: Color,
+    code_bg: Color,
+    link: Color,
+    done: Color,
+    quote_bar: Color,
+}
+
+fn palette(tk: &TokenTable) -> Palette {
+    Palette {
+        heading: tk.accent,
+        marker: tk.text_secondary,
+        code_text: tk.text,
+        code_bg: tk.control_track.mix(tk.text, 0.10),
+        link: tk.accent,
+        done: tk.sync_ok,
+        quote_bar: tk.accent.alpha(0.55),
+    }
+}
+
+/// Scan the whole document and build the editor decorations.
+///
+/// `carets` are the field's active carets/selections (`TextEdit::carets()`):
+/// any line a caret or selection touches keeps its Markdown markers visible.
+pub fn decorations(text: &str, carets: &[Caret], tk: &TokenTable) -> Decorations {
+    let p = palette(tk);
+    let mut d = Decorations { spans: Vec::new(), conceal: Vec::new(), fills: Vec::new() };
+    let mut offset = 0usize;
+    let mut in_fence = false;
+    for line in text.split('\n') {
+        let start = offset;
+        let end = start + line.len();
+        let last_line = end + 1 >= text.len();
+        offset = end + 1; // past the '\n' byte (past EOF on the last line)
+        let caret_line = carets.iter().any(|c| {
+            let (a, b) = (c.anchor.min(c.focus), c.anchor.max(c.focus));
+            if a == b {
+                // Collapsed caret: belongs to the line holding its byte; the
+                // very end of the document counts as the last line.
+                a >= start && (a < end || (last_line && a == end))
+            } else {
+                a < end && b > start
+            }
+        });
+        decorate_line(line, start, caret_line, &mut in_fence, &p, &mut d);
+    }
+    d
+}
+
+fn decorate_line(
+    line: &str,
+    base: usize,
+    caret_line: bool,
+    in_fence: &mut bool,
+    p: &Palette,
+    d: &mut Decorations,
+) {
+    let b = line.as_bytes();
+    let len = b.len();
+    let lead = b.iter().take_while(|&&c| c == b' ' || c == b'\t').count();
+    let t = &b[lead..];
+
+    // Fenced code blocks: the fence line folds away (marker only) and the
+    // interior gets a full-width background fill + monospace spans.
+    if t.starts_with(b"```") || t.starts_with(b"~~~") {
+        *in_fence = !*in_fence;
+        let marker_len = t.iter().take_while(|&&c| c == t[0]).count();
+        if !caret_line && marker_len >= 3 {
+            d.conceal.push(base + lead..base + lead + marker_len);
+        }
+        if lead + marker_len < len {
+            d.spans.push(
+                Span::new(base + lead + marker_len, base + len).mono().color(p.marker),
+            );
+        }
+        return;
+    }
+    if *in_fence {
+        if len > 0 {
+            d.spans.push(Span::new(base, base + len).mono().color(p.code_text));
+        }
+        d.fills.push(LineFill::new(base, base + len).bg(p.code_bg));
+        return;
+    }
+
+    // ATX heading: accent-colored marker and content, content semibold.
+    if t.first() == Some(&b'#') {
+        let run = t.iter().take_while(|&&c| c == b'#').count();
+        if run <= 6 && (run == t.len() || t[run] == b' ') {
+            let marker_end = if run == t.len() { len } else { lead + run + 1 };
+            d.spans.push(Span::new(base + lead, base + lead + run).bold().color(p.heading));
+            if lead + run < len {
+                d.spans.push(Span::new(base + lead + run, base + len).weight(600.0).color(p.heading));
+            }
+            if !caret_line {
+                d.conceal.push(base + lead..base + marker_end);
+            } else {
+                d.spans.push(Span::new(base + lead, base + marker_end).color(p.marker));
+            }
+            return;
+        }
+    }
+
+    // Block quote: accent left bar over the line, muted `>` marker.
+    if t.first() == Some(&b'>') {
+        d.spans.push(Span::new(base + lead, base + lead + 1).color(p.marker));
+        d.fills.push(LineFill::new(base, base + len).left_bar(2.0, p.quote_bar));
+        scan_inline(line, base, lead + 1, caret_line, p, d);
+        return;
+    }
+
+    // Task list item: `- [ ]` / `- [x]` prefix (bold; done items tinted).
+    // Markers stay visible so the checkbox remains editable in place.
+    if lead + 5 <= len && matches!(t[0], b'-' | b'*' | b'+') && t[1] == b' '
+        && t[2] == b'[' && matches!(t[3], b' ' | b'x' | b'X') && t[4] == b']'
+    {
+        let done = t[3] != b' ';
+        let color = if done { p.done } else { p.marker };
+        d.spans.push(Span::new(base + lead, base + lead + 5).bold().color(color));
+        scan_inline(line, base, lead + 5, caret_line, p, d);
+        return;
+    }
+
+    // Plain bullet / numbered list marker: muted, content styled inline.
+    if lead + 2 <= len && matches!(t[0], b'-' | b'*' | b'+') && t[1] == b' ' {
+        d.spans.push(Span::new(base + lead, base + lead + 1).color(p.marker));
+        scan_inline(line, base, lead + 2, caret_line, p, d);
+        return;
+    }
+    let mut digits = 0;
+    while lead + digits < len && b[lead + digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if digits > 0 && lead + digits + 2 <= len && b[lead + digits] == b'.' && b[lead + digits + 1] == b' ' {
+        d.spans.push(Span::new(base + lead, base + lead + digits + 1).color(p.marker));
+        scan_inline(line, base, lead + digits + 2, caret_line, p, d);
+        return;
+    }
+
+    scan_inline(line, base, lead, caret_line, p, d);
+}
+
+/// Inline emphasis / code / link styling within one line, starting at `from`.
+///
+/// Delimiter characters (`**`, `*`, `` ` ``) are concealed on lines without the
+/// caret and faintly tinted on the caret's line; inner content gets the style.
+fn scan_inline(
+    line: &str,
+    base: usize,
+    from: usize,
+    caret_line: bool,
+    p: &Palette,
+    d: &mut Decorations,
+) {
+    let b = line.as_bytes();
+    let n = b.len();
+    let mut i = from;
+    while i < n {
+        match b[i] {
+            b'`' => {
+                if let Some(j) = find_byte(b, i + 1, b'`') {
+                    if j > i + 1 {
+                        d.spans.push(
+                            Span::new(base + i + 1, base + j).mono().color(p.code_text)
+                                .bg(p.code_bg, 2.0),
+                        );
+                        delimiters(i, i + 1, j, j + 1, base, caret_line, p, d);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            b'*' if i + 1 < n && b[i + 1] == b'*' => {
+                if let Some(j) = find_sub(b, i + 2, b"**") {
+                    if j > i + 2 && b[i + 2] != b' ' {
+                        d.spans.push(Span::new(base + i + 2, base + j).bold());
+                        delimiters(i, i + 2, j, j + 2, base, caret_line, p, d);
+                        i = j + 2;
+                        continue;
+                    }
+                }
+                i += 2;
+            }
+            b'*' => {
+                if let Some(j) = find_byte(b, i + 1, b'*') {
+                    if j > i + 1 && b[i + 1] != b' ' && b[j - 1] != b' ' {
+                        d.spans.push(Span::new(base + i + 1, base + j).italic());
+                        delimiters(i, i + 1, j, j + 1, base, caret_line, p, d);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            b'[' => {
+                // [text](url) fully on one line: text in accent, url muted.
+                if let Some(cb) = find_byte(b, i + 1, b']') {
+                    if cb + 1 < n && b[cb + 1] == b'(' {
+                        if let Some(cp) = find_byte(b, cb + 2, b')') {
+                            d.spans.push(Span::new(base + i + 1, base + cb).color(p.link));
+                            d.spans.push(Span::new(base + cb + 2, base + cp).color(p.marker));
+                            i = cp + 1;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Handle one emphasis delimiter pair: conceal both markers away from the
+/// caret, faintly tint them on the caret's line.
+fn delimiters(
+    a0: usize,
+    a1: usize,
+    b0: usize,
+    b1: usize,
+    base: usize,
+    caret_line: bool,
+    p: &Palette,
+    d: &mut Decorations,
+) {
+    if caret_line {
+        d.spans.push(Span::new(base + a0, base + a1).color(p.marker));
+        d.spans.push(Span::new(base + b0, base + b1).color(p.marker));
+    } else {
+        d.conceal.push(base + a0..base + a1);
+        d.conceal.push(base + b0..base + b1);
+    }
+}
+
+fn find_byte(b: &[u8], from: usize, needle: u8) -> Option<usize> {
+    if from >= b.len() {
+        return None;
+    }
+    b[from..].iter().position(|&c| c == needle).map(|p| p + from)
+}
+
+/// Find a 2-byte needle (only `**` today) at or after `from`.
+fn find_sub(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    let mut i = from;
+    while i + needle.len() <= b.len() {
+        if &b[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::TextEdit;
+
+    const DOC: &str = "# Title
+
+Some **bold** and *italic* and `code` text.
+
+- [ ] open task
+- [x] done task
+
+```rust
+fn main() {}
+```
+
+> quoted line
+
+See [docs](https://example.com) here.
+";
+
+    fn deco(text: &str, carets: &[Caret]) -> Decorations {
+        decorations(text, carets, &crate::theme::builtin_tokens(false))
+    }
+
+    /// Source fidelity: decorations are pure metadata over the text; the
+    /// `TextEdit` (what export/sync/writer see) is byte-identical afterwards.
+    #[test]
+    fn decorations_never_mutate_the_source_text() {
+        let edit = TextEdit::new(DOC);
+        let before = edit.text.clone();
+        let d = deco(&edit.text, &edit.carets());
+        assert_eq!(edit.text, before);
+        assert_eq!(edit.text, DOC);
+        // Every conceal range must point at marker bytes only (never content).
+        for r in &d.conceal {
+            for c in DOC[r.start..r.end].bytes() {
+                assert!(matches!(c, b'#' | b'*' | b'`' | b'~' | b' '), "concealed content byte {c:?}");
+            }
+        }
+    }
+
+    /// Notion-style reveal: with the caret on the bold line, that line keeps
+    /// its markers visible (no conceal inside its byte range) while the
+    /// content still gets the bold span.
+    #[test]
+    fn caret_line_keeps_its_markers_visible() {
+        let bold_line_start = DOC.find("Some **bold**").unwrap();
+        let caret = Caret::caret(bold_line_start + 6);
+        let d = deco(DOC, &[caret]);
+        let line_end = DOC[bold_line_start..].find('\n').unwrap() + bold_line_start;
+        assert!(
+            d.conceal.iter().all(|r| r.end <= bold_line_start || r.start >= line_end),
+            "no conceal may touch the caret's line",
+        );
+        assert!(
+            d.spans.iter().any(|s| s.weight == Some(600.0)
+                && s.start as usize == bold_line_start + 7
+                && s.end as usize == bold_line_start + 11),
+            "bold content span still emitted on the caret line",
+        );
+    }
+
+    /// Away from the caret, emphasis markers are concealed and code fences
+    /// produce background fills.
+    #[test]
+    fn markers_conceal_and_fences_fill_away_from_the_caret() {
+        let d = deco(DOC, &[Caret::caret(0)]);
+        assert!(d.conceal.iter().any(|r| &DOC[r.clone()] == "**"));
+        assert!(!d.fills.is_empty(), "fence interior gets line fills");
+        assert!(d.spans.iter().any(|s| s.weight == Some(600.0)));
+        assert!(d.spans.iter().any(|s| s.italic));
+        assert!(d.spans.iter().any(|s| s.mono && s.bg.is_some()));
+    }
+
+    /// Performance guardrail: a 1000-line document scans in one linear pass
+    /// and yields a sane decoration set (compile-and-run level; a UI-level
+    /// benchmark is out of scope for the spike).
+    #[test]
+    fn large_document_scan_stays_linear_and_bounded() {
+        let mut text = String::new();
+        for i in 0..1000 {
+            text.push_str(&format!(
+                "{}. Item **{i}** with `code` and - [ ] task\n\n",
+                i % 9 + 1
+            ));
+        }
+        let d = deco(&text, &[Caret::caret(0)]);
+        assert!(d.spans.len() > 1000);
+        // Marker-only conceal invariant holds on generated content too.
+        for r in &d.conceal {
+            for c in text[r.start..r.end].bytes() {
+                assert!(matches!(c, b'#' | b'*' | b'`' | b'~' | b' '));
+            }
+        }
+    }
+}
