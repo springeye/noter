@@ -21,6 +21,8 @@ use rune::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,7 +39,7 @@ use noter_sync_executor::{SyncExecutor, SyncReport};
 fn accent(dark: bool) -> Color {
     if dark { oklch(0.802, 0.161, 86.0) } else { oklch(0.666, 0.157, 58.0) }
 }
-/// Success green for the static "已同步" sync status.
+/// Success green for the static "Synced" sync status.
 fn sync_ok() -> Color {
     oklch(0.72, 0.17, 150.0)
 }
@@ -53,9 +55,9 @@ enum Mode {
 impl Mode {
     fn label(self) -> &'static str {
         match self {
-            Mode::Edit => "编辑",
-            Mode::Split => "分屏",
-            Mode::Preview => "预览",
+            Mode::Edit => "Edit",
+            Mode::Split => "Split",
+            Mode::Preview => "Preview",
         }
     }
 }
@@ -120,9 +122,9 @@ enum TaskFilter {
 impl TaskFilter {
     fn label(self) -> &'static str {
         match self {
-            TaskFilter::All => "全部",
-            TaskFilter::Open => "未完成",
-            TaskFilter::Done => "已完成",
+            TaskFilter::All => "All",
+            TaskFilter::Open => "Open",
+            TaskFilter::Done => "Done",
         }
     }
 }
@@ -137,53 +139,53 @@ struct NoteDoc {
 /// Demo library used on wasm and as the desktop fallback (backend unusable or
 /// empty-without-seed). Same content as the previous static phase.
 const NOTE_PATHS: &[&str] = &[
-    "工作笔记/项目计划.md",
-    "工作笔记/会议记录.md",
-    "工作笔记/随想.md",
-    "工作笔记/子目录/调研笔记.md",
+    "Work Notes/Project Plan.md",
+    "Work Notes/Meeting Notes.md",
+    "Work Notes/Random Thoughts.md",
+    "Work Notes/Subfolder/Research Notes.md",
 ];
 
 const TODO_NOTES: &[&str] = &[
-    "# 项目计划
+    "# Project Plan
 
-noter 三栏主界面的阶段性计划。
+Phase plan for noter's three-pane main interface.
 
-## 待办
+## Todo
 
-- [x] 搭建应用壳（Rune） #infra
-- [x] 目录树静态节点 #ui
-- [ ] 编辑器接入同步引擎 #sync
-- [ ] 预览富排版 #ui
+- [x] Build the app shell (Rune) #infra
+- [x] Static tree nodes #ui
+- [ ] Wire the editor to the sync engine #sync
+- [ ] Rich preview typography #ui
 
-> 阶段产物，样式先内联，后续接入 design-system token。
+> Phase artifact; styles inlined for now, design-system tokens later.
 ",
-    "# 会议记录
+    "# Meeting Notes
 
-周会对齐结论与后续行动。
+Weekly meeting conclusions and follow-ups.
 
-## 行动项
+## Action Items
 
-- [ ] 整理同步冲突策略说明 #sync
-- [x] 确定 M1 范围（三栏 + Todo） #plan
-- [ ] 邀请评审预览排版效果 #ui
+- [ ] Write up the sync conflict policy #sync
+- [x] Confirm the M1 scope (three panes + Todo) #plan
+- [ ] Invite review of the preview typography #ui
 
-散会。
+Meeting adjourned.
 ",
-    "# 随想
+    "# Random Thoughts
 
-碎片想法，待整理。
+Fleeting ideas, to be organized.
 
-- [ ] 把 #tag 筛选做成点击徽标过滤 #idea #ui
-- [ ] 试试键盘快捷键 #idea
+- [ ] Make the #tag filter clickable-badge filtering #idea #ui
+- [ ] Try keyboard shortcuts #idea
 ",
-    "# 调研笔记
+    "# Research Notes
 
-子目录下的调研结论。
+Research conclusions from the subfolder.
 
-## 结论
+## Conclusions
 
-- [x] Rune 布局模型验证通过 #infra #done
-- [ ] 对比 comrak 与 pulldown-cmark 性能 #idea
+- [x] Rune layout model verified #infra #done
+- [ ] Compare comrak vs pulldown-cmark performance #idea
 ",
 ];
 
@@ -195,22 +197,22 @@ fn demo_notes() -> Vec<NoteDoc> {
 
 /// Sample notes seeded into a fresh (empty) note home on desktop.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const WELCOME_MD: &str = "# 欢迎
+const WELCOME_MD: &str = "# Welcome
 
-这是 noter 的本地笔记库，所有文件就保存在笔记目录里。
+This is noter's local note library; all files live in the notes directory.
 
-- 直接编辑，内容会在停止输入约 0.8 秒后自动保存
-- 在左侧目录树点击任意笔记即可打开
+- Edit directly; content auto-saves about 0.8 s after you stop typing
+- Click any note in the tree on the left to open it
 ";
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const TASKS_MD: &str = "# 待办示例
+const TASKS_MD: &str = "# Todo Examples
 
-任务视图会聚合所有笔记里的 - [ ] 待办。
+The tasks view aggregates the - [ ] todos from every note.
 
-- [ ] 在左侧打开「欢迎」看看预览 #ui
-- [ ] 把这个示例改成你自己的清单 #idea
-- [x] 完成第一次启动 #done
+- [ ] Open Welcome on the left to see the preview #ui
+- [ ] Turn this example into your own checklist #idea
+- [x] Finish the first launch #done
 ";
 
 struct State {
@@ -238,6 +240,14 @@ struct State {
     sync_email: TextEdit,
     #[cfg(not(target_arch = "wasm32"))]
     sync_pass: TextEdit,
+    /// Settings page visibility (fills the main area).
+    settings_open: bool,
+    /// User preferences (json file on desktop, defaults on wasm).
+    settings: Settings,
+    /// AI section form fields (in-memory; persisted only on "Save").
+    ai_base_edit: TextEdit,
+    ai_model_edit: TextEdit,
+    ai_key_edit: TextEdit,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[cfg(target_arch = "wasm32")]
     save: (),
@@ -282,6 +292,9 @@ struct SaveCore {
     /// True while a sync round is in flight: the writer thread pauses
     /// flushing so the executor scans a quiescent tree.
     sync_busy: bool,
+    /// Debounce window for note write-backs (default [`DEBOUNCE`]; the
+    /// settings page's autosave interval writes here live).
+    debounce: Duration,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -340,7 +353,7 @@ fn spawn_writer(core: &Arc<Mutex<SaveCore>>) {
             && guard
                 .pending
                 .as_ref()
-                .is_some_and(|p| p.at.elapsed() >= DEBOUNCE);
+                .is_some_and(|p| p.at.elapsed() >= guard.debounce);
         if !due {
             continue;
         }
@@ -362,11 +375,11 @@ fn spawn_writer(core: &Arc<Mutex<SaveCore>>) {
 /// shared mutex and snapshotted on every view build.
 ///
 /// Rendered state machine (see [`sync_chip`]):
-/// - `syncing`            → "同步中…"
-/// - `error.is_some()`    → "同步失败（点击重试）"
+/// - `syncing`            → "Syncing…"
+/// - `error.is_some()`    → "Sync failed (click to retry)"
 /// - report present       → counts + completion time
-/// - logged in, no report → "邮箱（点击同步）"
-/// - otherwise            → "同步" (opens the connection panel)
+/// - logged in, no report → "email (click to sync)"
+/// - otherwise            → "Sync" (opens the connection panel)
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 struct SyncUi {
@@ -397,6 +410,9 @@ struct SyncHandles {
     /// Note home root; a fresh [`noter_storage::DiskBackend`] is opened per
     /// sync round (the executor owns its backend for the round).
     root: std::path::PathBuf,
+    /// Auto-sync gate (settings page "Auto sync" toggle): when false the SSE
+    /// watcher stops triggering sync rounds (manual sync still works).
+    auto_sync: Arc<AtomicBool>,
 }
 
 /// Clock string (UTC+8) for the sync completion time, avoiding a chrono dep.
@@ -451,7 +467,7 @@ fn run_sync(h: &SyncHandles) {
     let result: Result<(SyncReport, Vec<String>), String> = h.rt.block_on(async {
         let backend = match noter_storage::DiskBackend::new(&root) {
             Ok(b) => b,
-            Err(e) => return Err(format!("打开本地笔记目录失败: {e}")),
+            Err(e) => return Err(format!("failed to open the local note directory: {e}")),
         };
         let mut exec = match SyncExecutor::attach(backend, client.clone()).await {
             Ok(e) => e,
@@ -512,6 +528,11 @@ fn spawn_sse_watcher(h: &Arc<SyncHandles>) {
         if client.token().is_none() {
             continue;
         }
+        // When auto-sync is off, SSE events no longer trigger sync rounds
+        // (manual sync is unaffected).
+        if !h.auto_sync.load(Ordering::Relaxed) {
+            continue;
+        }
         let stream = match h.rt.block_on(client.sse()) {
             Ok(s) => s,
             // No token (logged out) / transport error: retry after the pause.
@@ -545,6 +566,81 @@ enum SyncPress {
     Refresh,
 }
 
+// ---------------------------------------------------------------------------
+// User settings: persisted to NOTER_HOME/.noter-settings.json on desktop;
+// wasm keeps in-memory defaults (no fs).
+// ---------------------------------------------------------------------------
+
+/// User preferences. Field values are small enums encoded as integers:
+/// theme 0/1/2 = follow system / light / dark; body & editor font 0/1/2 =
+/// small / medium / large; lang 0/1 = zh / en (placeholder); tab_width 2/4/8.
+#[derive(Clone)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(not(target_arch = "wasm32"), serde(default))]
+struct Settings {
+    theme: u8,
+    body_font: u8,
+    lang: u8,
+    editor_font: u8,
+    /// Editor write-back debounce in ms (writer thread reads it live).
+    autosave_ms: u64,
+    tab_width: u8,
+    /// When false the SSE watcher stops triggering sync rounds.
+    auto_sync: bool,
+    /// AI provider 0/1/2 = OpenAI-compatible / Anthropic / Ollama (form only
+    /// this milestone: no calls are made yet).
+    ai_provider: u8,
+    ai_base_url: String,
+    ai_model: String,
+    /// API key. Stored in the local settings file for now (plaintext);
+    /// keyring integration is deliberately deferred.
+    ai_key: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme: 0,
+            body_font: 1,
+            lang: 0,
+            editor_font: 1,
+            autosave_ms: 800,
+            tab_width: 4,
+            auto_sync: true,
+            ai_provider: 0,
+            ai_base_url: String::new(),
+            ai_model: String::new(),
+            ai_key: String::new(),
+        }
+    }
+}
+
+/// Settings file under the note home (`NOTER_HOME/.noter-settings.json`).
+#[cfg(not(target_arch = "wasm32"))]
+fn settings_path() -> std::path::PathBuf {
+    let mut p = noter_home();
+    p.push(".noter-settings.json");
+    p
+}
+
+/// Load the settings file, falling back to defaults on any error (missing
+/// file, malformed json, bad field values).
+#[cfg(not(target_arch = "wasm32"))]
+fn load_settings() -> Settings {
+    std::fs::read(settings_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Best-effort persist; a failed write never blocks the UI.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_settings(s: &Settings) {
+    if let Ok(json) = serde_json::to_string_pretty(s) {
+        let _ = std::fs::write(settings_path(), json);
+    }
+}
+
 /// Desktop startup: open the note home, seed two sample notes when it is
 /// empty, load every `.md` file. `None` falls back to the demo library.
 #[cfg(not(target_arch = "wasm32"))]
@@ -563,8 +659,8 @@ fn init_desktop() -> Option<State> {
         .map(|files| files.is_empty())
         .unwrap_or(false);
     if empty {
-        let _ = rt.block_on(backend.write("欢迎.md", WELCOME_MD.as_bytes()));
-        let _ = rt.block_on(backend.write("待办示例.md", TASKS_MD.as_bytes()));
+        let _ = rt.block_on(backend.write("Welcome.md", WELCOME_MD.as_bytes()));
+        let _ = rt.block_on(backend.write("Todo Examples.md", TASKS_MD.as_bytes()));
     }
 
     let paths = rt.block_on(backend.list()).ok()?;
@@ -593,6 +689,7 @@ fn init_desktop() -> Option<State> {
         client: SyncClient::new(DEFAULT_SERVER).expect("default server url"),
         base_url: DEFAULT_SERVER.to_string(),
         sync_busy: false,
+        debounce: DEBOUNCE,
     }));
     spawn_writer(&save);
 
@@ -603,11 +700,16 @@ fn init_desktop() -> Option<State> {
             .build()
             .expect("sync runtime"),
     );
+    let settings = load_settings();
+    if let Ok(mut core) = save.lock() {
+        core.debounce = Duration::from_millis(settings.autosave_ms);
+    }
     let handles = Arc::new(SyncHandles {
         core: Arc::clone(&save),
         ui: Arc::new(Mutex::new(SyncUi::default())),
         rt: sync_rt,
         root: noter_home(),
+        auto_sync: Arc::new(AtomicBool::new(settings.auto_sync)),
     });
     spawn_sse_watcher(&handles);
 
@@ -625,6 +727,11 @@ fn init_desktop() -> Option<State> {
         sync_server: TextEdit::new(DEFAULT_SERVER),
         sync_email: TextEdit::new(String::new()),
         sync_pass: TextEdit::new(String::new()),
+        settings_open: false,
+        ai_base_edit: TextEdit::new(settings.ai_base_url.clone()),
+        ai_model_edit: TextEdit::new(settings.ai_model.clone()),
+        ai_key_edit: TextEdit::new(String::new()),
+        settings,
     })
 }
 
@@ -662,6 +769,11 @@ impl State {
             sync_pass: TextEdit::new(String::new()),
             #[cfg(target_arch = "wasm32")]
             save: (),
+            settings_open: false,
+            settings: Settings::default(),
+            ai_base_edit: TextEdit::new(String::new()),
+            ai_model_edit: TextEdit::new(String::new()),
+            ai_key_edit: TextEdit::new(String::new()),
         }
     }
 
@@ -752,6 +864,55 @@ impl State {
         }
     }
 
+    // -- settings page -------------------------------------------------------
+
+    /// Mutate the settings and apply the live side effects that read them
+    /// (writer debounce + SSE auto-sync gate), then persist on desktop.
+    fn set_settings(&mut self, f: impl FnOnce(&mut Settings)) {
+        f(&mut self.settings);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(save) = &self.save {
+                if let Ok(mut core) = save.lock() {
+                    core.debounce = Duration::from_millis(self.settings.autosave_ms);
+                }
+            }
+            if let Some(h) = &self.sync {
+                h.auto_sync.store(self.settings.auto_sync, Ordering::Relaxed);
+            }
+            save_settings(&self.settings);
+        }
+    }
+
+    /// Server address shown in the sync settings section.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn server_display(&self) -> String {
+        self.sync
+            .as_ref()
+            .and_then(|h| h.core.lock().ok().map(|c| c.base_url.clone()))
+            .unwrap_or_else(|| DEFAULT_SERVER.to_string())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn server_display(&self) -> String {
+        "Not available (wasm demo)".to_string()
+    }
+
+    /// Save the AI section: copy the form fields into the settings and
+    /// persist on desktop. An empty key field keeps the stored key.
+    fn save_ai_settings(&mut self) {
+        self.settings.ai_base_url = self.ai_base_edit.text.trim().to_string();
+        self.settings.ai_model = self.ai_model_edit.text.trim().to_string();
+        let key = self.ai_key_edit.text.clone();
+        if !key.is_empty() {
+            self.settings.ai_key = key;
+            // Never echo the key back into the input.
+            self.ai_key_edit = TextEdit::new(String::new());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        save_settings(&self.settings);
+    }
+
     // -- desktop sync (all cfg'd out on wasm) ------------------------------
 
     /// Snapshot of the shared sync UI state, if sync is wired up.
@@ -792,12 +953,12 @@ impl State {
         let pass = self.sync_pass.text.clone();
         if email.is_empty() || pass.is_empty() {
             if let Ok(mut ui) = h.ui.lock() {
-                ui.login_error = Some("请填写邮箱与密码".to_string());
+                ui.login_error = Some("Please enter the email and password".to_string());
             }
             return;
         }
         if let Ok(mut ui) = h.ui.lock() {
-            ui.login_error = Some("登录中…".to_string());
+            ui.login_error = Some("Signing in…".to_string());
         }
         std::thread::spawn(move || {
             let fail = |msg: String| {
@@ -807,10 +968,10 @@ impl State {
             };
             let client = match SyncClient::new(&server) {
                 Ok(c) => c,
-                Err(e) => return fail(format!("登录失败：{e}")),
+                Err(e) => return fail(format!("Login failed: {e}")),
             };
             if let Err(e) = h.rt.block_on(client.login(&email, &pass)) {
-                return fail(format!("登录失败：{e}"));
+                return fail(format!("Login failed: {e}"));
             }
             {
                 let mut core = match h.core.lock() {
@@ -911,7 +1072,7 @@ fn inline_text(inlines: &[Inline]) -> String {
                 }
             }
             Inline::Link { inlines, .. } => out.push_str(&inline_text(inlines)),
-            Inline::Image { alt, .. } => out.push_str(&format!("[图片:{alt}]")),
+            Inline::Image { alt, .. } => out.push_str(&format!("[image:{alt}]")),
         }
     }
     out
@@ -1011,7 +1172,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(not(target_arch = "wasm32"))]
     s.snapshot_edits();
 
-    let dark = cx.system_dark();
+    // settings page theme preference: 1 force light, 2 force dark, 0 follow system; switches
+    // rune's token theme directly (tok::theme + accent), applying app-wide.
+    let dark = match s.settings.theme {
+        1 => false,
+        2 => true,
+        _ => cx.system_dark(),
+    };
     let t = tok::theme(dark);
     let accent = accent(dark);
     let [top, right, bottom, left] = cx.safe_area();
@@ -1025,8 +1192,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             None
         })
-        .children(if s.todo_view {
-            // Todo 聚合视图占满主区域（保留侧栏目录树）。
+        .children(if s.settings_open {
+            // settings page fills the main area (sidebar tree kept).
+            Some(el().key("settings").grow(1.0).h_full()
+                .child(settings_pane(s, t, accent)))
+        } else if s.todo_view {
+            // Todo aggregate view fills the main area (sidebar tree kept).
             Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, t, accent)))
         } else {
             Some(row().key("workspace").w_full().grow(1.0).min_h(0.0).gap(8.0)
@@ -1051,7 +1222,11 @@ fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
             .color(if active { accent } else { t.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
             .fill(if active { t.card } else { Color::TRANSPARENT })
-            .on_press(move |st: &mut State| { st.mode = mode; st.todo_view = false; })
+            .on_press(move |st: &mut State| {
+                st.mode = mode;
+                st.todo_view = false;
+                st.settings_open = false;
+            })
     };
     let open_count = |notes: &[NoteDoc], done: bool| {
         notes.iter().map(|n| extract_tasks(&n.text.text)).flatten()
@@ -1065,14 +1240,19 @@ fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
         .child(button(Mode::Edit, !s.todo_view && s.mode == Mode::Edit))
         .child(button(Mode::Split, !s.todo_view && s.mode == Mode::Split))
         .child(button(Mode::Preview, !s.todo_view && s.mode == Mode::Preview))
-        .child(text("任务").key("todos-entry").font(type_::LABEL)
+        .child(text("Tasks").key("todos-entry").font(type_::LABEL)
             .color(if s.todo_view { accent } else { t.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
             .fill(if s.todo_view { t.card } else { Color::TRANSPARENT })
-            .on_press(|st: &mut State| st.todo_view = true))
+            .on_press(|st: &mut State| { st.todo_view = true; st.settings_open = false; }))
         .child(text(format!("{todo_done}/{todo_total}")).key("todos-badge")
             .font(type_::SECTION).color(t.text_secondary))
         .child(el().key("spacer").grow(1.0))
+        .child(text("⚙ Settings").key("settings-entry").font(type_::LABEL)
+            .color(if s.settings_open { accent } else { t.text_secondary })
+            .px(10.0).py(4.0).radius(radius::SM)
+            .fill(if s.settings_open { t.card } else { Color::TRANSPARENT })
+            .on_press(|st: &mut State| st.settings_open = !st.settings_open))
         .child(sync_area(s, t, accent))
 }
 
@@ -1081,7 +1261,7 @@ fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
 #[cfg(not(target_arch = "wasm32"))]
 fn sync_area(s: &State, t: tok::Theme, accent: Color) -> El {
     let Some(ui) = s.sync_ui_snapshot() else {
-        return text("本地库").key("sync").font(type_::LABEL).color(t.text_secondary);
+        return text("Local library").key("sync").font(type_::LABEL).color(t.text_secondary);
     };
     let chip = |label: String, color: Color, act: SyncPress| {
         text(label).key("sync").font(type_::LABEL).color(color)
@@ -1089,9 +1269,9 @@ fn sync_area(s: &State, t: tok::Theme, accent: Color) -> El {
             .on_press(move |st: &mut State| st.sync_press(act))
     };
     if ui.syncing {
-        chip("同步中…".to_string(), t.text_secondary, SyncPress::TogglePanel)
+        chip("Syncing…".to_string(), t.text_secondary, SyncPress::TogglePanel)
     } else if ui.error.is_some() {
-        chip("同步失败（点击重试）".to_string(), oklch(0.62, 0.19, 25.0), SyncPress::Retry)
+        chip("Sync failed (click to retry)".to_string(), oklch(0.62, 0.19, 25.0), SyncPress::Retry)
     } else if let (Some(rep), Some(at)) = (&ui.report, ui.at_unix) {
         let removed = rep.deleted_local + rep.deleted_remote;
         chip(
@@ -1100,16 +1280,16 @@ fn sync_area(s: &State, t: tok::Theme, accent: Color) -> El {
             SyncPress::Refresh,
         )
     } else if let Some(email) = &ui.email {
-        chip(format!("{email} · 点击同步"), sync_ok(), SyncPress::SyncNow)
+        chip(format!("{email} · Click to sync"), sync_ok(), SyncPress::SyncNow)
     } else {
-        chip("同步".to_string(), accent, SyncPress::TogglePanel)
+        chip("Sync".to_string(), accent, SyncPress::TogglePanel)
     }
 }
 
 /// wasm keeps the old static status marker.
 #[cfg(target_arch = "wasm32")]
 fn sync_area(_s: &State, _t: tok::Theme, _accent: Color) -> El {
-    text("已同步").key("sync").font(type_::LABEL).color(sync_ok())
+    text("Synced").key("sync").font(type_::LABEL).color(sync_ok())
 }
 
 /// Connection panel visibility (desktop only).
@@ -1142,23 +1322,23 @@ fn sync_panel(s: &State, t: tok::Theme, accent: Color) -> El {
     let mut body = col().key("sync-panel").w_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(t.card)
         .child(row().key("sync-panel-head").w_full().center_y().gap(8.0)
-            .child(text("连接同步服务器").key("sync-panel-title")
+            .child(text("Connect sync server").key("sync-panel-title")
                 .font(type_::SECTION).color(t.text_secondary))
             .child(el().key("sync-panel-spacer").grow(1.0))
-            .child(text("收起").key("sync-panel-close").font(type_::LABEL)
+            .child(text("Collapse").key("sync-panel-close").font(type_::LABEL)
                 .color(t.text_secondary).px(10.0).py(4.0)
                 .on_press(|st: &mut State| st.sync_panel = false)));
     body = body
-        .child(field("sync-f-server", "服务器", &s.sync_server, |st| &mut st.sync_server))
-        .child(field("sync-f-email", "邮箱", &s.sync_email, |st| &mut st.sync_email))
-        .child(field("sync-f-pass", "密码", &s.sync_pass, |st| &mut st.sync_pass))
+        .child(field("sync-f-server", "Server", &s.sync_server, |st| &mut st.sync_server))
+        .child(field("sync-f-email", "Email", &s.sync_email, |st| &mut st.sync_email))
+        .child(field("sync-f-pass", "Password", &s.sync_pass, |st| &mut st.sync_pass))
         .child(row().key("sync-panel-actions").w_full().gap(8.0).center_y()
-            .child(text(if ui.email.is_some() { "已登录，重新登录可切换账号" } else { "登录" })
+            .child(text(if ui.email.is_some() { "Signed in; sign in again to switch accounts" } else { "Sign in" })
                 .key("sync-login").font(type_::LABEL).color(accent)
                 .px(10.0).py(4.0).radius(radius::SM).fill(t.control_track)
                 .on_press(|st: &mut State| st.desktop_login()))
             .children(if ui.email.is_some() {
-                Some(text("退出登录").key("sync-logout").font(type_::LABEL)
+                Some(text("Sign out").key("sync-logout").font(type_::LABEL)
                     .color(t.text_secondary).px(10.0).py(4.0)
                     .on_press(|st: &mut State| st.desktop_logout()))
             } else {
@@ -1169,12 +1349,12 @@ fn sync_panel(s: &State, t: tok::Theme, accent: Color) -> El {
             .font(type_::LABEL).color(oklch(0.62, 0.19, 25.0)));
     }
     if let Some(err) = &ui.error {
-        body = body.child(text(format!("最近一次同步失败：{err}")).key("sync-error")
+        body = body.child(text(format!("Last sync failed: {err}")).key("sync-error")
             .font(type_::LABEL).color(oklch(0.62, 0.19, 25.0)));
     }
     if !ui.conflict_paths.is_empty() {
         let mut list = col().key("sync-conflicts").w_full().gap(2.0)
-            .child(text("冲突文件（本地与服务器都保留了一版）：").key("sync-conflicts-title")
+            .child(text("Conflict files (a copy kept on both the local side and the server):").key("sync-conflicts-title")
                 .font(type_::LABEL).color(t.text_secondary));
         for (i, p) in ui.conflict_paths.iter().enumerate() {
             list = list.child(text(p.clone()).key(format!("sync-conflict-{i}"))
@@ -1188,6 +1368,212 @@ fn sync_panel(s: &State, t: tok::Theme, accent: Color) -> El {
 #[cfg(target_arch = "wasm32")]
 fn sync_panel(_s: &State, _t: tok::Theme, _accent: Color) -> El {
     el()
+}
+
+/// Static muted note line under a settings section.
+fn settings_note(txt: &str, t: tok::Theme) -> El {
+    text(txt.to_string()).font(type_::LABEL).color(t.text_secondary)
+}
+
+/// One labeled option-pill row; `pick` writes the chosen index into the
+/// settings (persisted + live side effects via [`State::set_settings`]).
+fn settings_opt_row(
+    key: &'static str,
+    label: &'static str,
+    opts: &[&str],
+    cur: usize,
+    pick: fn(&mut Settings, usize),
+    t: tok::Theme,
+    accent: Color,
+) -> El {
+    let mut pills = row().key(format!("{key}-pills")).gap(4.0).center_y();
+    for (i, opt) in opts.iter().enumerate() {
+        let active = i == cur;
+        pills = pills.child(
+            text((*opt).to_string()).key(format!("{key}-opt-{i}"))
+                .font(type_::LABEL)
+                .color(if active { accent } else { t.text_secondary })
+                .px(8.0).py(3.0).radius(radius::SM)
+                .fill(if active { t.control_track } else { Color::TRANSPARENT })
+                .on_press(move |st: &mut State| st.set_settings(|g| pick(g, i))),
+        );
+    }
+    row().key(format!("{key}-row")).w_full().gap(8.0).center_y()
+        .child(text(label.to_string()).key(format!("{key}-label"))
+            .font(type_::LABEL).color(t.text_secondary).w(120.0))
+        .child(pills)
+}
+
+/// One labeled static value row.
+fn settings_info_row(key: &'static str, label: &str, value: String, t: tok::Theme) -> El {
+    row().key(key).w_full().gap(8.0).center_y()
+        .child(text(label.to_string()).key(format!("{key}-label"))
+            .font(type_::LABEL).color(t.text_secondary).w(120.0))
+        .child(text(value).key(format!("{key}-value"))
+            .font(type_::BODY).color(t.text))
+}
+
+/// One labeled text input row (same pattern as the connection panel).
+fn settings_input_row(
+    key: &'static str,
+    label: &'static str,
+    edit: &TextEdit,
+    lens: fn(&mut State) -> &mut TextEdit,
+    t: tok::Theme,
+) -> El {
+    row().key(key).w_full().gap(8.0).center_y()
+        .child(text(label.to_string()).key(format!("{key}-label"))
+            .font(type_::LABEL).color(t.text_secondary).w(120.0))
+        .child(text_input(edit, type_::BODY).key(format!("{key}-input"))
+            .w(280.0).h(30.0).px(8.0).radius(radius::SM)
+            .fill(t.control_track).color(t.text)
+            .on_edit(lens))
+}
+
+/// A card section: title + rows, same card token as the other panes.
+fn settings_section(key: &'static str, title: &'static str, rows: Vec<El>, t: tok::Theme) -> El {
+    let mut body = col().key(format!("{key}-body")).w_full().gap(8.0);
+    for r in rows {
+        body = body.child(r);
+    }
+    col().key(key).w_full().gap(8.0).padding(12.0)
+        .radius(radius::MD).fill(t.card)
+        .child(text(title.to_string()).key(format!("{key}-title"))
+            .font(type_::SECTION).color(t.text))
+        .child(body)
+}
+
+/// Settings page: eight sections filling the main area. Visual language
+/// follows the design-system MASTER cards/pills (same tokens as the panes).
+fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
+    let g = &s.settings;
+    let mut body = col().key("settings-body").w_full().gap(8.0);
+
+    // 1. Appearance: theme (a real switch at rune's token layer, see view), body font size, language (placeholder).
+    body = body.child(settings_section("set-appearance", "Appearance", vec![
+        settings_opt_row("set-theme", "Theme",
+            &["Follow system", "Light", "Dark"], g.theme as usize,
+            |g, i| g.theme = i as u8, t, accent),
+        settings_opt_row("set-body-font", "Body font size",
+            &["Small", "Medium", "Large"], g.body_font as usize,
+            |g, i| g.body_font = i as u8, t, accent),
+        settings_opt_row("set-lang", "Language",
+            &["Chinese", "English"], g.lang as usize,
+            |g, i| g.lang = i as u8, t, accent),
+        settings_note("Body font size and language are persisted only this milestone; applying them to UI copy and rendering is deferred.", t),
+    ], t));
+
+    // 2. Editor: font size, autosave interval (written back to the SaveCore debounce, effective immediately), tab width placeholder.
+    body = body.child(settings_section("set-editor", "Editor", vec![
+        settings_opt_row("set-editor-font", "Font size",
+            &["Small", "Medium", "Large"], g.editor_font as usize,
+            |g, i| g.editor_font = i as u8, t, accent),
+        settings_opt_row("set-autosave", "Autosave interval",
+            &["300 ms", "800 ms", "2000 ms"],
+            match g.autosave_ms { 300 => 0, 2000 => 2, _ => 1 },
+            |g, i| g.autosave_ms = [300, 800, 2000][i], t, accent),
+        settings_opt_row("set-tab", "Tab width",
+            &["2", "4", "8"],
+            match g.tab_width { 2 => 0, 8 => 2, _ => 1 },
+            |g, i| g.tab_width = [2u8, 4, 8][i], t, accent),
+        settings_note("The autosave interval is the disk write-back debounce and takes effect immediately; font size and tab width are persisted only this milestone.", t),
+    ], t));
+
+    // 3. Sync: server address, auto-sync toggle (SSE trigger gate), interval placeholder, data directory.
+    let mut sync_rows = vec![
+        settings_info_row("set-sync-server", "Server address", s.server_display(), t),
+        settings_opt_row("set-auto-sync", "Auto sync",
+            &["On", "Off"], if g.auto_sync { 0 } else { 1 },
+            |g, i| g.auto_sync = i == 0, t, accent),
+        settings_info_row("set-sync-interval", "Sync interval",
+            "Every 5 minutes (placeholder; this milestone is manual + server-event triggered only)".to_string(), t),
+    ];
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_rows.push(settings_info_row(
+        "set-sync-home", "Data directory", noter_home().display().to_string(), t));
+    #[cfg(target_arch = "wasm32")]
+    sync_rows.push(settings_info_row(
+        "set-sync-home", "Data directory", "Desktop only".to_string(), t));
+    body = body.child(settings_section("set-sync", "Sync", sync_rows, t));
+
+    // 4. Account: current email + sign out (when signed in on desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    let account = match s.sync_ui_snapshot() {
+        Some(ui) => ui.email.unwrap_or_else(|| "Not signed in".to_string()),
+        None => "Local library mode (sync not wired)".to_string(),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let account = "Not signed in (wasm demo has no sync)".to_string();
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut account_rows = vec![
+        settings_info_row("set-account", "Current account", account.to_string(), t),
+    ];
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.sync_ui_snapshot().is_some_and(|ui| ui.email.is_some()) {
+        account_rows.push(
+            text("Sign out".to_string()).key("set-logout").font(type_::LABEL)
+                .color(oklch(0.62, 0.19, 25.0)).px(10.0).py(4.0).radius(radius::SM)
+                .fill(t.control_track)
+                .on_press(|st: &mut State| st.desktop_logout()));
+    }
+    body = body.child(settings_section("set-account-card", "Account", account_rows, t));
+
+    // 5. AI: provider / base URL / model / key (no plaintext echo), saved to the local settings file.
+    body = body.child(settings_section("set-ai-card", "AI", vec![
+        settings_opt_row("set-ai-provider", "Provider",
+            &["OpenAI-compatible", "Anthropic", "Ollama"], g.ai_provider as usize,
+            |g, i| g.ai_provider = i as u8, t, accent),
+        settings_input_row("set-ai-base", "Base URL", &s.ai_base_edit,
+            |st| &mut st.ai_base_edit, t),
+        settings_input_row("set-ai-model", "Model", &s.ai_model_edit,
+            |st| &mut st.ai_model_edit, t),
+        settings_input_row("set-ai-key", "API Key", &s.ai_key_edit,
+            |st| &mut st.ai_key_edit, t),
+        settings_info_row("set-ai-key-state", "Key status",
+            if g.ai_key.is_empty() { "Not set".to_string() } else { "Set".to_string() }, t),
+        row().key("set-ai-actions").w_full().gap(8.0).center_y()
+            .child(text("Save AI settings".to_string()).key("set-ai-save")
+                .font(type_::LABEL).color(accent).px(10.0).py(4.0)
+                .radius(radius::SM).fill(t.control_track)
+                .on_press(|st: &mut State| st.save_ai_settings()))
+            .child(settings_note("Leave the key empty to keep it; no plaintext echo. This milestone is form + persistence only, no calls are made. The key is currently stored in plaintext in the local settings file; keyring integration is deferred.", t)),
+    ], t));
+
+    // 6. Plugins: M2 placeholder.
+    body = body.child(settings_section("set-plugins", "Plugins", vec![
+        settings_note("The plugin system is planned for M2 and not available in this version.", t),
+    ], t));
+
+    // 7. Shortcuts: static list (no keyboard shortcuts bound in this version).
+    body = body.child(settings_section("set-keys", "Shortcuts", vec![
+        settings_info_row("set-keys-note", "Note",
+            "No keyboard shortcuts are bound in this version; the list below is planned".to_string(), t),
+        settings_info_row("set-key-save", "Ctrl+S", "Save the current note immediately (planned)".to_string(), t),
+        settings_info_row("set-key-mode", "Ctrl+E", "Cycle Edit / Split / Preview (planned)".to_string(), t),
+        settings_info_row("set-key-settings", "Ctrl+,", "Open the settings page (planned)".to_string(), t),
+    ], t));
+
+    // 8. About.
+    body = body.child(settings_section("set-about", "About", vec![
+        settings_info_row("set-about-ver", "Version", env!("CARGO_PKG_VERSION").to_string(), t),
+        settings_info_row("set-about-desc", "Description",
+            "noter — a local-first notes + todo app (built on rune)".to_string(), t),
+        settings_info_row("set-about-url", "Source",
+            "https://github.com/springeye/noter".to_string(), t),
+    ], t));
+
+    col().key("settings-pane").w_full().h_full().padding(8.0).gap(8.0)
+        .radius(radius::MD).fill(t.card)
+        .child(row().key("settings-head").w_full().gap(8.0).center_y()
+            .child(text("Settings").key("settings-title")
+                .font(type_::SECTION).color(t.text_secondary))
+            .child(el().key("settings-head-spacer").grow(1.0))
+            .child(text("Close").key("settings-close").font(type_::LABEL)
+                .color(t.text_secondary).px(10.0).py(4.0)
+                .on_press(|st: &mut State| st.settings_open = false)))
+        .child(el().key("settings-scroll").w_full().grow(1.0).min_h(0.0)
+            .radius(radius::SM).fill(t.control_track).padding(8.0)
+            .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
 /// Aggregated todo view: tasks from every note, grouped by source file.
@@ -1263,16 +1649,16 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
 
     if shown == 0 {
         body = body.child(text(match s.filter {
-            TaskFilter::All => "所有笔记里还没有任务，在笔记里写一行 - [ ] 待办吧。",
-            TaskFilter::Open => "没有未完成任务，全部搞定 🎉",
-            TaskFilter::Done => "还没有已完成的任务。",
+            TaskFilter::All => "No tasks in any notes yet; write a - [ ] todo line in a note.",
+            TaskFilter::Open => "No open tasks; all done 🎉",
+            TaskFilter::Done => "No completed tasks yet.",
         }).key("todo-empty").font(type_::BODY).color(t.text_secondary));
     }
 
     col().key("todo-pane").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(t.card)
         .child(row().key("todo-head").w_full().gap(8.0).center_y()
-            .child(text("任务").key("todo-title").font(type_::SECTION)
+            .child(text("Tasks").key("todo-title").font(type_::SECTION)
                 .color(t.text_secondary))
             .child(text(format!("{done_total}/{all_total}")).key("todo-total-badge")
                 .font(type_::SECTION).color(t.text_secondary))
@@ -1307,14 +1693,14 @@ fn sidebar(s: &State, t: tok::Theme) -> El {
                 .color(label_color));
         if item.trash {
             row = row.child(el().key("trash-spacer").grow(1.0))
-                .child(text("折叠").key("trash-tag").font(type_::SECTION)
+                .child(text("Folded").key("trash-tag").font(type_::SECTION)
                     .color(t.text_secondary));
         }
         list = list.child(row);
     }
     col().key("sidebar").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(t.card)
-        .child(text("目录").key("sidebar-title").font(type_::SECTION)
+        .child(text("Contents").key("sidebar-title").font(type_::SECTION)
             .color(t.text_secondary))
         .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))
 }
@@ -1343,18 +1729,18 @@ fn editor_pane(s: &State, t: tok::Theme) -> El {
                 })))
 }
 
-/// Right pane: "预览" title + noter-markdown tree rendered as styled blocks.
+/// Right pane: "Preview" title + noter-markdown tree rendered as styled blocks.
 fn preview_pane(s: &State, t: tok::Theme) -> El {
     let doc: Document = noter_markdown::parse_document_tree(&s.selected_edit().text);
     let empty = doc.blocks.is_empty();
     let mut body = render_blocks(col().key("preview-body").w_full().gap(8.0), t, &doc.blocks);
     if empty {
-        body = body.child(text("（空文档）").key("preview-empty").font(type_::BODY)
+        body = body.child(text("(empty document)").key("preview-empty").font(type_::BODY)
             .color(t.text_secondary));
     }
     col().key("preview").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(t.card)
-        .child(text("预览").key("preview-title").font(type_::SECTION)
+        .child(text("Preview").key("preview-title").font(type_::SECTION)
             .color(t.text_secondary))
         .child(col().key("preview-scroll").w_full().grow(1.0).min_h(0.0).radius(radius::SM)
             .fill(t.control_track).padding(8.0)

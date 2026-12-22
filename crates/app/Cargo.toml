@@ -19,6 +19,8 @@ noter-sync-client = { path = "../sync-client" }
 noter-sync-executor = { path = "../sync-executor" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }
