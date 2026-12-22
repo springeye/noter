@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Discussions
+    url: https://github.com/springeye/noter/discussions
+    about: >-
+      Please ask usage questions and start general discussions here instead of
+      opening an issue. (Placeholder link — enable GitHub Discussions on the
+      repository, or replace this URL with another forum/channel.)

@@ -1,9 +1,70 @@
 # noter
 
-Note + Todo app on [Rune](https://github.com/anomalyco/rune) (Rust GPU UI), one
-codebase for desktop (Windows/macOS/Linux) and Web (wasm32 + WebGPU). See
-`docs/design.md` for the design consensus. This workspace is currently the
-skeleton: boundaries and compile gates only, no business logic yet.
+[![CI](https://github.com/springeye/noter/actions/workflows/ci.yml/badge.svg)](https://github.com/springeye/noter/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT_OR_Apache--2.0-blue.svg)](#license)
+[![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Web-lightgrey.svg)
+
+Notes + todos, stored as plain Markdown files, with self-hosted sync. Built on
+[Rune](https://github.com/anomalyco/rune) (Rust GPU UI) — one codebase for
+desktop (Windows/macOS/Linux) and Web (wasm32 + WebGPU). See `docs/design.md`
+for the design consensus and `docs/adr/` for architecture decisions.
+
+## Screenshots
+
+| Workspace (light) | Workspace (dark) |
+|---|---|
+| ![Workspace — light theme, split editor/preview](docs/screenshots/workspace.png) | ![Workspace — dark theme, split editor/preview](docs/screenshots/workspace-dark.png) |
+
+| Todos | Login |
+|---|---|
+| ![All-notes todo aggregation view](docs/screenshots/todos.png) | ![Login with self-hosted server address](docs/screenshots/login.png) |
+
+## Features
+
+- **Nested folders** — multi-level directory tree with per-folder counts, search, and trash (restore / permanent delete).
+- **Markdown editing + preview** — split-pane editor with live-rendered preview (task-list checkboxes, tables, code blocks).
+- **Todo aggregation** — every `- [ ]` task across all notes is collected into a single view, grouped by source file, with completion counts.
+- **Accounts** — email + password registration and login (argon2 hashing, JWT sessions).
+- **Self-hosted sync API** — custom push/pull sync protocol over HTTP with **SSE** live-change notifications; run your own server, your data stays yours (plain files on server disk).
+- **Conflict safety** — conflicting edits are never merged or lost: both versions are kept side by side (`note.md` + `note.conflict.md`).
+- **Full-text search** — search note titles, paths and content, in English and Chinese.
+- **BYOK AI abstraction** — bring-your-own-key AI assistant layer; the provider is pluggable and your key never leaves your config.
+- **Offline-first** — desktop apps work fully offline against local files; the Web build persists in IndexedDB.
+- **Cross-platform roadmap** — one Rust codebase targeting Windows, macOS, Linux and Web (wasm32 + WebGPU); mobile via Rune targets is on the roadmap.
+
+## Quick Start
+
+### From a release
+
+Download the latest prebuilt binary for your operating system from the
+[Releases](https://github.com/springeye/noter/releases) page, then point the
+app at your own sync server (or run one — see below).
+
+### From source
+
+Prerequisites: **Rust stable** and **PostgreSQL** (for the sync server).
+
+```pwsh
+# 1. Clone
+git clone https://github.com/springeye/noter
+cd noter
+
+# 2. Start PostgreSQL (docker compose alternative: docker-compose.yml)
+docker run -d --name noter-pg -p 127.0.0.1:15432:5432 `
+  -e POSTGRES_USER=noter -e POSTGRES_PASSWORD=noter -e POSTGRES_DB=noter `
+  postgres:16-alpine
+
+# 3. Run the sync server
+$env:NOTER_DATABASE_URL='postgres://noter:noter@127.0.0.1:15432/noter'
+cargo run -p noter-server    # health check: curl http://127.0.0.1:18080/healthz
+
+# 4. Run the desktop app (new terminal)
+cargo run -p noter-app
+```
+
+For the Web (wasm32) build, see the [Web build](#web-wasm32-build-for-the-app)
+section below.
 
 ## Workspace layout
 
@@ -174,3 +235,7 @@ Both effective cargo config files (`C:/Users/develop/.cargo/config.toml` and
 Workspace profiles set `codegen-units = 16` (dev and release) to keep
 compilation parallel. sccache is not installed; installing it would further
 speed up cold incremental builds.
+
+## License
+
+Dual-licensed under either of MIT or Apache-2.0 at your option — see [LICENSE](LICENSE).
