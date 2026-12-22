@@ -1,0 +1,22 @@
+[package]
+name = "noter-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["tantivy"]
+# Enables the desktop Tantivy backend. The dependency itself is additionally
+# gated on `cfg(not(target_arch = "wasm32"))` below, so Tantivy never enters
+# the wasm build even if this feature is accidentally enabled there.
+tantivy = ["dep:tantivy"]
+
+[dependencies]
+thiserror = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Full-text search engine for the desktop backend. Defaults are trimmed
+# (no mmap/tempfile) to keep the build lean; re-add features if needed.
+# NOTE: do NOT enable "stopwords" alone — tantivy 0.27 has an upstream bug
+# where the stop-word filter requires the `stemmer` feature to compile.
+tantivy = { version = "0.27", default-features = false, optional = true, features = ["lz4-compression", "mmap"] }

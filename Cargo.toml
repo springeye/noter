@@ -9,6 +9,7 @@ members = [
     "crates/ai",
     "crates/sync-client",
     "crates/sync-executor",
+    "crates/search",
 ]
 # Keep the rune checkout (and its own workspace) out of ours, or cargo's
 # workspace inference would treat crates under .verify/ as our members and
