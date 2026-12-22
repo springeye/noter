@@ -1,0 +1,11 @@
+[package]
+name = "noter-plugin-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-side extension points and capability model for the noter plugin system (types only; no WASM runtime here)."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
