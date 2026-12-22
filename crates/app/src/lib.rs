@@ -1849,12 +1849,16 @@ fn todo_pane(s: &State, t: tok::Theme, accent: Color) -> El {
             let mark = if task.checked { "☑" } else { "☐" };
             let mark_color = if task.checked { sync_ok() } else { accent };
             let task_path = path.clone();
+            // Only the checkbox glyph toggles the task; the rest of the row
+            // takes no press (no accidental toggles while selecting text).
             let mut task_row = row().key(format!("task-{path}-{line}")).w_full()
                 .px(8.0).py(4.0).gap(8.0).center_y().radius(radius::SM)
                 .fill(Color::TRANSPARENT)
-                .on_press(move |st: &mut State| st.toggle_task(task_path.clone(), line))
-                .child(text(mark).key(format!("task-mark-{path}-{line}"))
-                    .font(type_::BODY).color(mark_color))
+                .child(el().key(format!("task-mark-{path}-{line}"))
+                    .px(4.0).py(2.0).radius(radius::SM)
+                    .hover(t.control_track)
+                    .on_press(move |st: &mut State| st.toggle_task(task_path.clone(), line))
+                    .child(text(mark).font(type_::BODY).color(mark_color)))
                 .child(text(task.text.clone()).key(format!("task-text-{path}-{line}"))
                     .font(type_::BODY)
                     .color(if task.checked { t.text_secondary } else { t.text }));
