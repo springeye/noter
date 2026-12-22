@@ -15,6 +15,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod ai;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugins;
 
 use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_task_at_line};
 
@@ -320,6 +322,18 @@ struct State {
     /// Desktop AI chat panel (M1: desktop only; wasm keeps the demo).
     #[cfg(not(target_arch = "wasm32"))]
     ai: crate::ai::AiPanel,
+    /// Desktop plugin registry (M2 scaffold: mock host, shared with the
+    /// sync/save event hooks).
+    #[cfg(not(target_arch = "wasm32"))]
+    plugins: crate::plugins::SharedPlugins,
+    /// Desktop: top-bar "Plugins" dropdown visibility.
+    #[cfg(not(target_arch = "wasm32"))]
+    plugins_menu_open: bool,
+    /// Desktop: current toast text + the instant it was shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    toast_text: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    toast_at: Option<Instant>,
     /// User preferences (json file on desktop, defaults on wasm).
     settings: Settings,
     /// AI section form fields (in-memory; persisted only on "Save").
@@ -491,6 +505,8 @@ struct SyncHandles {
     /// Auto-sync gate (settings page "Auto sync" toggle): when false the SSE
     /// watcher stops triggering sync rounds (manual sync still works).
     auto_sync: Arc<AtomicBool>,
+    /// Shared plugin registry: sync completion fires the plugin event hook.
+    plugins: crate::plugins::SharedPlugins,
 }
 
 /// Clock string (UTC+8) for the sync completion time, avoiding a chrono dep.
@@ -566,6 +582,7 @@ fn run_sync(h: &SyncHandles) {
         Ok((report, conflict_paths))
     });
 
+    let sync_ok_round = result.is_ok();
     {
         let mut core = match h.core.lock() {
             Ok(g) => g,
@@ -586,6 +603,10 @@ fn run_sync(h: &SyncHandles) {
                 ui.error = Some(e);
             }
         }
+    }
+    // Successful round: notify subscribed plugins through the mock host.
+    if sync_ok_round {
+        State::plugins_sync_event(h);
     }
 }
 
@@ -782,17 +803,26 @@ fn init_desktop() -> Option<State> {
     if let Ok(mut core) = save.lock() {
         core.debounce = Duration::from_millis(settings.autosave_ms);
     }
+    // Plugin registry: scan <home>/plugins/*/plugin.json through the mock
+    // host (demo plugin is seeded on first run). Shared with the sync hook.
+    let plugins: crate::plugins::SharedPlugins =
+        Arc::new(Mutex::new(crate::plugins::Plugins::load(&noter_home())));
     let handles = Arc::new(SyncHandles {
         core: Arc::clone(&save),
         ui: Arc::new(Mutex::new(SyncUi::default())),
         rt: sync_rt,
         root: noter_home(),
         auto_sync: Arc::new(AtomicBool::new(settings.auto_sync)),
+        plugins: Arc::clone(&plugins),
     });
     spawn_sse_watcher(&handles);
 
     Some(State {
         ai: crate::ai::AiPanel::default(),
+        plugins,
+        plugins_menu_open: false,
+        toast_text: None,
+        toast_at: None,
         todo_view: false,
         mode: Mode::Split,
         selected,
@@ -831,6 +861,14 @@ impl State {
         State {
             #[cfg(not(target_arch = "wasm32"))]
             ai: crate::ai::AiPanel::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            plugins: Arc::new(Mutex::new(crate::plugins::Plugins::empty())),
+            #[cfg(not(target_arch = "wasm32"))]
+            plugins_menu_open: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            toast_text: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            toast_at: None,
             todo_view: false,
             mode: Mode::Split,
             selected,
@@ -1060,6 +1098,9 @@ impl State {
     #[cfg(not(target_arch = "wasm32"))]
     fn flush_pending_save(&mut self) {
         self.snapshot_edits();
+        // Plugin event hook: user-triggered save.
+        crate::plugins::lock_plugins(&self.plugins)
+            .on_event(noter_plugin_api::EventSubscription::SaveRequested);
         let Some(save) = &self.save else { return };
         let Ok(mut core) = save.lock() else { return };
         let Some(p) = core.pending.take() else { return };
@@ -1076,6 +1117,30 @@ impl State {
     /// wasm has no disk backend: nothing pending to flush.
     #[cfg(target_arch = "wasm32")]
     fn flush_pending_save(&mut self) {}
+
+    // -- desktop plugin scaffolding (M2, mock host) -------------------------
+
+    /// Toast text still inside its 3 s display window, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn toast(&self) -> Option<String> {
+        let at = self.toast_at?;
+        if at.elapsed() < crate::plugins::TOAST_TTL {
+            self.toast_text.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Execute a plugin command through the mock host and show the mock
+    /// toast (real wasm execution lands with the wasmtime host).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_plugin_command(&mut self, plugin: String, title: String, id: String) {
+        let cmd = noter_plugin_api::CommandDef { id, title, hotkey_hint: None };
+        let msg = crate::plugins::lock_plugins(&self.plugins).run_command(&plugin, &cmd);
+        self.toast_text = Some(msg);
+        self.toast_at = Some(Instant::now());
+        self.plugins_menu_open = false;
+    }
 
     // -- settings page -------------------------------------------------------
 
@@ -1127,6 +1192,13 @@ impl State {
     }
 
     // -- desktop sync (all cfg'd out on wasm) ------------------------------
+
+    /// Fire the plugin event hook after a successful sync round.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn plugins_sync_event(h: &SyncHandles) {
+        crate::plugins::lock_plugins(&h.plugins)
+            .on_event(noter_plugin_api::EventSubscription::SyncCompleted);
+    }
 
     /// Snapshot of the shared sync UI state, if sync is wired up.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1405,6 +1477,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             None
         })
+        .children(plugins_overlay(s, t, accent))
         .children(if s.settings_open {
             // settings page fills the main area (sidebar tree kept).
             Some(el().key("settings").grow(1.0).h_full()
@@ -1462,6 +1535,7 @@ fn top_bar(s: &State, t: tok::Theme, accent: Color) -> El {
             .font(type_::SECTION).color(t.text_secondary))
         .child(el().key("spacer").grow(1.0))
         .child(ai_entry(s, t, accent))
+        .child(plugins_entry(s, t, accent))
         .child(text("⚙ Settings").key("settings-entry").font(type_::LABEL)
             .color(if s.settings_open { accent } else { t.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
@@ -1753,10 +1827,50 @@ fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
             .child(settings_note("Leave the key empty to keep it; no plaintext echo. This milestone is form + persistence only, no calls are made. The key is currently stored in plaintext in the local settings file; keyring integration is deferred.", t)),
     ], t));
 
-    // 6. Plugins: M2 placeholder.
-    body = body.child(settings_section("set-plugins", "Plugins", vec![
-        settings_note("The plugin system is planned for M2 and not available in this version.", t),
-    ], t));
+    // 6. Plugins: discovered registry (desktop, mock host); placeholder on wasm.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p = crate::plugins::lock_plugins(&s.plugins);
+        let mut plugin_rows: Vec<El> = Vec::new();
+        if p.entries.is_empty() {
+            plugin_rows.push(settings_note(
+                "No plugins found (each plugin lives in <data directory>/plugins/<id>/plugin.json).", t));
+        }
+        for (i, e) in p.entries.iter().enumerate() {
+            let name = e.manifest.name.clone();
+            let enabled = e.enabled;
+            let badges = e.permission_labels().join(", ");
+            plugin_rows.push(
+                row().key(format!("set-plugin-{i}")).w_full().gap(8.0).center_y()
+                    .child(text(format!("{} v{}", e.manifest.name, e.manifest.version))
+                        .key(format!("set-plugin-name-{i}")).font(type_::BODY).color(t.text))
+                    .child(text(badges).key(format!("set-plugin-perms-{i}"))
+                        .font(type_::LABEL).color(t.text_secondary))
+                    .child(el().key(format!("set-plugin-spacer-{i}")).grow(1.0))
+                    .child(text(if enabled { "On" } else { "Off" })
+                        .key(format!("set-plugin-toggle-{i}")).font(type_::LABEL)
+                        .color(if enabled { accent } else { t.text_secondary })
+                        .px(8.0).py(3.0).radius(radius::SM).fill(t.control_track)
+                        .on_press(move |st: &mut State| {
+                            crate::plugins::lock_plugins(&st.plugins)
+                                .set_enabled(&name, !enabled);
+                        })),
+            );
+        }
+        for (i, err) in p.load_errors.iter().enumerate() {
+            plugin_rows.push(text(err.clone()).key(format!("set-plugin-err-{i}"))
+                .font(type_::LABEL).color(oklch(0.62, 0.19, 25.0)));
+        }
+        plugin_rows.push(settings_note(
+            "Enable/disable is in-memory this milestone: disabled plugins' commands, panels and event hooks are skipped by the mock host.", t));
+        body = body.child(settings_section("set-plugins", "Plugins", plugin_rows, t));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        body = body.child(settings_section("set-plugins", "Plugins", vec![
+            settings_note("The plugin system is planned for M2 and not available in this version.", t),
+        ], t));
+    }
 
     // 7. Shortcuts: generated from the central SHORTCUTS table (the same
     // source that binds the window-level handlers in `handle_shortcut`).
@@ -1983,6 +2097,43 @@ fn sidebar(s: &State, t: tok::Theme, accent: Color) -> El {
             );
         }
     }
+    // Plugin panel slot (desktop): enabled Sidebar panels at the bottom of
+    // the sidebar column, each with title, placeholder content and permission
+    // badges, followed by the envelope round-trip log from event dispatches.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p = crate::plugins::lock_plugins(&s.plugins);
+        for (plugin, panel) in p.enabled_panels(noter_plugin_api::PanelSlot::Sidebar) {
+            let perms = p
+                .entries
+                .iter()
+                .find(|e| e.manifest.name == plugin)
+                .map(|e| e.permission_labels().join(", "))
+                .unwrap_or_default();
+            list = list.child(
+                col().key(format!("plugin-panel-{}", panel.id)).w_full().gap(4.0)
+                    .padding(8.0).radius(radius::SM).fill(t.control_track)
+                    .child(text(panel.title.clone()).key(format!("plugin-panel-title-{}", panel.id))
+                        .font(type_::LABEL).color(t.text))
+                    .child(text(format!("{plugin} · {perms}"))
+                        .key(format!("plugin-panel-perms-{}", panel.id))
+                        .font(type_::LABEL).color(t.text_secondary))
+                    .child(text("(panel content placeholder — mock host)")
+                        .key(format!("plugin-panel-body-{}", panel.id))
+                        .font(type_::LABEL).color(t.text_secondary)),
+            );
+        }
+        if !p.event_log.is_empty() {
+            let mut log = col().key("plugin-events").w_full().gap(2.0)
+                .child(text("Plugin events (envelope round-trips)").key("plugin-events-title")
+                    .font(type_::LABEL).color(t.text_secondary));
+            for (i, line) in p.event_log.iter().enumerate() {
+                log = log.child(text(line.clone()).key(format!("plugin-event-{i}"))
+                    .font(type_::LABEL).color(t.text_secondary));
+            }
+            list = list.child(log);
+        }
+    }
     col().key("sidebar").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(t.card)
         .child(text("Contents").key("sidebar-title").font(type_::SECTION)
@@ -2056,6 +2207,71 @@ use crate::ai::ai_entry;
 #[cfg(target_arch = "wasm32")]
 fn ai_entry(_s: &State, _t: tok::Theme, _accent: Color) -> El {
     el()
+}
+
+/// Top-bar "Plugins" entry: dropdown toggle on desktop; wasm omits it.
+#[cfg(not(target_arch = "wasm32"))]
+fn plugins_entry(s: &State, t: tok::Theme, accent: Color) -> El {
+    let open = s.plugins_menu_open;
+    text("Plugins").key("plugins-entry").font(type_::LABEL)
+        .color(if open { accent } else { t.text_secondary })
+        .px(10.0).py(4.0).radius(radius::SM)
+        .fill(if open { t.card } else { Color::TRANSPARENT })
+        .on_press(|st: &mut State| st.plugins_menu_open = !st.plugins_menu_open)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn plugins_entry(_s: &State, _t: tok::Theme, _accent: Color) -> El {
+    el()
+}
+
+/// Card row under the top bar: the Plugins command dropdown and the toast,
+/// desktop only. `None` (nothing rendered) when both are inactive.
+#[cfg(not(target_arch = "wasm32"))]
+fn plugins_overlay(s: &State, t: tok::Theme, accent: Color) -> Option<El> {
+    let toast = s.toast();
+    if !s.plugins_menu_open && toast.is_none() {
+        return None;
+    }
+    let mut body = col().key("plugins-overlay").w_full().gap(8.0);
+    if s.plugins_menu_open {
+        let p = crate::plugins::lock_plugins(&s.plugins);
+        let mut card = col().key("plugins-menu").w_full().padding(8.0).gap(6.0)
+            .radius(radius::MD).fill(t.card)
+            .child(text("Plugin commands").key("plugins-menu-title")
+                .font(type_::SECTION).color(t.text_secondary));
+        let cmds = p.enabled_commands();
+        if cmds.is_empty() {
+            card = card.child(text("No plugin commands registered (disabled plugins are skipped).")
+                .key("plugins-menu-empty").font(type_::BODY).color(t.text_secondary));
+        }
+        for (plugin, cmd) in &cmds {
+            let label = match &cmd.hotkey_hint {
+                Some(h) => format!("{} ({h})", cmd.title),
+                None => cmd.title.clone(),
+            };
+            let (plugin, id, title) = (plugin.clone(), cmd.id.clone(), cmd.title.clone());
+            card = card.child(
+                text(label).key(format!("plugin-cmd-{}", cmd.id)).font(type_::BODY)
+                    .color(t.text).px(8.0).py(4.0).radius(radius::SM)
+                    .hover(t.control_track)
+                    .on_press(move |st: &mut State| {
+                        st.run_plugin_command(plugin.clone(), title.clone(), id.clone())
+                    }),
+            );
+        }
+        body = body.child(card);
+    }
+    if let Some(msg) = toast {
+        body = body.child(text(msg).key("toast").font(type_::LABEL).color(accent)
+            .px(10.0).py(6.0).radius(radius::MD).fill(t.card));
+    }
+    Some(body)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn plugins_overlay(_s: &State, _t: tok::Theme, _accent: Color) -> Option<El> {
+    None
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
