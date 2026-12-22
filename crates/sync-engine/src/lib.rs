@@ -35,7 +35,17 @@ pub enum Action {
     PushNew(FileSnapshot),
     /// Exists only remotely: download remote version locally.
     PullNew(FileSnapshot),
+    /// Deleted locally, unchanged remotely since base: propagate the deletion
+    /// to the peer. The snapshot is the base state (the file being deleted).
+    DeleteRemote(FileSnapshot),
+    /// Deleted remotely, unchanged locally since base: apply the deletion
+    /// locally. The snapshot is the base state (the file being deleted).
+    DeleteLocal(FileSnapshot),
     /// Both sides changed differently: keep both versions, user resolves.
+    ///
+    /// Also covers delete-vs-modify: the deleted side carries the base
+    /// snapshot so the app can still materialize both versions
+    /// (`xxx.conflict.md`) and no data is lost.
     Conflict {
         path: String,
         local: FileSnapshot,
@@ -46,10 +56,30 @@ pub enum Action {
 impl Action {
     pub fn path(&self) -> &str {
         match self {
-            Action::PushNew(s) | Action::PullNew(s) => &s.path,
+            Action::PushNew(s)
+            | Action::PullNew(s)
+            | Action::DeleteRemote(s)
+            | Action::DeleteLocal(s) => &s.path,
             Action::Conflict { path, .. } => path,
         }
     }
+}
+
+/// Normalize a snapshot path to `/` separators so Windows-style input
+/// (`dir\file.md`) compares equal to its `/`-separated form.
+fn normalize_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn normalize_snapshots(items: &[FileSnapshot]) -> Vec<FileSnapshot> {
+    items
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            s.path = normalize_path(&s.path);
+            s
+        })
+        .collect()
 }
 
 /// Compare a local snapshot set against a remote one, using `base` (the last
@@ -62,9 +92,18 @@ impl Action {
 /// - only remote changed (or missing locally) → `PullNew`
 /// - both changed to different content → `Conflict` (never a silent
 ///   overwrite; the app keeps both versions per docs/design.md)
-/// - local deletion (path in base, absent locally, present remotely) →
-///   nothing yet: deletion propagation needs a dedicated action type and is
-///   out of skeleton scope
+/// - local deletion, remote unchanged vs base → `DeleteRemote` (propagate
+///   the deletion to the peer)
+/// - remote deletion, local unchanged vs base → `DeleteLocal` (apply the
+///   deletion locally)
+/// - one side deleted, the other modified → `Conflict` with the deleted
+///   side carrying the base snapshot: the deletion is NOT applied, both
+///   versions survive (`.conflict.md`), never losing data
+/// - deleted on both sides (or only in base) → nothing
+///
+/// Paths are normalized to `/` separators before comparison. Paths absent
+/// from `base` fall back to presence rules (only local → push, only remote
+/// → pull); a file absent from both sides and base yields nothing.
 ///
 /// Results are sorted by path for determinism.
 pub fn diff(
@@ -72,12 +111,15 @@ pub fn diff(
     remote: &[FileSnapshot],
     base: &[FileSnapshot],
 ) -> Vec<Action> {
+    let local = normalize_snapshots(local);
+    let remote = normalize_snapshots(remote);
+    let base = normalize_snapshots(base);
     fn by_path(items: &[FileSnapshot]) -> BTreeMap<&str, &FileSnapshot> {
         items.iter().map(|s| (s.path.as_str(), s)).collect()
     }
-    let local_by_path = by_path(local);
-    let remote_by_path = by_path(remote);
-    let base_by_path = by_path(base);
+    let local_by_path = by_path(&local);
+    let remote_by_path = by_path(&remote);
+    let base_by_path = by_path(&base);
 
     let mut actions = Vec::new();
     let paths: Vec<&str> = local_by_path
@@ -107,13 +149,30 @@ pub fn diff(
         };
 
         let action = match (l, r) {
-            (Some(l), None) => Action::PushNew(l.clone()),
-            (None, Some(_)) if b.is_some() => {
-                // Local deletion with no Delete action type yet: deferred, see
-                // README (skeleton scope). Doing nothing keeps data safe.
-                continue;
-            }
-            (None, Some(r)) => Action::PullNew(r.clone()),
+            (Some(l), None) => match b {
+                // Remote deleted; if local is unchanged, propagate the
+                // deletion locally. If local was modified, deleting would
+                // lose data → keep both versions as a conflict.
+                Some(b) if l.hash == b.hash => Action::DeleteLocal(b.clone()),
+                Some(b) => Action::Conflict {
+                    path: path.to_string(),
+                    local: l.clone(),
+                    remote: b.clone(),
+                },
+                None => Action::PushNew(l.clone()),
+            },
+            (None, Some(r)) => match b {
+                // Local deleted; if remote is unchanged, propagate the
+                // deletion to the peer. If remote was modified, deleting
+                // would lose data → keep both versions as a conflict.
+                Some(b) if r.hash == b.hash => Action::DeleteRemote(b.clone()),
+                Some(b) => Action::Conflict {
+                    path: path.to_string(),
+                    local: b.clone(),
+                    remote: r.clone(),
+                },
+                None => Action::PullNew(r.clone()),
+            },
             (Some(l), Some(r)) => match (local_changed, remote_changed) {
                 (true, true) => {
                     if l.hash != r.hash {

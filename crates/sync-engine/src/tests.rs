@@ -116,3 +116,102 @@ fn diff_is_order_independent_within_a_side() {
     assert_eq!(diff(&a, &b, &b), diff(&b, &a, &a));
     assert!(diff(&a, &b, &b).is_empty());
 }
+
+#[test]
+fn local_deletion_with_unchanged_remote_is_delete_remote() {
+    let base = vec![snap("a.md", "original", 1)];
+    let local: Vec<FileSnapshot> = vec![];
+    let actions = diff(&local, &base, &base);
+    assert_eq!(actions, vec![Action::DeleteRemote(snap("a.md", "original", 1))]);
+}
+
+#[test]
+fn remote_deletion_with_unchanged_local_is_delete_local() {
+    let base = vec![snap("a.md", "original", 1)];
+    let remote: Vec<FileSnapshot> = vec![];
+    let actions = diff(&base, &remote, &base);
+    assert_eq!(actions, vec![Action::DeleteLocal(snap("a.md", "original", 1))]);
+}
+
+#[test]
+fn both_sides_deleted_is_no_action() {
+    let base = vec![snap("a.md", "original", 1)];
+    // Path present only in base never appears in the action set.
+    assert!(diff(&[], &[], &base).is_empty());
+}
+
+#[test]
+fn local_delete_vs_remote_modify_is_conflict_keeping_modification() {
+    let base = vec![snap("a.md", "original", 1)];
+    let local: Vec<FileSnapshot> = vec![];
+    let remote = vec![snap("a.md", "edited remotely", 2)];
+    let actions = diff(&local, &remote, &base);
+    // Deletion is NOT executed: the modified version survives as the remote
+    // side of a conflict; the deleted side carries the base snapshot so the
+    // app can still materialize both versions.
+    assert_eq!(
+        actions,
+        vec![Action::Conflict {
+            path: "a.md".to_string(),
+            local: snap("a.md", "original", 1),
+            remote: snap("a.md", "edited remotely", 2),
+        }]
+    );
+}
+
+#[test]
+fn remote_delete_vs_local_modify_is_conflict_keeping_modification() {
+    let base = vec![snap("a.md", "original", 1)];
+    let local = vec![snap("a.md", "edited locally", 2)];
+    let remote: Vec<FileSnapshot> = vec![];
+    let actions = diff(&local, &remote, &base);
+    assert_eq!(
+        actions,
+        vec![Action::Conflict {
+            path: "a.md".to_string(),
+            local: snap("a.md", "edited locally", 2),
+            remote: snap("a.md", "original", 1),
+        }]
+    );
+}
+
+#[test]
+fn file_absent_from_base_follows_presence_rules() {
+    // Only local, not in base: new file, push (even though remote lacks it).
+    let local = vec![snap("new.md", "local", 1)];
+    let actions = diff(&local, &[], &[]);
+    assert_eq!(actions, vec![Action::PushNew(snap("new.md", "local", 1))]);
+
+    // Local created, remote deleted it — but base never had it, so there is
+    // no deletion to propagate: push.
+    let actions = diff(&local, &[], &[]);
+    assert!(matches!(actions[0], Action::PushNew(_)));
+}
+
+#[test]
+fn trash_paths_sync_like_regular_files() {
+    // `.trash/` is just a directory per docs/design.md; no special casing.
+    let base = vec![snap(".trash/old.md", "old", 1)];
+    let local = base.clone();
+    let remote = vec![snap(".trash/old.md", "restored edit", 2)];
+    let actions = diff(&local, &remote, &base);
+    assert_eq!(actions, vec![Action::PullNew(snap(".trash/old.md", "restored edit", 2))]);
+
+    // Deleting a trashed file locally propagates like any deletion.
+    let local: Vec<FileSnapshot> = vec![];
+    let actions = diff(&local, &base, &base);
+    assert_eq!(actions, vec![Action::DeleteRemote(snap(".trash/old.md", "old", 1))]);
+}
+
+#[test]
+fn windows_style_paths_are_normalized_to_forward_slashes() {
+    let base = vec![snap("dir/a.md", "same", 1)];
+    let local = vec![snap(r"dir\a.md", "same", 1)];
+    let remote = base.clone();
+    assert!(diff(&local, &remote, &base).is_empty());
+
+    // A change under a Windows-style path still produces normalized output.
+    let local = vec![snap(r"dir\a.md", "edited", 2)];
+    let actions = diff(&local, &remote, &base);
+    assert_eq!(actions, vec![Action::PushNew(snap("dir/a.md", "edited", 2))]);
+}
