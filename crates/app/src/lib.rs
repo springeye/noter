@@ -322,7 +322,7 @@ struct State {
     /// Desktop AI chat panel (M1: desktop only; wasm keeps the demo).
     #[cfg(not(target_arch = "wasm32"))]
     ai: crate::ai::AiPanel,
-    /// Desktop plugin registry (M2 scaffold: mock host, shared with the
+    /// Desktop plugin registry (M2: wasmtime host, shared with the
     /// sync/save event hooks).
     #[cfg(not(target_arch = "wasm32"))]
     plugins: crate::plugins::SharedPlugins,
@@ -604,7 +604,7 @@ fn run_sync(h: &SyncHandles) {
             }
         }
     }
-    // Successful round: notify subscribed plugins through the mock host.
+    // Successful round: notify subscribed plugins through the wasm host.
     if sync_ok_round {
         State::plugins_sync_event(h);
     }
@@ -803,8 +803,9 @@ fn init_desktop() -> Option<State> {
     if let Ok(mut core) = save.lock() {
         core.debounce = Duration::from_millis(settings.autosave_ms);
     }
-    // Plugin registry: scan <home>/plugins/*/plugin.json through the mock
-    // host (demo plugin is seeded on first run). Shared with the sync hook.
+    // Plugin registry: scan <home>/plugins/*/plugin.json and instantiate
+    // each entry wasm in the wasmtime host (demo plugin is seeded on
+    // first run). Shared with the sync hook.
     let plugins: crate::plugins::SharedPlugins =
         Arc::new(Mutex::new(crate::plugins::Plugins::load(&noter_home())));
     let handles = Arc::new(SyncHandles {
@@ -1118,7 +1119,7 @@ impl State {
     #[cfg(target_arch = "wasm32")]
     fn flush_pending_save(&mut self) {}
 
-    // -- desktop plugin scaffolding (M2, mock host) -------------------------
+    // -- desktop plugin scaffolding (M2, wasmtime host) ---------------------
 
     /// Toast text still inside its 3 s display window, if any.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1131,7 +1132,7 @@ impl State {
         }
     }
 
-    /// Execute a plugin command through the mock host and show the mock
+    /// Execute a plugin command through its wasmtime guest and show the
     /// toast (real wasm execution lands with the wasmtime host).
     #[cfg(not(target_arch = "wasm32"))]
     fn run_plugin_command(&mut self, plugin: String, title: String, id: String) {
@@ -1827,7 +1828,7 @@ fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
             .child(settings_note("Leave the key empty to keep it; no plaintext echo. This milestone is form + persistence only, no calls are made. The key is currently stored in plaintext in the local settings file; keyring integration is deferred.", t)),
     ], t));
 
-    // 6. Plugins: discovered registry (desktop, mock host); placeholder on wasm.
+    // 6. Plugins: discovered registry (desktop, wasmtime host); placeholder on wasm.
     #[cfg(not(target_arch = "wasm32"))]
     {
         let p = crate::plugins::lock_plugins(&s.plugins);
@@ -1862,7 +1863,7 @@ fn settings_pane(s: &State, t: tok::Theme, accent: Color) -> El {
                 .font(type_::LABEL).color(oklch(0.62, 0.19, 25.0)));
         }
         plugin_rows.push(settings_note(
-            "Enable/disable is in-memory this milestone: disabled plugins' commands, panels and event hooks are skipped by the mock host.", t));
+            "Enable/disable is in-memory this milestone: disabled plugins' commands, panels and event hooks are skipped by the plugin host.", t));
         body = body.child(settings_section("set-plugins", "Plugins", plugin_rows, t));
     }
     #[cfg(target_arch = "wasm32")]
@@ -2118,7 +2119,7 @@ fn sidebar(s: &State, t: tok::Theme, accent: Color) -> El {
                     .child(text(format!("{plugin} · {perms}"))
                         .key(format!("plugin-panel-perms-{}", panel.id))
                         .font(type_::LABEL).color(t.text_secondary))
-                    .child(text("(panel content placeholder — mock host)")
+                    .child(text("(panel content placeholder — plugin host)")
                         .key(format!("plugin-panel-body-{}", panel.id))
                         .font(type_::LABEL).color(t.text_secondary)),
             );

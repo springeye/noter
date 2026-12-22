@@ -24,6 +24,11 @@ noter-sync-client = { path = "../sync-client" }
 noter-sync-executor = { path = "../sync-executor" }
 noter-ai = { path = "../ai" }
 noter-plugin-api = { path = "../plugin-api" }
+noter-plugin-host = { path = "../plugin-host" }
+# Direct deps only to name types / compile the demo wat at seed time;
+# the actual runtime comes from noter-plugin-host.
+wasmtime = "52"
+wat = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { workspace = true }
 serde = { workspace = true }

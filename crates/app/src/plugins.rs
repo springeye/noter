@@ -1,34 +1,39 @@
-//! Desktop plugin scaffolding (M2): manifest discovery + extension point
-//! registration through `noter_plugin_api::TestPluginHost`.
+//! Desktop plugin registry (M2): manifest discovery + real wasmtime
+//! execution through `noter_plugin_host`.
 //!
-//! This module is the UI-side half of the plugin system until the real
-//! wasmtime host lands in `noter-plugin-host`:
+//! At startup this module scans `<NOTER_HOME>/plugins/*/plugin.json`,
+//! validates each manifest and instantiates the plugin's entry wasm in a
+//! sandboxed wasmtime engine (no WASI, no network, no filesystem, no
+//! clock — guests can only touch their own linear memory and reach the
+//! host through the capability-checked `noter:host/host_call` import).
 //!
-//! - At startup it scans `<NOTER_HOME>/plugins/*/plugin.json`, validates each
-//!   manifest and registers it (with extension points) in a `TestPluginHost`
-//!   in-memory mock. No wasm is instantiated; the mock only holds metadata
-//!   and answers dispatch calls with capability checks.
-//! - The built-in demo plugin (`demo-plugin`) is seeded into the plugins
-//!   directory on first run so the registry has something to discover. Its
-//!   extension points (commands / panel / events) are declared statically
-//!   here because a manifest alone cannot express them; the real host will
-//!   discover them at plugin instantiation instead.
+//! - Manifest-level or instance-level api-version mismatches, missing
+//!   entry wasm files and instantiation failures land in `load_errors`;
+//!   other plugins are unaffected.
+//! - Extension points (commands / panel / events) are still declared
+//!   statically per plugin (see `extension_points_for`): the noter plugin
+//!   ABI v1 has no discovery message yet, so registration remains
+//!   host-side metadata for now.
+//! - The built-in demo plugin (`demo-plugin`) is seeded on first run.
+//!   Its wasm is compiled from a wat source inlined below (the wasm
+//!   binary itself is never checked into the repo); the guest is a thin
+//!   proxy that forwards every envelope it receives to the host import,
+//!   exercising the full host -> plugin -> host round trip.
 //! - Disabled plugins keep their registration but every use site (menu,
-//!   panels, event dispatch) filters them out, which is the observable
-//!   equivalent of not registering their extension points.
-//!
-//! Swapping in the wasmtime host later only means replacing the `host` field
-//! and the `dispatch` funnel; discovery, the UI wiring and the event hooks
-//! stay as-is.
+//!   panels, event dispatch) filters them out.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use wasmtime::Engine;
+
 use noter_plugin_api::{
     CommandDef, Envelope, EnvelopeBody, EventSubscription, PanelDef, PanelSlot, Permission,
-    PluginManifest, TestPluginHost, API_VERSION,
+    PluginError, PluginManifest, API_VERSION,
 };
+use noter_plugin_host::{HostApi, MockHostApi, WasmtimePlugin};
 
 /// Plugin id of the bundled demo plugin.
 pub const DEMO_PLUGIN_ID: &str = "demo-plugin";
@@ -39,6 +44,94 @@ pub const TOAST_TTL: Duration = Duration::from_secs(3);
 /// Maximum number of envelope round-trip lines kept in the plugin panel.
 const EVENT_LOG_CAP: usize = 12;
 
+/// Wall-clock budget for one plugin call (epoch-interruption based).
+const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Demo plugin guest: forwards every received envelope to the
+/// `noter:host` host import and copies the host's reply back. Also
+/// exports a `plugin_api_version = 1` global so the instance-level
+/// version belt is exercised. Compiled from wat at seed time to avoid
+/// committing a wasm binary.
+const DEMO_PLUGIN_WAT: &str = r#"
+(module
+  (import "noter:host" "host_call" (func $hc (param i32 i32) (result i32)))
+  (memory (export "memory") 4)
+  (global (export "plugin_api_version") i32 (i32.const 1))
+  (func (export "host_call") (param $p i32) (param $l i32) (result i32)
+    (local $rp i32)
+    (local.set $rp (call $hc (local.get $p) (local.get $l)))
+    (local.set $l (i32.load (local.get $rp)))
+    (memory.copy (i32.const 131076) (i32.add (local.get $rp) (i32.const 4)) (local.get $l))
+    (i32.store (i32.const 131072) (local.get $l))
+    (i32.const 131072)))
+"#;
+
+/// One instantiated plugin: the wasmtime instance plus the static
+/// extension points it contributes (see `extension_points_for`).
+struct HostedPlugin {
+    instance: WasmtimePlugin,
+    commands: Vec<CommandDef>,
+    panels: Vec<PanelDef>,
+    events: Vec<EventSubscription>,
+}
+
+/// Real wasmtime host: one shared engine + one instantiated guest per
+/// discovered plugin, keyed by plugin name (discovery order preserved by
+/// the BTreeMap-free `entries` vec below).
+struct WasmHost {
+    engine: Engine,
+    /// Host-side request servicing. `MockHostApi` is the working default
+    /// until the app wires its real note/network backend in.
+    api: Arc<dyn HostApi>,
+    plugins: BTreeMap<String, HostedPlugin>,
+}
+
+impl WasmHost {
+    /// Engine failure is practically unreachable; an empty host simply
+    /// instantiates nothing.
+    fn new() -> Self {
+        let engine = WasmtimePlugin::engine().unwrap_or_else(|_| {
+            // A throwaway config-less engine; every later instantiate call
+            // will fail with its own load error.
+            Engine::default()
+        });
+        WasmHost {
+            engine,
+            api: Arc::new(MockHostApi::new()),
+            plugins: BTreeMap::new(),
+        }
+    }
+
+    /// Instantiate `manifest` from its entry wasm bytes. All failures are
+    /// returned (never fatal) so the caller can route them to
+    /// `load_errors`.
+    fn instantiate(
+        &mut self,
+        manifest: &PluginManifest,
+        wasm: &[u8],
+        commands: Vec<CommandDef>,
+        panels: Vec<PanelDef>,
+        events: Vec<EventSubscription>,
+    ) -> Result<(), noter_plugin_host::HostError> {
+        // Manifest validation (including the api_version belt) happens
+        // inside `WasmtimePlugin::instantiate`; every failure is mapped to
+        // a load error by the caller.
+        let caps = noter_plugin_api::CapabilitySet::from_manifest(manifest);
+        let instance = WasmtimePlugin::instantiate(
+            &self.engine,
+            manifest,
+            &caps,
+            wasm,
+            Arc::clone(&self.api),
+        )?;
+        self.plugins.insert(
+            manifest.name.clone(),
+            HostedPlugin { instance, commands, panels, events },
+        );
+        Ok(())
+    }
+}
+
 /// One discovered plugin: its validated manifest plus the in-memory
 /// enabled switch (persisting the switch is deferred to a later milestone).
 pub struct PluginEntry {
@@ -47,7 +140,7 @@ pub struct PluginEntry {
 }
 
 impl PluginEntry {
-    /// Permission badges shown in the settings list and the panel header.
+    /// Permission badges shown in the plugin list and the panel header.
     pub fn permission_labels(&self) -> Vec<String> {
         if self.manifest.permissions.is_empty() {
             vec!["none".into()]
@@ -69,11 +162,12 @@ impl PluginEntry {
 /// UI-facing plugin registry shared between the UI thread and the sync /
 /// event hooks.
 pub struct Plugins {
-    /// In-memory mock executor (metadata + capability-checked dispatch).
-    host: TestPluginHost,
+    /// Real wasmtime executor (one sandboxed guest per plugin).
+    host: WasmHost,
     /// Discovery order preserved for stable rendering.
     pub entries: Vec<PluginEntry>,
-    /// One line per manifest that failed validation / parsing.
+    /// One line per manifest that failed validation / parsing /
+    /// instantiation.
     pub load_errors: Vec<String>,
     /// Envelope round-trip log shown in the plugin panel.
     pub event_log: Vec<String>,
@@ -91,7 +185,7 @@ impl Plugins {
     /// Empty registry (demo fallback state: no disk home to scan).
     pub fn empty() -> Self {
         Plugins {
-            host: TestPluginHost::new(),
+            host: WasmHost::new(),
             entries: Vec::new(),
             load_errors: Vec::new(),
             event_log: Vec::new(),
@@ -99,8 +193,9 @@ impl Plugins {
         }
     }
 
-    /// Scan `<root>/plugins/*/plugin.json`, seed the demo plugin when it is
-    /// missing, validate every manifest and register it with the mock host.
+    /// Scan `<root>/plugins/*/plugin.json`, seed the demo plugin when it
+    /// is missing, validate every manifest and instantiate each entry
+    /// wasm in the shared wasmtime engine.
     pub fn load(root: &Path) -> Plugins {
         let plugins_dir = plugin_dir(root);
         seed_demo_plugin(&plugins_dir);
@@ -131,8 +226,17 @@ impl Plugins {
                     continue;
                 }
             };
+            let wasm_path = dir.join(&manifest.entry);
+            let Ok(wasm) = std::fs::read(&wasm_path) else {
+                out.load_errors.push(format!(
+                    "{}: entry wasm unreadable: {}",
+                    dir.display(),
+                    wasm_path.display()
+                ));
+                continue;
+            };
             let (commands, panels, events) = extension_points_for(&manifest.name);
-            if let Err(e) = out.host.register(manifest.clone(), commands, panels, events) {
+            if let Err(e) = out.host.instantiate(&manifest, &wasm, commands, panels, events) {
                 out.load_errors.push(format!("{}: {e}", dir.display()));
                 continue;
             }
@@ -148,7 +252,7 @@ impl Plugins {
             if !e.enabled {
                 continue;
             }
-            if let Some(reg) = self.host.plugin(&e.manifest.name) {
+            if let Some(reg) = self.host.plugins.get(&e.manifest.name) {
                 for c in &reg.commands {
                     out.push((e.manifest.name.clone(), c.clone()));
                 }
@@ -164,7 +268,7 @@ impl Plugins {
             if !e.enabled {
                 continue;
             }
-            if let Some(reg) = self.host.plugin(&e.manifest.name) {
+            if let Some(reg) = self.host.plugins.get(&e.manifest.name) {
                 for p in reg.panels.iter().filter(|p| p.slot == slot) {
                     out.push((e.manifest.name.clone(), p.clone()));
                 }
@@ -182,14 +286,10 @@ impl Plugins {
     }
 
     /// Fire a host event: every enabled plugin subscribed to `ev` gets one
-    /// envelope request dispatched through the mock host, and the envelope
-    /// round-trip (or the denial) is recorded for the plugin panel.
+    /// envelope request dispatched through its wasmtime guest, and the
+    /// envelope round-trip (or the failure) is recorded for the plugin
+    /// panel.
     pub fn on_event(&mut self, ev: EventSubscription) {
-        let ev_name = match ev {
-            EventSubscription::SaveRequested => "save_requested",
-            EventSubscription::NoteChanged => "note_changed",
-            EventSubscription::SyncCompleted => "sync_completed",
-        };
         let names: Vec<String> = self
             .entries
             .iter()
@@ -197,42 +297,49 @@ impl Plugins {
             .map(|e| e.manifest.name.clone())
             .collect();
         for name in names {
-            let Some(reg) = self.host.plugin(&name) else { continue };
-            if !reg.event_subscriptions.contains(&ev) {
+            let Some(reg) = self.host.plugins.get(&name) else { continue };
+            if !reg.events.contains(&ev) {
                 continue;
             }
-            self.dispatch_and_log(
-                &name,
-                "events.subscribe",
-                serde_json::json!({ "event": ev_name }),
-            );
+            // The host api deserializes the params straight into an
+            // EventSubscription, so the wire form is the bare event name.
+            let params = serde_json::to_value(&ev).unwrap_or(serde_json::Value::Null);
+            self.dispatch_and_log(&name, "events.subscribe", params);
         }
     }
 
-    /// Run a plugin command (mock): dispatch a `notes.read` envelope through
-    /// the mock host so the permission plumbing is exercised, and show the
-    /// mock toast. Returns the toast text.
+    /// Run a plugin command: dispatch a `notes.read` envelope through the
+    /// plugin's sandboxed guest so the permission plumbing is exercised,
+    /// and report the result in a toast.
     pub fn run_command(&mut self, plugin: &str, command: &CommandDef) -> String {
         self.dispatch_and_log(plugin, "notes.read", serde_json::json!({ "path": "current" }));
-        format!("plugin command executed (mock): {}", command.title)
+        format!("plugin command executed: {}", command.title)
     }
 
-    /// Build a request envelope, push it through `TestPluginHost::dispatch`
-    /// and record the round-trip result in the event log.
+    /// Build a request envelope, push it through the plugin's wasmtime
+    /// guest (with a call timeout) and record the round-trip result in
+    /// the event log. Timeout / trap / capability-denial failures are
+    /// rendered as English error lines.
     fn dispatch_and_log(&mut self, plugin: &str, method: &str, params: serde_json::Value) {
         self.corr += 1;
         let req = Envelope::request(format!("corr-{}", self.corr), method, params);
-        let line = match self.host.dispatch(plugin, req.clone()) {
-            Ok(resp) => {
-                let result = match &resp.body {
-                    EnvelopeBody::Response { result } => {
-                        serde_json::to_string(result).unwrap_or_default()
-                    }
-                    _ => String::new(),
-                };
-                format!("[{plugin}] {method} → {result}")
-            }
-            Err(e) => format!("[{plugin}] {method} → error: {e}"),
+        let line = match self.host.plugins.get_mut(plugin) {
+            None => format!("[{plugin}] {method} → error: plugin not instantiated"),
+            Some(hosted) => match hosted.instance.call_with_timeout(&req, PLUGIN_CALL_TIMEOUT) {
+                Ok(resp) => {
+                    let result = match &resp.body {
+                        EnvelopeBody::Response { result } => {
+                            serde_json::to_string(result).unwrap_or_default()
+                        }
+                        EnvelopeBody::Error { code, message } => {
+                            format!("error {code}: {message}")
+                        }
+                        _ => String::new(),
+                    };
+                    format!("[{plugin}] {method} → {result}")
+                }
+                Err(e) => format!("[{plugin}] {method} → {}", describe_host_error(&e)),
+            },
         };
         self.event_log.push(line);
         if self.event_log.len() > EVENT_LOG_CAP {
@@ -241,14 +348,34 @@ impl Plugins {
     }
 }
 
+/// Map a host-side failure to a short English log line (timeout / trap /
+/// capability denial / api-version mismatch / abi / module).
+fn describe_host_error(e: &noter_plugin_host::HostError) -> String {
+    match e {
+        noter_plugin_host::HostError::Api(PluginError::Denied { permission, .. }) => {
+            format!("denied: required capability {permission} not granted")
+        }
+        noter_plugin_host::HostError::Api(PluginError::ApiVersionIncompatible {
+            plugin_version,
+            host_version,
+        }) => {
+            format!("api version incompatible: plugin needs {plugin_version}, host provides {host_version}")
+        }
+        noter_plugin_host::HostError::Timeout => "plugin call timed out".into(),
+        noter_plugin_host::HostError::Trap(msg) => format!("plugin trap: {msg}"),
+        other => format!("error: {other}"),
+    }
+}
+
 /// `<root>/plugins` — the plugin discovery root under the note home.
 fn plugin_dir(root: &Path) -> PathBuf {
     root.join("plugins")
 }
 
-/// Extension points registered for a discovered plugin. Without a wasm
-/// runtime the manifest cannot express them, so only the built-in demo
-/// plugin contributes points (declared statically here).
+/// Extension points registered for a discovered plugin. The noter plugin
+/// ABI v1 has no discovery message, so the manifest cannot express them:
+/// only the built-in demo plugin contributes points (declared statically
+/// here until the protocol grows a registration flow).
 fn extension_points_for(name: &str) -> (Vec<CommandDef>, Vec<PanelDef>, Vec<EventSubscription>) {
     if name != DEMO_PLUGIN_ID {
         return (Vec::new(), Vec::new(), Vec::new());
@@ -274,8 +401,9 @@ fn extension_points_for(name: &str) -> (Vec<CommandDef>, Vec<PanelDef>, Vec<Even
     (commands, panels, events)
 }
 
-/// Write the demo plugin manifest into the plugins directory on first run
-/// (best-effort; a failure just means the demo plugin is not discovered).
+/// Write the demo plugin (manifest + entry wasm) into the plugins
+/// directory on first run (best-effort; a failure just means the demo
+/// plugin is not discovered).
 fn seed_demo_plugin(plugins_dir: &Path) {
     let dir = plugins_dir.join(DEMO_PLUGIN_ID);
     let manifest_path = dir.join("plugin.json");
@@ -295,8 +423,12 @@ fn seed_demo_plugin(plugins_dir: &Path) {
         entry: "demo.wasm".into(),
     };
     let Ok(json) = serde_json::to_string_pretty(&manifest) else { return };
+    // Compile the inlined wat to a portable wasm binary on first run so
+    // no wasm binary needs to be committed to the repo.
+    let Ok(wasm) = wat::parse_str(DEMO_PLUGIN_WAT) else { return };
     if std::fs::create_dir_all(&dir).is_ok() {
         let _ = std::fs::write(manifest_path, json);
+        let _ = std::fs::write(dir.join("demo.wasm"), wasm);
     }
 }
 
@@ -322,11 +454,11 @@ mod tests {
         let mut p = Plugins::load(&root);
         assert_eq!(p.entries.len(), 1, "demo plugin must be seeded + discovered");
         assert_eq!(p.entries[0].manifest.name, DEMO_PLUGIN_ID);
-        assert!(p.load_errors.is_empty());
+        assert!(p.load_errors.is_empty(), "{:?}", p.load_errors);
         assert_eq!(p.enabled_commands().len(), 2);
         assert_eq!(p.enabled_panels(PanelSlot::Sidebar).len(), 1);
 
-        // Event dispatch round-trips through the mock host.
+        // Event dispatch round-trips through the real wasmtime guest.
         p.lock_free_on_event();
     }
 
@@ -334,7 +466,11 @@ mod tests {
     impl Plugins {
         fn lock_free_on_event(&mut self) {
             self.on_event(EventSubscription::SaveRequested);
-            assert!(self.event_log.iter().any(|l| l.contains("events.subscribe") && l.contains("status")));
+            assert!(
+                self.event_log.iter().any(|l| l.contains("events.subscribe") && l.contains("status")),
+                "event log: {:?}",
+                self.event_log
+            );
             // Toggle off: no new dispatches.
             self.set_enabled(DEMO_PLUGIN_ID, false);
             let before = self.event_log.len();
@@ -357,9 +493,81 @@ mod tests {
         )
         .unwrap();
         let p = Plugins::load(&root);
-        // The demo plugin is seeded and discovered; the bad one is skipped.
+        // The demo plugin is seeded, instantiated and discovered; the bad
+        // one is skipped into load_errors.
         assert_eq!(p.entries.len(), 1);
+        assert_eq!(p.load_errors.len(), 1, "{:?}", p.load_errors);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incompatible_api_version_plugin_lands_in_load_errors() {
+        let root =
+            std::env::temp_dir().join(format!("noter-plugins-ver-{}", std::process::id()));
+        let demo_dir = root.join("plugins").join(DEMO_PLUGIN_ID);
+        std::fs::create_dir_all(&demo_dir).unwrap();
+        // Reuse the seeded demo wasm with a future api_version manifest.
+        let p = Plugins::load(&root);
+        assert_eq!(p.entries.len(), 1);
+        let wasm = std::fs::read(demo_dir.join("demo.wasm")).unwrap();
+        let stale_dir = root.join("plugins").join("stale-plugin");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(
+            stale_dir.join("plugin.json"),
+            format!(
+                r#"{{"name":"stale-plugin","version":"0.1.0","api_version":{},"entry":"stale.wasm"}}"#,
+                API_VERSION + 1
+            ),
+        )
+        .unwrap();
+        std::fs::write(stale_dir.join("stale.wasm"), wasm).unwrap();
+        let mut p = Plugins::load(&root);
+        assert_eq!(p.entries.len(), 1, "only the demo plugin must load");
         assert_eq!(p.load_errors.len(), 1);
+        assert!(p.load_errors[0].contains("api version incompatible"));
+        // The healthy plugin still dispatches.
+        p.on_event(EventSubscription::SaveRequested);
+        assert!(!p.event_log.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seeded_demo_wasm_is_a_valid_abi_module() {
+        // The wat-compiled seed binary must instantiate on its own.
+        let root = std::env::temp_dir().join(format!("noter-plugins-wasm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let p = Plugins::load(&root);
+        assert!(p.load_errors.is_empty());
+        let wasm = std::fs::read(root.join("plugins").join(DEMO_PLUGIN_ID).join("demo.wasm")).unwrap();
+        let engine = WasmtimePlugin::engine().unwrap();
+        let manifest = PluginManifest {
+            name: DEMO_PLUGIN_ID.into(),
+            version: "0.1.0".into(),
+            api_version: API_VERSION,
+            permissions: vec![Permission::Events],
+            entry: "demo.wasm".into(),
+        };
+        let caps = noter_plugin_api::CapabilitySet::from_permissions([Permission::Events]);
+        let mut plugin = WasmtimePlugin::instantiate(
+            &engine,
+            &manifest,
+            &caps,
+            &wasm,
+            Arc::new(MockHostApi::new()),
+        )
+        .unwrap();
+        let resp = plugin
+            .call(&Envelope::request(
+                "c1",
+                "events.subscribe",
+                // Wire form is the bare event name (deserialized straight
+                // into an EventSubscription by the host api).
+                serde_json::json!("save_requested"),            ))
+            .unwrap();
+        match resp.body {
+            EnvelopeBody::Response { result } => assert_eq!(result["status"], "ok"),
+            other => panic!("expected response envelope, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
