@@ -1,0 +1,22 @@
+# build artifacts
+target*/
+# rune checkout (local path dep, not needed for the server image)
+.verify/
+# version control
+.git
+.gitignore
+# local data & dev env
+data/
+.env
+# docs, design assets, agent notes
+docs/
+design mockups/
+design-system/
+GLOSSARY.md
+AGENTS.md
+README.md
+*.md
+# container assets themselves (avoid invalidating cache context)
+Dockerfile.server
+docker-compose.yml
+.dockerignore

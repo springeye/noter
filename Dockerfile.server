@@ -1,0 +1,84 @@
+# noter-server: multi-stage build.
+# Edition 2021 workspace (see root Cargo.toml); rust:1.90-slim is well above
+# the required toolchain. Only crates/server (+ crates/sync-engine) are built;
+# the Rune UI crates are not needed for the server.
+
+# ---- build stage ----
+# Digests pinned to the images verified in this build (reproducibility).
+FROM rust:1.90-slim@sha256:7fa728f3678acf5980d5db70960cf8491aff9411976789086676bdf0c19db39e AS build
+WORKDIR /src
+
+# Cache dependencies: copy manifests first, fetch the registry closure with
+# stub sources, then copy real sources and build (only the crates layer
+# invalidates).
+COPY Cargo.toml Cargo.lock ./
+COPY crates/server/Cargo.toml crates/server/Cargo.toml
+COPY crates/sync-engine/Cargo.toml crates/sync-engine/Cargo.toml
+
+# The full workspace root references crates/app (which path-depends on the
+# Rune checkout in .verify/, excluded from this build context). Inject a
+# trimmed workspace manifest covering only the server's dependency closure.
+COPY <<'EOF' Cargo.toml
+[workspace]
+resolver = "2"
+members = ["crates/server", "crates/sync-engine"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+blake3 = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate"] }
+futures-core = "0.3"
+argon2 = "0.5"
+jsonwebtoken = "9"
+base64 = "0.22"
+
+[profile.release]
+codegen-units = 16
+EOF
+
+# Use the rsproxy mirror (same as the dev environment); crates.io direct
+# access times out in this network. Harmless elsewhere.
+COPY <<'EOF' /usr/local/cargo/config.toml
+[source.crates-io]
+replace-with = 'rsproxy-sparse'
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+[registries.rsproxy]
+index = "sparse+https://rsproxy.cn/index/"
+[net]
+git-fetch-with-cli = true
+EOF
+
+RUN mkdir -p crates/server/src crates/sync-engine/src \
+    && echo "" > crates/server/src/lib.rs \
+    && echo "" > crates/sync-engine/src/lib.rs \
+    && cargo fetch
+
+COPY crates crates
+RUN touch crates/server/src/lib.rs crates/sync-engine/src/lib.rs \
+    && cargo build --release -p noter-server
+
+# ---- runtime stage ----
+# debian:slim is unpinned; bookworm-slim is the concrete Debian stable slim
+# base (mirror-friendly, matches rust:1.90-slim's Debian bookworm base).
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+# No apt step: the server binary is pure-Rust (sqlx without TLS features,
+# no system libs beyond glibc) and runs without ca-certificates or other
+# packages. Add ca-certificates here only if Postgres TLS is needed later.
+COPY --from=build /src/target/release/noter-server /usr/local/bin/noter-server
+
+ENV NOTER_DATA_DIR=/data
+ENV NOTER_ADDR=0.0.0.0:18080
+EXPOSE 18080
+VOLUME /data
+
+ENTRYPOINT ["noter-server"]

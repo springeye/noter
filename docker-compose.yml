@@ -1,0 +1,38 @@
+services:
+  noter-pg:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: noter
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-noter}
+      POSTGRES_DB: noter
+    volumes:
+      - noter-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U noter -d noter"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  noter-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    depends_on:
+      noter-pg:
+        condition: service_healthy
+    environment:
+      NOTER_DATABASE_URL: postgres://noter:${POSTGRES_PASSWORD:-noter}@noter-pg:5432/noter
+      NOTER_JWT_SECRET: ${NOTER_JWT_SECRET:?set NOTER_JWT_SECRET in .env or environment}
+      NOTER_CORS_ORIGINS: ${NOTER_CORS_ORIGINS:-}
+      NOTER_MAX_FILE_SIZE: ${NOTER_MAX_FILE_SIZE:-5242880}
+      NOTER_RATE_LIMIT: ${NOTER_RATE_LIMIT:-60}
+      NOTER_ADDR: 0.0.0.0:18080
+      NOTER_DATA_DIR: /data
+    ports:
+      - "18080:18080"
+    volumes:
+      - noter-data:/data
+
+volumes:
+  noter-pg-data:
+  noter-data:

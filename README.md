@@ -128,6 +128,30 @@ must be configured via the `NOTER_CORS_ORIGINS` environment variable:
 Allowed request headers: `Authorization`, `Content-Type`. Allowed methods:
 `GET`, `POST`, `OPTIONS`. Always set an explicit origin list in production.
 
+### Self-hosted deployment (Docker Compose)
+
+Three steps with `sh`:
+
+```sh
+# 1. Create a .env file next to docker-compose.yml:
+#      POSTGRES_PASSWORD=<strong-password>
+#      NOTER_JWT_SECRET=<random-64-hex>      # e.g. openssl rand -hex 32
+#      NOTER_CORS_ORIGINS=https://noter.example.com
+#
+# 2. Build and start:
+docker compose up -d --build
+
+# 3. Health check:
+curl http://127.0.0.1:18080/healthz
+```
+
+The `NOTER_*` variables are the same ones listed in the environment-variable
+table above; Docker Compose passes them in via `.env` (note: the server itself
+still does not read `.env` — compose injects them into the container). The
+`POSTGRES_PASSWORD` variable is used only by `docker-compose.yml` to provision
+PostgreSQL. For backups, upgrades, and reverse-proxy TLS termination, see
+`docs/deploy.md`.
+
 ### Run
 
 ```pwsh
