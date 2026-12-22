@@ -1,6 +1,6 @@
 # Triage Labels
 
-Tracker: GitHub Issues（springeye/noter）。Skills 以五个 triage 角色说话，本仓库标签名与角色名一一对应，无自定义映射。
+Tracker: GitHub Issues (springeye/noter). Skills speak in terms of the five triage roles; the label names in this repo map one-to-one to the role names, with no custom mapping.
 
 | Role / Label         | Meaning                                  |
 | -------------------- | ---------------------------------------- |
@@ -10,4 +10,4 @@ Tracker: GitHub Issues（springeye/noter）。Skills 以五个 triage 角色说�
 | `ready-for-human`    | Requires human implementation            |
 | `wontfix`            | Will not be actioned                     |
 
-Skill 提到某个角色（如 "apply the AFK-ready triage label"）时，直接使用上表同名的标签字符串。
+When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the label string with the same name from the table above.
