@@ -37,15 +37,20 @@ docker run -d --name noter-pg -p 127.0.0.1:15432:5432 `
 
 ### Environment variables
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `NOTER_DATABASE_URL` | `postgres://noter:noter@127.0.0.1:15432/noter` | PostgreSQL connection string; server exits with a clear error if unreachable |
-| `NOTER_JWT_SECRET` | `noter-dev-secret-change-me` | JWT HS256 signing secret — set a real one in production |
-| `NOTER_DATA_DIR` | `data` | Root directory for uploaded file contents |
-| `NOTER_ADDR` | `127.0.0.1:18080` | Listen address |
+All variables in one place. `Where read` says which binary parses it and when.
 
-`.env` mirrors these for local dev (gitignored). The server does NOT load
-`.env` itself; set the vars in the environment or pass them inline.
+| Variable | Default | Where read | Purpose |
+|---|---|---|---|
+| `NOTER_DATABASE_URL` | `postgres://noter:noter@127.0.0.1:15432/noter` | server startup (`run()`) | PostgreSQL connection string; server exits with a clear error if unreachable |
+| `NOTER_JWT_SECRET` | `noter-dev-secret-change-me` | server startup (`run()`) | JWT HS256 signing secret — set a real one in production |
+| `NOTER_DATA_DIR` | `data` | server startup (`run()`) | Root directory for uploaded file contents |
+| `NOTER_ADDR` | `127.0.0.1:18080` | server startup (`run()`) | Listen address |
+| `NOTER_MAX_FILE_SIZE` | `5242880` (5 MB) | server startup (`AppState::new`) | Max accepted file size per push entry in bytes; larger files are rejected with `ok:false` + reason |
+| `NOTER_RATE_LIMIT` | `60` | server startup (`AppState::new`) | Max push requests per user per 60s fixed window; excess requests get `429 {error}` |
+| `DATABASE_URL` | — | `#[sqlx::test]` (tests only) | Base connection string for the throwaway per-test databases; the server itself never reads it |
+
+`.env` mirrors the `NOTER_*` vars for local dev (gitignored). The server does
+NOT load `.env` itself; set the vars in the environment or pass them inline.
 
 ### Run
 
@@ -76,7 +81,7 @@ cargo test -p noter-server
 | `POST /api/auth/register` | `{email, password}`（密码≥8位） | `201 {id, email}` | `400 {error}` 邮箱格式/密码过短；`409 {error}` 邮箱已注册 |
 | `POST /api/auth/login` | `{email, password}` | `200 {token}`（JWT HS256，7天有效） | `401 {error}` |
 | `GET /api/auth/me` | Bearer | `200 {id, email}` | `401 {error}` |
-| `POST /api/sync/push` | Bearer + 变更清单数组 `[{path, hash, size, content_base64, deleted}]` | `200 [{path, ok, reason?}]`（reason 仅在 `ok:false` 时出现） | `401 {error}`；服务端故障 `500 {error}` |
+| `POST /api/sync/push` | Bearer + 变更清单数组 `[{path, hash, size, content_base64, deleted}]` | `200 [{path, ok, reason?}]`（reason 仅在 `ok:false` 时出现） | `401 {error}`；超出限流 `429 {error}`；服务端故障 `500 {error}` |
 | `POST /api/sync/pull` | Bearer + `{snapshots: [{path, hash}]}` | `200 {to_pull: [{path, hash, size, content_base64}], to_delete: [path], conflicts: [path]}` | 同上 |
 | `GET /api/sync/sse` | Bearer | `200` `text/event-stream`，每个 push 落库后广播一条 `event: changed`（内容仅信号，不补发） | `401 {error}` |
 
@@ -85,9 +90,14 @@ cargo test -p noter-server
 - **push**：逐条校验路径安全（拒绝绝对路径/`..`）、blake3 哈希与 size 一致后写盘
   并更新 `file_meta`，单条失败不影响其它条目（返回 `ok:false` + reason）。
   `deleted: true` 时无需 `content_base64`，删除磁盘文件并标记元数据。
+  另有两道服务端限制：单文件超过 `NOTER_MAX_FILE_SIZE`（默认 5 MB）按
+  `ok:false` 拒绝该条目；每用户每 60 秒固定窗口最多 `NOTER_RATE_LIMIT`
+  （默认 60）次 push 请求，超限整个请求返回 `429 {error}`。
 - **pull**：以空 base 调用 sync-engine `diff`——服务器独有 → `to_pull`（带内容）；
-  两侧 hash 不同 → `conflicts`；`conflicts` 中的路径**同时**出现在 `to_pull`
-  （带服务器内容），客户端据此物化 `xxx.conflict.md`，绝不丢数据。
+  两侧 hash 不同 → `conflicts`。冲突语义见 `docs/adr/ADR-0002`：
+  `conflicts` 中的路径**同时**出现在 `to_pull`（带服务器版本内容），
+  客户端据此把服务器版本物化为 `xxx.conflict.md`（本地版本保留原名），
+  两版并存，绝不丢数据。
   客户端独有路径不返回（客户端自行 push）。
 - **SSE**：内容只有信号；断线重连不补发，客户端全量 pull 比对即可。
 
