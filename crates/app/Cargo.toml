@@ -33,6 +33,13 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# network.fetch host proxy: real HTTP forwarding for plugins (desktop only)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+base64 = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Local HTTP mock for the network.fetch proxy tests.
+wiremock = "0.6"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }

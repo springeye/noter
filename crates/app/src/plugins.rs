@@ -23,10 +23,12 @@
 //!   panels, event dispatch) filters them out.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
 use wasmtime::Engine;
 
 use noter_plugin_api::{
@@ -47,6 +49,12 @@ const EVENT_LOG_CAP: usize = 12;
 
 /// Wall-clock budget for one plugin call (epoch-interruption based).
 const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Wall-clock budget for one proxied `network.fetch` round trip.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum response body size a plugin may pull through the proxy (1 MiB).
+const FETCH_MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Demo plugin guest: forwards every received envelope to the
 /// `noter:host` host import and copies the host's reply back. Also
@@ -69,8 +77,8 @@ const DEMO_PLUGIN_WAT: &str = r#"
 
 /// Real host-side API: serves plugin `notes.read` / `notes.write` through
 /// the app's shared [`crate::SaveCore`] (DiskBackend + debounced writer
-/// thread). `network.fetch` is not supported this milestone (the network
-/// proxy is deferred to a later iteration).
+/// thread) and proxies plugin `network.fetch` calls over reqwest
+/// (SSRF-guarded, time- and size-capped; see [`AppHostApi::handle_fetch`]).
 ///
 /// Concurrency: calls arrive from the plugin worker (wasmtime call), so
 /// every disk access clones the backend/runtime handles out of the
@@ -78,6 +86,33 @@ const DEMO_PLUGIN_WAT: &str = r#"
 /// pattern the writer thread and sync hooks use. No lock is held across
 /// an awaited/blocking IO call, and the lock order is always
 /// plugins → SaveCore (never the reverse), so no deadlock is possible.
+/// Blocking-facing HTTP proxy shared by all plugin `network.fetch` calls:
+/// a dedicated current-thread tokio runtime (blocked on from the plugin
+/// worker threads, same pattern as the note IO runtime in `SaveCore`) and
+/// a reqwest client with the global 10s timeout.
+struct NetProxy {
+    rt: Arc<tokio::runtime::Runtime>,
+    client: reqwest::Client,
+    /// Unit-test seam: the crate's own tests talk to local wiremock
+    /// servers on loopback and opt in here; production defaults to false.
+    allow_loopback: bool,
+}
+
+impl NetProxy {
+    fn new(allow_loopback: bool) -> Self {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("plugin fetch runtime");
+        let client = reqwest::Client::builder()
+            .timeout(FETCH_TIMEOUT)
+            .connect_timeout(FETCH_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        NetProxy { rt: Arc::new(rt), client, allow_loopback }
+    }
+}
+
 pub struct AppHostApi {
     /// Shared save core (`None` in demo fallback mode: no disk home).
     save: Option<Arc<Mutex<crate::SaveCore>>>,
@@ -87,12 +122,29 @@ pub struct AppHostApi {
     /// debounced pending write for the same path is dropped, so the writer
     /// thread cannot clobber the plugin write with stale editor content.
     inbox: Arc<Mutex<Vec<(String, String)>>>,
+    /// HTTP proxy backing `network.fetch`.
+    net: NetProxy,
 }
 
 impl AppHostApi {
     /// Build the real host api on top of the app's save core.
     pub fn new(save: Option<Arc<Mutex<crate::SaveCore>>>) -> Self {
-        AppHostApi { save, inbox: Arc::new(Mutex::new(Vec::new())) }
+        Self::with(save, false)
+    }
+
+    /// Test-only constructor permitting loopback fetch targets (local
+    /// wiremock servers); production hosts always deny them.
+    #[cfg(test)]
+    pub fn new_allowing_loopback(save: Option<Arc<Mutex<crate::SaveCore>>>) -> Self {
+        Self::with(save, true)
+    }
+
+    fn with(save: Option<Arc<Mutex<crate::SaveCore>>>, allow_loopback: bool) -> Self {
+        AppHostApi {
+            save,
+            inbox: Arc::new(Mutex::new(Vec::new())),
+            net: NetProxy::new(allow_loopback),
+        }
     }
 
     /// Take the external writes accumulated so far (UI-thread drain).
@@ -102,6 +154,168 @@ impl AppHostApi {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *inbox)
+    }
+
+    /// Proxy one plugin `network.fetch` request. Contract (mirrors
+    /// `MockHostApi`): params `{ url, method?, headers?, body? }`, result
+    /// `{ status, headers, body, body_encoding }` where `body_encoding`
+    /// is `"utf8"` or `"base64"` (binary responses are base64-encoded).
+    /// Request bodies are plain UTF-8 strings for now.
+    ///
+    /// Guards: only http/https urls; the host must resolve to a public
+    /// address (loopback / private / link-local / unique-local are
+    /// rejected — SSRF); the response body is capped at
+    /// [`FETCH_MAX_BODY_BYTES`] and the whole round trip at
+    /// [`FETCH_TIMEOUT`]. Note: DNS is resolved once here for validation
+    /// and reqwest re-resolves on connect, so classic DNS-rebinding
+    /// TOCTOU is not defended against (acceptable for a desktop proxy).
+    fn handle_fetch(&self, params: &serde_json::Value) -> Result<serde_json::Value, PluginError> {
+        let url = params
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| PluginError::Envelope("params.url must be a string".into()))?;
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|e| PluginError::Envelope(format!("invalid url: {e}")))?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(PluginError::Envelope(format!(
+                "only http/https urls are allowed, got `{}`",
+                parsed.scheme()
+            )));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| PluginError::Envelope("url has no host".into()))?;
+        validate_fetch_host(host, self.net.allow_loopback).map_err(PluginError::Envelope)?;
+
+        let method_name = params
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GET")
+            .to_ascii_uppercase();
+        let method = reqwest::Method::from_bytes(method_name.as_bytes())
+            .map_err(|e| PluginError::Envelope(format!("invalid method: {e}")))?;
+
+        let mut req = self.net.client.request(method, parsed);
+        if let Some(headers) = params.get("headers").and_then(|v| v.as_object()) {
+            for (k, v) in headers {
+                let v = v.as_str().ok_or_else(|| {
+                    PluginError::Envelope(format!("params.headers.{k} must be a string"))
+                })?;
+                // Build the name/value explicitly: `RequestBuilder::header`
+                // panics on invalid input, an error here is friendlier.
+                let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+                    .map_err(|e| PluginError::Envelope(format!("bad header name `{k}`: {e}")))?;
+                let value = reqwest::header::HeaderValue::from_str(v).map_err(|e| {
+                    PluginError::Envelope(format!("bad header value for `{k}`: {e}"))
+                })?;
+                req = req.header(name, value);
+            }
+        }
+        if let Some(body) = params.get("body").and_then(|v| v.as_str()) {
+            req = req.body(body.to_owned());
+        }
+
+        let (status, resp_headers, bytes) = self
+            .net
+            .rt
+            .block_on(async move {
+                let resp = req.send().await?;
+                let status = resp.status().as_u16();
+                let mut headers = BTreeMap::new();
+                for (k, v) in resp.headers() {
+                    if let Ok(vs) = v.to_str() {
+                        headers.insert(k.as_str().to_owned(), vs.to_owned());
+                    }
+                }
+                let bytes = resp.bytes().await?;
+                Ok::<_, reqwest::Error>((status, headers, bytes))
+            })
+            .map_err(|e| PluginError::Envelope(format!("fetch failed: {e}")))?;
+
+        if bytes.len() > FETCH_MAX_BODY_BYTES {
+            return Err(PluginError::Envelope(format!(
+                "response body too large: {} bytes (max {FETCH_MAX_BODY_BYTES})",
+                bytes.len()
+            )));
+        }
+        let (body, encoding) = match std::str::from_utf8(&bytes) {
+            Ok(text) => (serde_json::Value::String(text.to_owned()), "utf8"),
+            Err(_) => (
+                serde_json::Value::String(
+                    base64::engine::general_purpose::STANDARD.encode(&bytes),
+                ),
+                "base64",
+            ),
+        };
+        Ok(serde_json::json!({
+            "status": status,
+            "headers": resp_headers,
+            "body": body,
+            "body_encoding": encoding,
+        }))
+    }
+}
+
+/// Reject hosts that must never be reached through the plugin proxy.
+/// `allow_loopback` is the unit-test seam for local wiremock servers.
+/// Hostnames are resolved once and rejected if ANY resolved address is
+/// non-public.
+fn validate_fetch_host(host: &str, allow_loopback: bool) -> Result<(), String> {
+    if allow_loopback {
+        return Ok(());
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Err("blocked host: localhost (loopback)".into());
+    }
+    // IPv6 literals arrive bracketed inside urls.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<IpAddr>() {
+        Ok(ip) => check_public_ip(ip),
+        Err(_) => {
+            let addrs = (bare, 0u16)
+                .to_socket_addrs()
+                .map_err(|e| format!("host resolution failed: {e}"))?;
+            let mut any = false;
+            for addr in addrs {
+                any = true;
+                check_public_ip(addr.ip())?;
+            }
+            if any {
+                Ok(())
+            } else {
+                Err("host resolution returned no addresses".into())
+            }
+        }
+    }
+}
+
+/// `Err` describes why the address must not be fetched.
+fn check_public_ip(ip: IpAddr) -> Result<(), String> {
+    let blocked = match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.octets()[0] == 0 // "this network" (0.0.0.0/8)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // unique local fc00::/7
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                // link-local fe80::/10
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // multicast ff00::/8
+                || (v6.segments()[0] & 0xff00) == 0xff00
+        }
+    };
+    if blocked {
+        Err(format!("blocked host: non-public address {ip}"))
+    } else {
+        Ok(())
     }
 }
 
@@ -186,10 +400,9 @@ impl HostApi for AppHostApi {
             "ui.registerPanel" | "commands.register" | "events.subscribe" => {
                 Ok(serde_json::json!({ "status": "ok" }))
             }
-            // Deferred: the network proxy ships in a later iteration.
-            "network.fetch" => Err(PluginError::Envelope(
-                "network.fetch is not supported yet".into(),
-            )),
+            // All plugin network access goes through the host proxy:
+            // SSRF-guarded, time- and size-capped.
+            "network.fetch" => self.handle_fetch(params),
             other => Err(PluginError::Envelope(format!(
                 "unknown host method `{other}`"
             ))),
@@ -212,7 +425,7 @@ struct HostedPlugin {
 struct WasmHost {
     engine: Engine,
     /// Host-side request servicing: the real app backend (note reads and
-    /// writes through the shared SaveCore; `network.fetch` unsupported).
+    /// writes through the shared SaveCore; `network.fetch` proxied).
     api: Arc<AppHostApi>,
     plugins: BTreeMap<String, HostedPlugin>,
 }
@@ -799,10 +1012,163 @@ mod tests {
             .unwrap();
         assert_eq!(got["content"], "# Draft");
 
-        // network.fetch is unsupported this milestone.
+        // network.fetch with no url is a params error (the method itself
+        // is served by the host proxy now).
         let err = p.host_call("network.fetch", serde_json::json!({})).unwrap_err();
-        assert!(err.to_string().contains("not supported"), "{err}");
+        assert!(format!("{err}").contains("params.url must be a string"), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn network_fetch_round_trips_get_and_post() {
+        let api = AppHostApi::new_allowing_loopback(None);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(async {
+            use wiremock::matchers::{body_string, header, method, path};
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(method("POST"))
+                .and(path("/echo"))
+                .and(header("x-plugin-marker", "m-1"))
+                .and(body_string("hello proxy"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(201)
+                        .insert_header("x-echo", "yes")
+                        .set_body_string("proxied-ok"),
+                )
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(path("/get"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_string("get-ok"),
+                )
+                .mount(&server)
+                .await;
+            server
+        });
+
+        // POST with headers + body round-trips (the 201 response is only
+        // produced when every matcher matched the forwarded request).
+        let got = api
+            .handle(
+                "test-plugin",
+                "network.fetch",
+                &serde_json::json!({
+                    "url": format!("{}/echo", server.uri()),
+                    "method": "POST",
+                    "headers": { "x-plugin-marker": "m-1" },
+                    "body": "hello proxy",
+                }),
+            )
+            .unwrap();
+        assert_eq!(got["status"], 201);
+        assert_eq!(got["body"], "proxied-ok");
+        assert_eq!(got["body_encoding"], "utf8");
+        assert_eq!(got["headers"]["x-echo"], "yes");
+
+        // GET is the default method.
+        let got = api
+            .handle(
+                "test-plugin",
+                "network.fetch",
+                &serde_json::json!({ "url": format!("{}/get", server.uri()) }),
+            )
+            .unwrap();
+        assert_eq!(got["status"], 200);
+        assert_eq!(got["body"], "get-ok");
+    }
+
+    #[test]
+    fn network_fetch_encodes_binary_bodies_as_base64() {
+        let api = AppHostApi::new_allowing_loopback(None);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(async {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_bytes(vec![0, 159, 146, 150]),
+                )
+                .mount(&server)
+                .await;
+            server
+        });
+        let got = api
+            .handle(
+                "test-plugin",
+                "network.fetch",
+                &serde_json::json!({ "url": server.uri() }),
+            )
+            .unwrap();
+        assert_eq!(got["status"], 200);
+        assert_eq!(got["body_encoding"], "base64");
+        assert_eq!(got["body"], "AJ+Slg==");
+    }
+
+    #[test]
+    fn network_fetch_rejects_oversized_bodies() {
+        let api = AppHostApi::new_allowing_loopback(None);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(async {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![
+                    0u8;
+                    FETCH_MAX_BODY_BYTES + 1
+                ]))
+                .mount(&server)
+                .await;
+            server
+        });
+        let err = api
+            .handle(
+                "test-plugin",
+                "network.fetch",
+                &serde_json::json!({ "url": server.uri() }),
+            )
+            .unwrap_err();
+        assert!(format!("{err}").contains("response body too large"), "{err}");
+    }
+
+    #[test]
+    fn network_fetch_rejects_ssrf_and_bad_urls() {
+        // Production constructor: loopback / private ranges are denied.
+        let api = AppHostApi::new(None);
+        let cases = [
+            ("http://127.0.0.1:18080/secret", "blocked host"),
+            ("http://localhost/x", "blocked host"),
+            ("http://[::1]/x", "blocked host"),
+            ("http://192.168.1.10/x", "blocked host"),
+            ("http://10.0.0.5/x", "blocked host"),
+            ("http://172.16.0.9/x", "blocked host"),
+            ("http://169.254.169.254/latest/meta-data", "blocked host"),
+            ("ftp://example.com/x", "only http/https"),
+            ("not a url", "invalid url"),
+            ("http://", "invalid url"),
+        ];
+        for (url, expect) in cases {
+            let err = api
+                .handle("p", "network.fetch", &serde_json::json!({ "url": url }))
+                .unwrap_err();
+            assert!(format!("{err}").contains(expect), "url `{url}`: {err}");
+        }
+
+        // Missing url param.
+        let err = api
+            .handle("p", "network.fetch", &serde_json::json!({}))
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("params.url must be a string"),
+            "{err}"
+        );
     }
 }
