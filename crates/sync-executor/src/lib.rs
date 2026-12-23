@@ -142,6 +142,12 @@ pub struct SyncReport {
     /// Paths where both sides diverged (incl. delete-vs-modify); both
     /// surviving versions were preserved.
     pub conflicts: usize,
+    /// Local paths whose content was written from remote content this
+    /// round: clean pulls and server copies restored after a conflict
+    /// (materialized conflict copies ride along their original path's
+    /// conflict entry, not here). Pure UI-awareness addition; ordering
+    /// follows the diff actions.
+    pub pulled_paths: Vec<String>,
 }
 
 /// Wire shape of the persisted base snapshot (inside the `base` field of the
@@ -283,6 +289,7 @@ impl<S: StorageBackend> SyncExecutor<S> {
                     }
                     self.storage.write(&s.path, &content).await?;
                     report.pulled += 1;
+                    report.pulled_paths.push(s.path.clone());
                 }
                 Action::DeleteLocal(s) => {
                     // DiskBackend: soft delete into `.trash`; data recoverable.
@@ -323,6 +330,9 @@ impl<S: StorageBackend> SyncExecutor<S> {
                             }
                             self.storage.write(&path, &content).await?;
                             report.conflicts += 1;
+                            // The server copy landed at the original path:
+                            // an open editor should learn about it too.
+                            report.pulled_paths.push(path.clone());
                         }
                         // Local modified, server deleted: the original file
                         // stays and is pushed; the deleted server content is

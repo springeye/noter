@@ -221,6 +221,16 @@ struct NoteDoc {
     text: TextEdit,
 }
 
+/// A remote change touching an open note. `conflict_copy` is `Some` when the
+/// executor kept the local version and materialized the server copy as a
+/// numbered conflict file (the banner then names that copy instead of
+/// offering a plain reload of diverging content).
+#[cfg(desktop)]
+struct RemoteBanner {
+    path: String,
+    conflict_copy: Option<String>,
+}
+
 /// Demo library used on wasm and as the desktop fallback (backend unusable or
 /// empty-without-seed). Same content as the previous static phase.
 const NOTE_PATHS: &[&str] = &[
@@ -351,6 +361,12 @@ struct State {
     toast_text: Option<String>,
     #[cfg(desktop)]
     toast_at: Option<Instant>,
+    /// Desktop: banners for remote changes touching open notes.
+    #[cfg(desktop)]
+    remote_banners: Vec<RemoteBanner>,
+    /// Desktop: paths dismissed until the next manual sync.
+    #[cfg(desktop)]
+    remote_dismissed: Vec<String>,
     /// User preferences (json file on desktop, defaults on wasm).
     theme_packs: Vec<crate::theme::ThemePack>,
     settings: Settings,
@@ -507,6 +523,9 @@ struct SyncUi {
     at_unix: Option<u64>,
     /// Local paths of files materialized as conflict copies.
     conflict_paths: Vec<String>,
+    /// Pulled local paths from finished rounds, pending consumption by the
+    /// UI thread's poll hook (drained into reloads / banners).
+    pulled_paths: Vec<String>,
     /// Validation / transport message from the login attempt.
     login_error: Option<String>,
 }
@@ -525,6 +544,9 @@ struct SyncHandles {
     /// Auto-sync gate (settings page "Auto sync" toggle): when false the SSE
     /// watcher stops triggering sync rounds (manual sync still works).
     auto_sync: Arc<AtomicBool>,
+    /// Window waker (set once by the `AppSpec::setup` hook): the sync thread
+    /// wakes the UI after a round so the poll hook applies pulled changes.
+    waker: Mutex<Option<rune::Waker>>,
     /// Shared plugin registry: sync completion fires the plugin event hook.
     plugins: crate::plugins::SharedPlugins,
 }
@@ -615,6 +637,15 @@ fn run_sync(h: &SyncHandles) {
         match result {
             Ok((report, conflict_paths)) => {
                 ui.error = None;
+                let mut report = report;
+                // Queue the pulled paths for the UI thread's poll hook
+                // (reload / banner decisions); dedupe against what a
+                // previous undrained round already queued.
+                for p in std::mem::take(&mut report.pulled_paths) {
+                    if !ui.pulled_paths.contains(&p) {
+                        ui.pulled_paths.push(p);
+                    }
+                }
                 ui.report = Some(report);
                 ui.at_unix = Some(unix_now());
                 ui.conflict_paths = conflict_paths;
@@ -640,6 +671,13 @@ fn run_sync(h: &SyncHandles) {
     // Successful round: notify subscribed plugins through the wasm host.
     if sync_ok_round {
         State::plugins_sync_event(h);
+    }
+    // Wake the UI so its poll hook applies the pulled paths this frame
+    // (auto reload / banners) instead of waiting for the next interaction.
+    if let Ok(w) = h.waker.lock() {
+        if let Some(waker) = w.as_ref() {
+            waker();
+        }
     }
 }
 
@@ -873,6 +911,7 @@ fn init_desktop() -> Option<State> {
         rt: sync_rt,
         root: noter_home(),
         auto_sync: Arc::new(AtomicBool::new(settings.auto_sync)),
+        waker: Mutex::new(None),
         plugins: Arc::clone(&plugins),
     });
     spawn_sse_watcher(&handles);
@@ -900,6 +939,8 @@ fn init_desktop() -> Option<State> {
         plugins_menu_open: false,
         toast_text: None,
         toast_at: None,
+        remote_banners: Vec::new(),
+        remote_dismissed: Vec::new(),
         todo_view: false,
         mode: Mode::Split,
         selected,
@@ -948,6 +989,10 @@ impl State {
             toast_text: None,
             #[cfg(desktop)]
             toast_at: None,
+            #[cfg(desktop)]
+            remote_banners: Vec::new(),
+            #[cfg(desktop)]
+            remote_dismissed: Vec::new(),
             todo_view: false,
             mode: Mode::Split,
             selected,
@@ -1331,6 +1376,9 @@ impl State {
     /// Kick one sync round on a background thread (no-op while one runs).
     #[cfg(desktop)]
     fn desktop_sync_now(&mut self) {
+        // A manual sync re-arms the remote-change prompts dismissed earlier
+        // this session.
+        self.remote_dismissed.clear();
         let Some(h) = self.sync.clone() else { return };
         std::thread::spawn(move || run_sync(&h));
     }
@@ -1496,6 +1544,184 @@ impl State {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Remote change awareness: pulled paths -> auto reload / banners (desktop).
+// ---------------------------------------------------------------------------
+
+/// Decision for a pulled path whose note is currently cached in the UI.
+#[cfg(desktop)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PullDecision {
+    /// Editor already matches disk (or the file is not open): nothing to do.
+    Keep,
+    /// No unsaved edits: swap the editor content to the new disk version.
+    Reload,
+    /// Unsaved edits diverge from the new disk content: ask with a banner.
+    Banner,
+}
+
+/// Pure decision core for [`poll_remote_changes`]: a pulled path matters only
+/// when the cached editor text differs from the new disk content, and the
+/// user's unsaved edits (a pending debounced write) turn the reload into a
+/// prompt instead of a silent swap.
+#[cfg(desktop)]
+fn pull_decision(editor_text: &str, disk_text: &str, unsaved: bool) -> PullDecision {
+    if editor_text == disk_text {
+        PullDecision::Keep
+    } else if unsaved {
+        PullDecision::Banner
+    } else {
+        PullDecision::Reload
+    }
+}
+
+/// Reverse [`next_conflict_path`] (sync-executor): map a materialized
+/// conflict copy `<stem>.conflict-N.<ext>` back to its original path
+/// `<stem>.<ext>`. `None` when the path is not a conflict copy.
+#[cfg(desktop)]
+fn conflict_base(path: &str) -> Option<String> {
+    let at = path.find(".conflict-")?;
+    let after = &path[at + ".conflict-".len()..];
+    let dot = after.find('.')?;
+    Some(format!("{}{}", &path[..at], &after[dot..]))
+}
+
+/// Poll hook (runs on the UI thread at the start of a frame, woken by the
+/// sync threads through the window waker): drain the pulled-path queue the
+/// last sync round left in [`SyncUi`], refresh the library/tree, then apply
+/// each pulled path to the open notes:
+/// - conflict copy of a cached note -> banner naming the copy;
+/// - cached note without unsaved edits and differing from disk -> silent
+///   reload (also covers the selected note: seamless update);
+/// - cached note with a pending unsaved write -> banner with Reload/Dismiss;
+/// - anything else (not cached) was already loaded by the library refresh.
+/// Returns true when visible state changed so the frame commits.
+#[cfg(desktop)]
+fn poll_remote_changes(s: &mut State) -> bool {
+    let Some(h) = s.sync.clone() else { return false };
+    let pulled: Vec<String> = match h.ui.lock() {
+        Ok(mut ui) => std::mem::take(&mut ui.pulled_paths),
+        Err(_) => return false,
+    };
+    if pulled.is_empty() {
+        return false;
+    }
+    // New and conflict files land in the library cache + tree silently.
+    s.refresh_library();
+    let mut changed = false;
+    for path in pulled {
+        if s.remote_dismissed.iter().any(|d| d == &path) {
+            continue;
+        }
+        // A materialized conflict copy: banner on the original note.
+        if let Some(base) = conflict_base(&path) {
+            if s.notes.iter().any(|n| n.path == base)
+                && !s.remote_banners.iter().any(|b| b.path == base)
+            {
+                s.remote_banners.push(RemoteBanner {
+                    path: base,
+                    conflict_copy: Some(path),
+                });
+                changed = true;
+            }
+            continue;
+        }
+        let Some(disk) = s.read_note_text(&path) else { continue };
+        let Some(note) = s.notes.iter_mut().find(|n| n.path == path) else {
+            continue;
+        };
+        let unsaved = s
+            .save
+            .as_ref()
+            .and_then(|save| save.lock().ok())
+            .map(|core| core.pending.as_ref().is_some_and(|p| p.path == path))
+            .unwrap_or(false);
+        match pull_decision(&note.text.text, &disk, unsaved) {
+            PullDecision::Keep => {}
+            PullDecision::Reload => {
+                note.text = TextEdit::new(disk);
+                changed = true;
+            }
+            PullDecision::Banner => {
+                if !s.remote_banners.iter().any(|b| b.path == path) {
+                    s.remote_banners.push(RemoteBanner { path, conflict_copy: None });
+                    changed = true;
+                }
+            }
+        }
+    }
+    // A reloaded selected note must re-baseline the save core (fresh
+    // TextEdit revision) so opening state never schedules a stale write.
+    if changed {
+        s.rebaseline_reloaded();
+    }
+    changed
+}
+
+impl State {
+    /// Read a note file from the disk backend (empty string on failure).
+    #[cfg(desktop)]
+    fn read_note_text(&self, path: &str) -> Option<String> {
+        let save = self.save.as_ref()?;
+        let core = save.lock().ok()?;
+        let bytes = core.rt.block_on(core.backend.read(path)).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    /// After reloads in a poll pass: drop any pending write for reloaded
+    /// paths (the writer thread must not clobber the pulled content with
+    /// stale editor text) and re-baseline the revision of a reloaded
+    /// selected note.
+    #[cfg(desktop)]
+    fn rebaseline_reloaded(&mut self) {
+        let Some(save) = &self.save else { return };
+        let selected = self.selected.clone();
+        let notes = &self.notes;
+        if let Ok(mut core) = save.lock() {
+            for note in notes {
+                if core.pending.as_ref().is_some_and(|p| p.path == note.path) {
+                    continue;
+                }
+                if selected.as_deref() == Some(note.path.as_str()) {
+                    core.resync(&note.text);
+                }
+            }
+        }
+    }
+
+    /// Banner "Reload": swap the note's editor content to the disk version
+    /// (the remote copy already uploaded by the other side; unsaved edits
+    /// were kept and are flushed by the normal save flow) and close it.
+    #[cfg(desktop)]
+    fn remote_reload(&mut self, path: &str) {
+        let Some(disk) = self.read_note_text(path) else { return };
+        if let Some(note) = self.notes.iter_mut().find(|n| n.path == path) {
+            note.text = TextEdit::new(disk);
+        }
+        if let Some(save) = &self.save {
+            if let Ok(mut core) = save.lock() {
+                if core.pending.as_ref().is_some_and(|p| p.path == path) {
+                    core.pending = None;
+                }
+                if self.selected.as_deref() == Some(path) {
+                    if let Some(note) = self.notes.iter().find(|n| n.path == path) {
+                        core.resync(&note.text);
+                    }
+                }
+            }
+        }
+        self.remote_banners.retain(|b| b.path != path);
+    }
+
+    /// Banner "Dismiss": this session stops prompting for the path (until
+    /// the next manual sync clears the set).
+    #[cfg(desktop)]
+    fn remote_dismiss(&mut self, path: String) {
+        self.remote_dismissed.push(path.clone());
+        self.remote_banners.retain(|b| b.path != path);
+    }
+}
+/// with Markdown-style markers; code spans keep backticks.
 /// Flatten `Inline` segments to a display string. Inline emphasis is rendered
 /// with Markdown-style markers; code spans keep backticks.
 fn inline_text(inlines: &[Inline]) -> String {
@@ -1644,6 +1870,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             None
         })
         .children(plugins_overlay(s, tk))
+        .children(remote_banners_overlay(s, tk))
         .children(if s.settings_open {
             // settings page fills the main area (sidebar tree kept).
             Some(el().key("settings").grow(1.0).h_full()
@@ -1822,6 +2049,52 @@ fn sync_panel(s: &State, tk: TokenTable) -> El {
 #[cfg(not(desktop))]
 fn sync_panel(_s: &State, _tk: TokenTable) -> El {
     el()
+}
+
+/// Banner cards for remote changes touching open notes, stacked in a column
+/// under the top bar (desktop only; wasm has no sync). Reload swaps the
+/// note's content to the disk version; Dismiss silences the path until the
+/// next manual sync.
+#[cfg(desktop)]
+fn remote_banners_overlay(s: &State, tk: TokenTable) -> Option<El> {
+    if s.remote_banners.is_empty() {
+        return None;
+    }
+    let mut body = col().key("remote-banners").w_full().gap(8.0);
+    for (i, b) in s.remote_banners.iter().enumerate() {
+        let msg = match &b.conflict_copy {
+            Some(copy) => format!(
+                "{} was updated remotely; your version was kept and the remote copy saved as {}.",
+                b.path, copy
+            ),
+            None => format!(
+                "{} was updated remotely. Reload? (your unsaved edits are kept)",
+                b.path
+            ),
+        };
+        let reload_path = b.path.clone();
+        let dismiss_path = b.path.clone();
+        body = body.child(
+            row().key(format!("remote-banner-{i}")).w_full().gap(8.0).center_y()
+                .padding(8.0).radius(radius::MD).fill(tk.card)
+                .child(text(msg).key(format!("remote-banner-msg-{i}"))
+                    .font(type_::LABEL).color(tk.text))
+                .child(el().key(format!("remote-banner-spacer-{i}")).grow(1.0))
+                .child(text("Reload").key(format!("remote-banner-reload-{i}"))
+                    .font(type_::LABEL).color(tk.accent).px(10.0).py(4.0)
+                    .radius(radius::SM).fill(tk.control_track)
+                    .on_press(move |st: &mut State| st.remote_reload(&reload_path)))
+                .child(text("Dismiss").key(format!("remote-banner-dismiss-{i}"))
+                    .font(type_::LABEL).color(tk.text_secondary).px(10.0).py(4.0)
+                    .on_press(move |st: &mut State| st.remote_dismiss(dismiss_path.clone()))),
+        );
+    }
+    Some(body)
+}
+
+#[cfg(not(desktop))]
+fn remote_banners_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
+    None
 }
 
 /// Static muted note line under a settings section.
@@ -2519,10 +2792,21 @@ pub fn start() {
     let mut spec = AppSpec::new("noter", (1280.0, 800.0), State::init, view);
     #[cfg(desktop)]
     {
-        // AI answers land on the worker pool; wake + drain them here.
-        spec.setup = Some(|s: &mut State, waker| crate::ai::setup_ai(s, waker));
+        // AI answers land on the worker pool; wake + drain them here. The
+        // same waker also lets the sync threads wake the UI so pulled
+        // remote changes are applied by the poll hook right away.
+        spec.setup = Some(|s: &mut State, waker| {
+            crate::ai::setup_ai(s, waker.clone());
+            if let Some(h) = &s.sync {
+                if let Ok(mut slot) = h.waker.lock() {
+                    *slot = Some(waker);
+                }
+            }
+        });
         spec.poll = Some(|s: &mut State, _now: f64, tx: &mut rune::Tx| {
-            crate::ai::poll_ai(s, tx)
+            let ai_changed = crate::ai::poll_ai(s, tx);
+            let sync_changed = poll_remote_changes(s);
+            ai_changed || sync_changed
         });
     }
     let app = rune::App::new(spec).on_key_capture(handle_shortcut);
@@ -2553,5 +2837,37 @@ mod shortcut_tests {
         assert_eq!(focus_line("a\nb\nc", 4), 2);
         assert_eq!(focus_line("a\nb\nc", 99), 2, "clamped to the last line");
         assert_eq!(focus_line("", 0), 0);
+    }
+
+    /// Pulled path decision: unchanged content keeps, unsaved edits prompt,
+    /// a clean editor silently reloads.
+    #[cfg(desktop)]
+    #[test]
+    fn pull_decision_matches_the_remote_change_policy() {
+        use PullDecision::{Banner, Keep, Reload};
+        assert_eq!(pull_decision("same", "same", false), Keep);
+        assert_eq!(pull_decision("same", "same", true), Keep);
+        assert_eq!(pull_decision("old", "new", false), Reload);
+        assert_eq!(pull_decision("my edits", "remote new", true), Banner);
+    }
+
+    /// Conflict copies map back to their original path; plain paths do not.
+    #[cfg(desktop)]
+    #[test]
+    fn conflict_base_strips_the_numbered_copy_suffix() {
+        assert_eq!(
+            conflict_base("notes/a.conflict-1.md").as_deref(),
+            Some("notes/a.md")
+        );
+        assert_eq!(
+            conflict_base("notes/a.conflict-12.md").as_deref(),
+            Some("notes/a.md")
+        );
+        assert_eq!(
+            conflict_base("a.conflict-2"),
+            None,
+            "no extension after the copy number"
+        );
+        assert_eq!(conflict_base("notes/plain.md"), None);
     }
 }
