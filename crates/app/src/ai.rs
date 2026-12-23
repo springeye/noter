@@ -4,14 +4,27 @@
 //! Background calls run on rune's [`Latest`] worker pool (see the `fetch`
 //! example): `request` runs a blocking closure off the UI thread, and
 //! [`poll_ai`] drains landed answers from the `spec.poll` hook, so the UI
-//! never blocks. Conversation history is in-memory only (session lifetime);
-//! streaming is not used (`Provider::complete`).
+//! never blocks. Conversation history is in-memory only (session lifetime).
+//!
+//! Streaming: the worker body consumes `Provider::complete_stream` and
+//! appends each incremental fragment to a shared [`StreamShared`] buffer,
+//! waking the window waker so `poll_ai` mirrors the partial text into the
+//! panel (typewriter effect); the final answer lands through `Latest` as
+//! before. Cancellation is cooperative: rune cannot abort a running worker
+//! job, so closing the panel sets `StreamShared::cancel`; the worker stops
+//! at the next fragment and drops the stream, which also stops the
+//! provider's background pump task.
 
 use rune::tok::{radius, type_};
 use rune::{Color, El, Latest, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 use noter_ai::{
     AiSettings, CompletionRequest, Message, ProviderKind, Role, build_provider,
 };
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use futures_util::StreamExt as _;
 
 use crate::{State, theme::TokenTable};
 
@@ -75,6 +88,35 @@ pub(crate) struct AiReply {
     answer: Result<String, String>,
 }
 
+/// Shared buffer between the streaming worker and the UI thread. `buf`
+/// accumulates fragments as they arrive; the worker wakes the window waker
+/// after each one so `poll_ai` mirrors it into the panel. `cancel` is the
+/// cooperative cancellation flag (see the module docs).
+struct StreamShared {
+    buf: Mutex<String>,
+    cancel: AtomicBool,
+}
+
+impl StreamShared {
+    fn new() -> Self {
+        StreamShared { buf: Mutex::new(String::new()), cancel: AtomicBool::new(false) }
+    }
+
+    fn push(&self, chunk: &str) {
+        if let Ok(mut buf) = self.buf.lock() {
+            buf.push_str(chunk);
+        }
+    }
+
+    fn text(&self) -> String {
+        self.buf.lock().map(|b| b.clone()).unwrap_or_default()
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
 /// Sidebar AI panel state (desktop only). Everything here is in-memory;
 /// provider configuration lives in [`crate::Settings`].
 pub(crate) struct AiPanel {
@@ -89,6 +131,12 @@ pub(crate) struct AiPanel {
     pub translate_lang: usize,
     /// Text of the most recent assistant answer (gets the action buttons).
     pub last_result: Option<String>,
+    /// Shared buffer of the in-flight streaming answer (while `busy`).
+    stream: Option<Arc<StreamShared>>,
+    /// Mirror of `stream`'s buffer shown while the answer is generating.
+    pub streaming: String,
+    /// The `AppSpec::setup` waker, cloned into the streaming worker.
+    stream_waker: Option<rune::Waker>,
     pub latest: Latest<AiReply>,
 }
 
@@ -103,6 +151,9 @@ impl Default for AiPanel {
             include_note: true,
             translate_lang: 0,
             last_result: None,
+            stream: None,
+            streaming: String::new(),
+            stream_waker: None,
             latest: Latest::default(),
         }
     }
@@ -110,20 +161,52 @@ impl Default for AiPanel {
 
 /// Attach the worker-pool waker (called once from `AppSpec::setup`).
 pub(crate) fn setup_ai(s: &mut State, waker: rune::Waker) {
-    s.ai.latest.set_waker(waker);
+    s.ai.latest.set_waker(waker.clone());
+    s.ai.stream_waker = Some(waker);
 }
 
 /// Drain landed answers (called from `AppSpec::poll`). Returns true when the
 /// visible state changed so the runtime redraws.
 pub(crate) fn poll_ai(s: &mut State, tx: &mut Tx) -> bool {
-    let Some(reply) = s.ai.latest.take() else { return false };
+    let mut changed = false;
+    // Mirror the streaming buffer into the visible partial answer (the
+    // worker wakes us after every fragment for the typewriter effect).
+    if s.ai.busy {
+        if let Some(shared) = &s.ai.stream {
+            let partial = shared.text();
+            if partial != s.ai.streaming {
+                s.ai.streaming = partial;
+                changed = true;
+            }
+        }
+    }
+    let Some(reply) = s.ai.latest.take() else {
+        if changed {
+            tx.instant();
+        }
+        return changed;
+    };
+    // The final answer landed: fold it (and any mid-stream error) into the
+    // conversation and clear the busy state on every path.
     s.ai.busy = false;
+    s.ai.stream = None;
+    let partial = std::mem::take(&mut s.ai.streaming);
     match reply.answer {
         Ok(text) => {
             s.ai.history.push(ChatMsg { user: false, content: text.clone() });
             s.ai.last_result = Some(text);
         }
-        Err(e) => s.ai.error = Some(e),
+        Err(e) => {
+            if partial.trim().is_empty() {
+                s.ai.error = Some(e);
+            } else {
+                // Mid-stream failure: keep what was generated and append
+                // the error as a trailing line in the same message.
+                let content = format!("{partial}\n\n[error] {e}");
+                s.ai.history.push(ChatMsg { user: false, content });
+                s.ai.last_result = Some(partial);
+            }
+        }
     }
     tx.instant();
     true
@@ -132,7 +215,39 @@ pub(crate) fn poll_ai(s: &mut State, tx: &mut Tx) -> bool {
 /// Top-bar "AI" entry: toggles the sidebar panel (closing the workspace
 /// overlays is left to the existing buttons).
 pub(crate) fn toggle_ai(s: &mut State) {
-    s.ai.open = !s.ai.open;
+    if s.ai.open {
+        close_ai(s);
+    } else {
+        s.ai.open = true;
+    }
+}
+
+/// Close the panel, cancelling an in-flight stream. Busy state is cleaned
+/// up here too: success, failure and user close all end with `busy =
+/// false`.
+pub(crate) fn close_ai(s: &mut State) {
+    s.ai.open = false;
+    if !s.ai.busy {
+        return;
+    }
+    let partial = match &s.ai.stream {
+        Some(shared) => {
+            shared.cancel.store(true, Ordering::Relaxed);
+            shared.text()
+        }
+        None => String::new(),
+    };
+    // Drop the pending request: a stale answer that still lands later is
+    // discarded by `Latest`, and the worker stops at the next fragment.
+    s.ai.latest.cancel();
+    s.ai.busy = false;
+    s.ai.stream = None;
+    s.ai.streaming.clear();
+    // Keep whatever was already generated as the assistant turn.
+    if !partial.trim().is_empty() {
+        s.ai.history.push(ChatMsg { user: false, content: partial.clone() });
+        s.ai.last_result = Some(partial);
+    }
 }
 
 /// Map the persisted provider index (0/1/2) to a [`ProviderKind`].
@@ -251,25 +366,57 @@ fn dispatch(s: &mut State, prompt: String, echo: String) {
     }
     s.ai.busy = true;
     s.ai.error = None;
+    s.ai.streaming.clear();
 
     let req = CompletionRequest::new(settings.model.clone(), messages);
+    let shared = Arc::new(StreamShared::new());
+    let waker = s.ai.stream_waker.clone();
+    s.ai.stream = Some(shared.clone());
     s.ai.latest.request(req, move |req: CompletionRequest| {
-        AiReply { answer: run_completion(settings, req) }
+        AiReply { answer: run_stream_completion(settings, req, shared, waker) }
     });
 }
 
-/// Blocking worker-pool body: build the provider and run one completion on a
-/// throwaway current-thread tokio runtime (the pool threads have no runtime).
-fn run_completion(settings: AiSettings, req: CompletionRequest) -> Result<String, String> {
+/// Blocking worker-pool body: build the provider and stream one completion
+/// on a throwaway current-thread tokio runtime (the pool threads have no
+/// runtime). Every fragment is appended to `shared`'s buffer and wakes the
+/// window so `poll_ai` mirrors it; the full text lands through `Latest` at
+/// the end. When `shared.cancel` is set the loop stops at the next fragment
+/// and the stream is dropped, which also stops the provider's background
+/// pump task; the text generated so far is returned (a cancel is never an
+/// error, and the panel has already kept the partial via `close_ai`).
+fn run_stream_completion(
+    settings: AiSettings,
+    req: CompletionRequest,
+    shared: Arc<StreamShared>,
+    waker: Option<rune::Waker>,
+) -> Result<String, String> {
     let provider = build_provider(&settings).map_err(|e| e.to_string())?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("failed to start the async runtime: {e}"))?;
-    let resp = rt
-        .block_on(provider.complete(req))
-        .map_err(|e| e.to_string())?;
-    Ok(resp.content)
+    rt.block_on(async move {
+        let mut stream =
+            provider.complete_stream(req).await.map_err(|e| e.to_string())?;
+        let mut full = String::new();
+        loop {
+            // Cooperative cancel: drop the stream and stop pumping.
+            if shared.cancelled() {
+                return Ok(full);
+            }
+            let Some(chunk) = stream.next().await else {
+                break;
+            };
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            full.push_str(&chunk);
+            shared.push(&chunk);
+            if let Some(w) = &waker {
+                w();
+            }
+        }
+        Ok(full)
+    })
 }
 
 /// Send the chat input as a user message (slash commands are detected here:
@@ -444,8 +591,21 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
         list = list.child(card);
     }
     if s.ai.busy {
-        list = list.child(text("Thinking…").key("ai-busy").font(type_::LABEL)
-            .color(tk.text_secondary));
+        // Streaming: show the partial answer as it arrives; "Thinking…"
+        // only until the first fragment lands.
+        let mut card = col().key("ai-streaming").w_full().gap(2.0)
+            .padding(6.0).radius(radius::SM).fill(tk.control_track);
+        card = card.child(text("Assistant").key("ai-streaming-who")
+            .font(type_::LABEL).color(tk.text_secondary));
+        if s.ai.streaming.is_empty() {
+            card = card.child(text("Thinking…").key("ai-thinking")
+                .font(type_::LABEL).color(tk.text_secondary));
+        } else {
+            card = card.child(text(s.ai.streaming.clone())
+                .key("ai-streaming-text").font(type_::BODY).color(tk.text)
+                .w_full());
+        }
+        list = list.child(card);
     }
     if let Some(err) = &s.ai.error {
         list = list.child(text(err.clone()).key("ai-error").font(type_::LABEL)
@@ -502,7 +662,7 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
             .child(el().key("ai-head-spacer").grow(1.0))
             .child(text("Notes").key("ai-close").font(type_::LABEL)
                 .color(tk.text_secondary).px(10.0).py(4.0)
-                .on_press(|st: &mut State| st.ai.open = false)))
+                .on_press(|st: &mut State| close_ai(st))))
         .child(body)
 }
 
