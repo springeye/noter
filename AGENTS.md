@@ -39,3 +39,6 @@ Five default labels (needs-triage / needs-info / ready-for-agent / ready-for-hum
 
 ### Domain docs
 single-context: root `GLOSSARY.md` + `docs/adr/`. See `docs/agents/domain.md`.
+
+### rune framework guide
+Verified rune capabilities, traps, and headless-testing recipes with source paths. See `docs/agents/rune-dev.md`.
