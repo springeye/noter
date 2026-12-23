@@ -6161,3 +6161,121 @@ mod toolbar_tests {
         assert!(!keys.iter().any(|k| k.as_deref() == Some("rename-overlay")), "closing removes the overlay");
     }
 }
+
+#[cfg(test)]
+mod hover_spin_tests {
+    use super::*;
+
+    /// Headless regression for the hover_motion 100%-CPU spin (see
+    /// docs/BACKLOG.md "Bug investigations"): after pointer input onto the
+    /// app's real view — a WM_MOUSEMOVE onto tree rows is the live
+    /// reproduction — the runtime's `animating` flag (the same flag the
+    /// host uses to keep scheduling frames) must settle back to false
+    /// within the curve durations plus margin. A permanently-true flag
+    /// here is the exact "single core pegged forever" bug.
+    ///
+    /// Settle loop: `Runtime::frame` returns `animating`; the host keeps
+    /// drawing only while it is true. We step 1/60 s frames until it drops,
+    /// bounded by a generous limit (the hover curves are 0.1-0.18 s; the
+    /// kit's control spring is 0.5 s).
+    fn settle(rt: &mut rune::Runtime<State>, limit: f64) -> (bool, f64) {
+        let mut t = 0.0;
+        loop {
+            if !rt.frame(1.0 / 60.0) {
+                return (true, t);
+            }
+            t += 1.0 / 60.0;
+            if t >= limit {
+                return (false, t);
+            }
+        }
+    }
+
+    /// Presence-exit spin suspect: the right-press context menu (and every
+    /// other overlay) mounts with `.transition(Transition::scale(0.98))` +
+    /// `.transition_motion(enter_in(), exit_out())`. Opening and dismissing
+    /// it must leave the runtime idle once the 0.15 s exit tween lands.
+    #[test]
+    fn hover_spin_settles_after_ctx_menu_open_and_close() {
+        let s = State::demo_state();
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+        rt.frame(0.0);
+        let _ = settle(&mut rt, 2.0);
+
+        // Open the context menu through the app's own state (the same path
+        // the tree row's on_menu handler takes) and let the enter tween land.
+        rt.update(|s, _| s.ctx = Some(Ctx::Root));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.animating(), "menu enter should animate");
+        let (settled, t) = settle(&mut rt, 2.0);
+        assert!(settled, "menu enter must settle; still animating at t={t:.3}s");
+
+        // Dismiss it (light dismiss / item press both just clear s.ctx).
+        rt.update(|s, _| s.ctx = None);
+        rt.frame(1.0 / 60.0);
+        let (settled, t) = settle(&mut rt, 2.0);
+        assert!(settled, "menu exit must settle; still animating at t={t:.3}s");
+        assert!(!rt.animating(), "runtime fully idle after ctx menu closed");
+    }
+
+    /// The exact live-repro input: the lead session posted a `WM_MOUSEMOVE`
+    /// with `lParam = 0`, i.e. the pointer arriving at window (0, 0) — the
+    /// top bar's left edge. Hovering there (and any top-bar pill row) must
+    /// settle too.
+    #[test]
+    fn hover_spin_settles_after_pointer_at_window_origin() {
+        let s = State::demo_state();
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+        rt.frame(0.0);
+        let _ = settle(&mut rt, 2.0);
+        assert!(!rt.animating(), "must be idle before input");
+
+        rt.pointer_move(0.0, 0.0);
+        rt.frame(1.0 / 60.0);
+        let (settled, t) = settle(&mut rt, 2.0);
+        assert!(settled, "hover at (0,0) must settle; still animating at t={t:.3}s");
+
+        // And the top-bar pill rows near the left edge (hover_border +
+        // hover_motion rows).
+        rt.pointer_move(10.0, 10.0);
+        rt.frame(1.0 / 60.0);
+        let (settled, t) = settle(&mut rt, 2.0);
+        assert!(settled, "hover near origin must settle; still animating at t={t:.3}s");
+        assert!(!rt.animating(), "runtime fully idle");
+    }
+
+    #[test]
+    fn hover_spin_settles_on_the_real_app_view() {
+        let s = State::demo_state();
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+        rt.frame(0.0);
+        let _ = settle(&mut rt, 2.0); // drain the first-commit tail
+        assert!(!rt.animating(), "app view must be idle before any input");
+
+        // Hover the sidebar's "+" affordance (a hover_motion row).
+        let (x, y) = rt.find("tree-add-notebook").expect("tree-add-notebook mounted");
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        let (settled, t) = settle(&mut rt, 2.0);
+        assert!(settled, "hover on tree-add-notebook must settle; still animating at t={t:.3}s");
+
+        // Move onto an actual tree row (the rune-kit Tree widget's own
+        // hover + chevron motion), then between two rows.
+        let row = rt.find_by_role("treeitem", "Work Notes").expect("tree row 'Work Notes' mounted");
+        let cx = row.rect[0] + row.rect[2] / 2.0;
+        let cy = row.rect[1] + row.rect[3] / 2.0;
+        rt.pointer_move(cx, cy);
+        rt.frame(1.0 / 60.0);
+        let (settled, t) = settle(&mut rt, 2.0);
+        assert!(settled, "hover on tree row must settle; still animating at t={t:.3}s");
+
+        // Move across to the "New note" button (hover_motion + press_motion
+        // + hover_brightness, the full interaction stack).
+        let (x, y) = rt.find("new-note-btn").expect("new-note-btn mounted");
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        let (settled, t) = settle(&mut rt, 2.0);
+        assert!(settled, "hover on new-note-btn must settle; still animating at t={t:.3}s");
+        assert!(!rt.animating(), "runtime fully idle after hovering app view");
+    }
+}

@@ -54,7 +54,45 @@ These are tracked here as reminders only; they must not leak into M1 work.
 
 | Item | Source | Impact |
 |------|--------|--------|
+| **Hover spin**: a single posted `WM_MOUSEMOVE` onto the running noter window leaves it spinning at 100% of one core forever (main thread never sleeps); idle CPU is 0. Attributed to the f220049 motion batch by the lead session; headless tests prove the motion usage itself is convergent — the spin lives in the rune-host Windows event loop | Lead session reproduction, 2026-12-23 | Core interaction reliability: any hover pegs a core and matches earlier "frozen / clicks do nothing" reports |
 | **deferred by decision** — Clicks dead after maximize/restore via the native titlebar button (Windows); drag-resize is unaffected and a programmatic maximize (`MoveWindow`/`ShowWindow`) does not reproduce; restart recovers; process stays alive with no panic | User-reported desktop session, 2026-12-23 | Core interaction reliability: after toggling maximize/restore once, the whole window stops responding to clicks until relaunch. Blocking for daily desktop use. |
+
+### Hover spin — investigation notes (2026-12-23)
+
+What was ruled out (headless `Runtime` tests, `crates/app/src/lib.rs` `hover_spin_tests`, all green —
+`rt.animating()` settles to false within the curve durations in every scenario):
+
+- Pure `hover_motion(enter, exit)` tweens (0.15 s / 0.18 s ease-out, the app's `hover_in`/`hover_out`): enter, row-to-row move, and exit all settle. The runtime's default no-motion exit (0.1 s tween, `.verify/rune/crates/rune-runtime/src/runtime/input/hover/flips.rs:194-198`) also settles.
+- `press_scale` + `press_motion` + `hover_brightness` on the same element (the "New note" button stack).
+- The real app `view` with `State::demo_state()`: hovering the tree section "+" affordance, an actual rune-kit Tree row (`find_by_role("treeitem", ...)` — the widget's own row hover + chevron motion), and the "New note" button all settle.
+- The right-press context menu overlay (`.transition(Transition::scale(0.98))` + `.transition_motion(enter_in(), exit_out())`): open (enter tween) and dismiss (presence exit tween) both settle.
+- The exact live-repro input coordinate: the posted `WM_MOUSEMOVE` had `lParam = 0`, i.e. pointer at window (0, 0) — hovering (0,0) and the top-bar pills near it settles.
+- Runtime animating sources at rest: `anim_sources == 0`; retired paragraphs, virtual fill, caret blink and scroll-tell are all timer-paced, not spin sources.
+
+Where the spin mechanism lives (rune-host, Windows only — the headless runtime has no message
+queue, which is exactly why the reproduction could not be driven from noter's side):
+
+1. `.verify/rune/crates/rune-host/src/window/win32/post_frame.rs:31` `input_waiting()` — `PeekMessageW(PM_NOREMOVE | PM_QS_INPUT | PM_QS_POSTMESSAGE)` over the whole thread queue (`hwnd = null`), keyboard + mouse ranges.
+2. `.verify/rune/crates/rune-host/src/window/win32/post_frame_machine.rs:103-108` — while `input_waiting` is true, every `about_to_wait` turn returns `poll_again: true`.
+3. `.verify/rune/crates/rune-host/src/window/handler/lifecycle.rs:162-165,298-299` — that `poll_again` maps to `animating`, which sets `ControlFlow::Poll`: the event loop never sleeps. This is the observed "100% single core, Running, no sleep" signature.
+
+Leading hypothesis (unconfirmed): a posted mouse message lingers in the thread queue across turns —
+e.g. routed to the second window of the two-window win32 structure (the `WS_EX_NOACTIVATE`
+"Rune Event Target" helper, `.verify/rune/crates/rune-window/src/win32/event_loop.rs:464`) or
+re-posted by a handler (`rune-window/src/win32/wndproc.rs:342` re-posts `WM_MOUSEMOVE` on
+`HTCAPTION`) — so `input_waiting()` stays true every turn while the runtime itself is fully idle
+(matching the headless green results and the live "animation settles but CPU never drops"
+behavior).
+
+Suggested next steps (rune side, needs a live desktop session):
+
+- Log `input_waiting()` per turn together with the `msg.hwnd` / `msg.message` it peeks while posting one `WM_MOUSEMOVE`; confirm which HWND holds the message and whether it is ever dispatched.
+- Compare the `post_frame_turn` `poll_again` stream against `ControlFlow` transitions around the injection.
+- If it is the helper-window path, the fix is scoping `input_waiting()` to the app window's HWND (it currently scans `hwnd = null` = every window on the thread).
+
+App-layer status: no viable workaround found in `crates/app` — the spin is in the host event loop,
+not in runtime animation scheduling; the app's motion usage is proven convergent by
+`hover_spin_tests`. Recorded here pending a rune-side fix.
 
 ### Maximize/restore click-freeze — investigation notes (2026-12-23)
 
