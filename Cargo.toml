@@ -45,6 +45,7 @@ base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 thiserror = "2"
 comrak = { version = "1.4.0", default-features = false }
+noter-ai = { path = "crates/ai" }
 
 [profile.dev]
 codegen-units = 16

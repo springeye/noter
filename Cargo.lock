@@ -2211,6 +2211,7 @@ dependencies = [
  "blake3",
  "futures-core",
  "jsonwebtoken",
+ "noter-ai",
  "noter-sync-engine",
  "reqwest",
  "serde",

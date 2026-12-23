@@ -108,6 +108,12 @@ All variables in one place. `Where read` says which binary parses it and when.
 | `NOTER_ADDR` | `127.0.0.1:18080` | server startup (`run()`) | Listen address |
 | `NOTER_MAX_FILE_SIZE` | `5242880` (5 MB) | server startup (`AppState::new`) | Max accepted file size per push entry in bytes; larger files are rejected with `ok:false` + reason |
 | `NOTER_RATE_LIMIT` | `60` | server startup (`AppState::new`) | Max push requests per user per 60s fixed window; excess requests get `429 {error}` |
+| `NOTER_AI_PROVIDER` | unset | server startup (`AppState::new`) | Hosted AI upstream protocol: `openai` (OpenAI-compatible), `anthropic`, or `ollama`. Unset (or missing model) disables `/api/ai/chat` with `501 {error: "hosted ai not configured"}` |
+| `NOTER_AI_BASE_URL` | provider default | server startup (`AppState::new`) | Hosted AI upstream endpoint override (e.g. `https://api.deepseek.com/v1`) |
+| `NOTER_AI_MODEL` | unset | server startup (`AppState::new`) | Model name as known to the upstream provider (required together with `NOTER_AI_PROVIDER`) |
+| `NOTER_AI_API_KEY` | unset | server startup (`AppState::new`) | API key of the official instance's upstream account (server-side only, never sent to clients); not needed for `ollama` |
+| `NOTER_AI_RATE_LIMIT` | `10` | server startup (`AppState::new`) | Max AI requests per user per 60s fixed window; excess requests get `429 {error}` |
+| `NOTER_AI_MAX_TOKENS` | `1024` | server startup (`AppState::new`) | Hard cap for a request's `max_tokens` (and the default when omitted); larger values are clamped |
 | `NOTER_CORS_ORIGINS` | unset | server startup (`run()`) | CORS origin policy for cross-origin Web clients — see "CORS" below |
 | `NOTER_GITHUB_CLIENT_ID` | unset | server startup (`AppState::new`) | GitHub OAuth app client id; all three `NOTER_GITHUB_*` vars must be set or `/api/auth/github` returns `501 {error: "github oauth not configured"}` |
 | `NOTER_GITHUB_SECRET` | unset | server startup (`AppState::new`) | GitHub OAuth app client secret |
@@ -189,6 +195,7 @@ values are lowercase blake3 hex; `content_base64` is standard base64.
 | `POST /api/sync/push` | Bearer + array of changes `[{path, hash, size, content_base64, deleted}]` | `200 [{path, ok, reason?}]` (`reason` present only when `ok:false`) | `401 {error}`; over rate limit `429 {error}`; server fault `500 {error}` |
 | `POST /api/sync/pull` | Bearer + `{snapshots: [{path, hash}]}` | `200 {to_pull: [{path, hash, size, content_base64}], to_delete: [path], conflicts: [path]}` | same as above |
 | `GET /api/sync/sse` | Bearer | `200` `text/event-stream`; one `event: changed` is broadcast after each push is persisted (signal-only payload, no replay) | `401 {error}` |
+| `POST /api/ai/chat` | Bearer + `{messages: [{role, content}], max_tokens?, temperature?, stream?}` (`role`: `system`/`user`/`assistant`) | `200 {content}` — forwarded via the hosted provider account (`NOTER_AI_*`) | `400 {error}` empty messages or `stream: true`; `401 {error}`; `429 {error}` over `NOTER_AI_RATE_LIMIT`; `501 {error: "hosted ai not configured"}` when `NOTER_AI_PROVIDER`/`NOTER_AI_MODEL` are unset; upstream errors are passed through with the upstream status (wrapped as `upstream ai error: ...`) |
 
 Behavior details:
 
@@ -212,6 +219,14 @@ Behavior details:
   Client-only paths are not returned (the client pushes them itself).
 - **SSE**: payloads are signals only; reconnections are not replayed — the
   client should do a full pull-and-diff instead.
+- **hosted AI proxy** (`/api/ai/chat`): users without a BYOK key call the
+  AI through the server's own upstream account (`NOTER_AI_*` above). The
+  upstream protocol implementations are reused from the `crates/ai` crate;
+  `max_tokens` is clamped to `NOTER_AI_MAX_TOKENS` (default 1024), the
+  request body is capped at 256 KB, and each user gets at most
+  `NOTER_AI_RATE_LIMIT` (default 10) requests per 60-second fixed window.
+  Streaming (`stream: true`) is not supported yet. The hosted key is only
+  held server-side and never exposed in responses.
 
 ### Tables
 

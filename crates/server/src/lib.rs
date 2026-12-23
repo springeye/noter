@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai;
 pub mod auth;
 pub mod cors;
 pub mod oauth;
@@ -47,6 +48,17 @@ pub struct AppState {
     pub rate_limit: u32,
     /// Per-user push rate counters: user_id -> (count, window_start_secs).
     pub push_counters: Mutex<HashMap<i64, (u32, u64)>>,
+    /// Hosted AI provider account (NOTER_AI_* env); None = `/api/ai/chat`
+    /// answers 501 "hosted ai not configured".
+    pub hosted_ai: Option<crate::ai::HostedAi>,
+    /// AI proxy: max requests per user per 60s fixed window
+    /// (NOTER_AI_RATE_LIMIT, default 10); excess returns 429.
+    pub ai_rate_limit: u32,
+    /// AI proxy: hard cap for request `max_tokens` and the default when the
+    /// request omits it (NOTER_AI_MAX_TOKENS, default 1024).
+    pub ai_max_tokens: u32,
+    /// Per-user AI rate counters: user_id -> (count, window_start_secs).
+    pub ai_counters: Mutex<HashMap<i64, (u32, u64)>>,
     /// GitHub OAuth client id (NOTER_GITHUB_CLIENT_ID); None = OAuth disabled.
     pub github_client_id: Option<String>,
     /// GitHub OAuth client secret (NOTER_GITHUB_SECRET).
@@ -81,6 +93,10 @@ impl AppState {
             max_file_size: env_u64("NOTER_MAX_FILE_SIZE", 5 * 1024 * 1024),
             rate_limit: env_u64("NOTER_RATE_LIMIT", 60) as u32,
             push_counters: Mutex::new(HashMap::new()),
+            hosted_ai: crate::ai::hosted_ai_from_env(),
+            ai_rate_limit: env_u64("NOTER_AI_RATE_LIMIT", 10) as u32,
+            ai_max_tokens: env_u64("NOTER_AI_MAX_TOKENS", 1024) as u32,
+            ai_counters: Mutex::new(HashMap::new()),
             github_client_id: std::env::var("NOTER_GITHUB_CLIENT_ID").ok(),
             github_client_secret: std::env::var("NOTER_GITHUB_SECRET").ok(),
             github_redirect_url: std::env::var("NOTER_GITHUB_REDIRECT_URL").ok(),
@@ -163,6 +179,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sync/push", post(sync::push))
         .route("/api/sync/pull", post(sync::pull))
         .route("/api/sync/sse", get(sync::sse))
+        .route(
+            "/api/ai/chat",
+            post(ai::chat).layer(axum::extract::DefaultBodyLimit::max(ai::AI_BODY_LIMIT)),
+        )
         .with_state(state)
 }
 
