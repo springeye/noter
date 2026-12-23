@@ -5,7 +5,8 @@
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Web-lightgrey.svg)
 
-Notes + todos, stored as plain Markdown files, with self-hosted sync. Built on
+Notes + todos, stored as plain Markdown files, with self-hosted sync — fully
+free and open source, no paid tiers, no feature gates. Built on
 [Rune](https://github.com/anomalyco/rune) (Rust GPU UI) — one codebase for
 desktop (Windows/macOS/Linux) and Web (wasm32 + WebGPU). See `docs/design.md`
 for the design consensus and `docs/adr/` for architecture decisions.
