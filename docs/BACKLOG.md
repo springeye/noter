@@ -54,7 +54,7 @@ These are tracked here as reminders only; they must not leak into M1 work.
 
 | Item | Source | Impact |
 |------|--------|--------|
-| Clicks dead after maximize/restore via the native titlebar button (Windows); drag-resize is unaffected and a programmatic maximize (`MoveWindow`/`ShowWindow`) does not reproduce; restart recovers; process stays alive with no panic | User-reported desktop session, 2026-12-23 | Core interaction reliability: after toggling maximize/restore once, the whole window stops responding to clicks until relaunch. Blocking for daily desktop use. |
+| **deferred by decision** — Clicks dead after maximize/restore via the native titlebar button (Windows); drag-resize is unaffected and a programmatic maximize (`MoveWindow`/`ShowWindow`) does not reproduce; restart recovers; process stays alive with no panic | User-reported desktop session, 2026-12-23 | Core interaction reliability: after toggling maximize/restore once, the whole window stops responding to clicks until relaunch. Blocking for daily desktop use. |
 
 ### Maximize/restore click-freeze — investigation notes (2026-12-23)
 
@@ -78,4 +78,71 @@ Suggested next steps (rune side, needs a live desktop session):
 - Check whether the very first click after the toggle is eaten once (a stuck press pair) or all clicks are dead (stale hit-test geometry / hover paused).
 - Test with the keyboard maximize shortcut instead of the button to separate the click-pair hypothesis from the resize hypothesis.
 
-App-layer status: no viable workaround found in `crates/app` — noter uses a plain `AppSpec` and has no access to window pointer state or the interaction cache; the `poll` hook cannot reset runtime input state. Recorded here pending a rune-side fix.
+App-layer status: no viable workaround found in `crates/app` — noter uses a plain `AppSpec` and has no access to window pointer state or the interaction cache; the `poll` hook cannot reset runtime input state. Recorded here pending a rune-side fix. **Deferred by decision (2026-12-23): user chose not to pursue this for now.**
+
+## Unverified-claim audit (2026-12-23)
+
+Every "rune lacks X" claim made in past iterations was re-checked against the pinned rune source (`.verify/rune`, commit `02cee232`). Verdicts: **✅ = claim holds** (evidence cited), **❌ = claim was wrong** (real API given). Overall: most claims that survived were narrow and correct; several earlier claims had already been silently overturned in code, and one claim in this file was wrong.
+
+### Audited claims
+
+| # | Claim as stated | Verdict | Evidence |
+|---|-----------------|---------|----------|
+| 1 | "Rune has no SVG icon set; the brand mark approximates the mockup's book glyph" (`crates/app/src/lib.rs:3292`) | **❌ wrong** | Rune supports SVG icons end to end: `rune-el/src/el.rs:507` `pub fn icon(i: impl Into<IconSource>, size: f32) -> El`; `IconSource::Dynamic(OwnedIcon)` (`rune-text-types/src/icon/mod.rs:386`); `OwnedIcon::from_restricted_svg(name, raw_svg)` (same file, lines 47–63, 260–276) validates and rasterizes restricted icon SVGs; full document SVG rasterization also exists (`rune-image/src/svg.rs`). Icons can be colored via `icon_with`-style callbacks and animated (`el/visuals/motion.rs:506` `icon_rotation`). **Fixable**: replace text glyphs (book mark, ⊞ table button, • bullet, caret) with inline SVG `Icon`s. |
+| 2 | "Rune has no dashed border" (`lib.rs:3411`, sign-in button) | **❌ wrong** | `rune-el/src/el/visuals/paint.rs:95–107`: `border_dash(dash, gap)` and `border_dash_phase(phase)` draw dashed borders natively. **Fixable**: use `.border_dash(4.0, 3.0)` on the muted box. |
+| 3 | "Rune cannot animate the syncing dot (`pulse`): it stays solid" (`lib.rs:3349`) | **❌ wrong** | `rune-motion/src/scene/props.rs:87` `pub fn pulse<T: Animatable>(...)`; also `rune-fx/src/lib.rs:465` `Fx::pulse(PulseParams)`. **Fixable** (needs wiring through the motion store; verify the app has access to the store API before scheduling). |
+| 4 | Sidebar search "box" is a fake button because "rune text fields cannot filter the tree live" (`lib.rs:4102`, `4056`) | **❌ the stated reason is wrong; the workaround is a lazy approximation** | `El::on_input_change(f: Fn(&mut S, &mut Tx))` exists (`rune-el/src/el/input.rs:311`) — live per-edit callbacks are supported; the app already uses `text_input` elsewhere (`lib.rs:3423, 5294`). The tree can be filtered live from an `on_input_change` handler updating `State`. **Fixable**: make the search box a real `text_input(edit, ...)` that filters the tree as you type (or still opens Ctrl+K on Enter — both behaviors compose). |
+| 5 | Tree rows: "rune rows have a single press surface, so the label text carries the selection press instead — an approximation" (`lib.rs:4191`) | **✅ holds for this construction** | Rune rows are plain `El` compositions; there is no built-in two-zone row API. However `rune-kit-core/src/tree/view.rs:577` provides a full `Tree<S, T>` widget with expansion, checkboxes (`.checkboxes(...)`, line 712), leading elements (`.leading(Checkbox...)`, `tree/item.rs:64`) and file-tree icons (`tree/file_tree.rs:39`). **Fixable (bigger)**: the hand-rolled sidebar tree could migrate to rune's `Tree` widget, which would also give native collapse glyphs. |
+| 6 | Task rows are tinted `[ ]` glyphs; "rune has no strikethrough on editable-field spans" (`wysiwyg.rs:231`, `lib.rs:3991`) | **✅ holds** | Display fields support strikethrough (`rune-el/src/el/text/spans.rs:308–318` `Span::strike`), but the editable `text_input` path (`el/input.rs`) exposes no span-decoration API — only conceal. Strikethrough on editable lines is genuinely unavailable at this rev. **Blocked-with-evidence**; the tinted-glyph approximation stands. |
+| 7 | WYSIWYG doc claims: "`text_input` exposes no per-range click handler (`El::on_link` needs `Link` spans, which the editable field does not take)" (`wysiwyg.rs:20`) | **✅ holds** | `input.rs` has only `on_input_paste/copy/key/change/selection` callbacks; no per-range click hook. Blocked-with-evidence. |
+| 8 | "Rune does not expose the field's visible-line viewport to apps" (`wysiwyg.rs:16`) | **✅ holds (verified no such accessor exists)** | No viewport/visible-line accessor found in `el/input.rs` or `TextEdit` public surface. Blocked-with-evidence; full-document scan + cache remains the correct approach. |
+| 9 | "Rune has no per-cell column alignment layout" for tables (`lib.rs:3165`) | **pending** | Rune's own markdown table renderer exists (`rune-kit-core/src/markdown/render/blocks.rs` and `markdown/table/`), and GFM alignment is standard there — the claim needs re-verification against `markdown/table/` before scheduling a fix. Not confirmed either way in this audit. |
+| 10 | `PopupMenuStyle` customization | **✅ rich, ❌ past "limited" implication** | `rune-el/src/popup_menu/style.rs:27–66`: `background`, `text`, `muted`, `separator`, `highlight`, `font_family`, `font_size`, `line_height`, `padding`, `corner_radius`, `item_corner_radius` are all configurable. **Fixable**: any remaining hardcoded-looking menu styling can be themed from the token table. |
+| 11 | Real checkbox widget for task rows | **❌ exists, bypassed** | `rune-kit-core/src/controls/checkbox.rs:18–142`: `Checkbox::new(checked).label(...).on_toggle(...)` with `indeterminate`, `icon`, tokens (`CheckboxTokens`). Also first-class in the `Tree` widget (`.checkboxes()`). **Fixable**: replace tinted `[ ]` glyphs in the Tasks view with `Checkbox` (display lines can also use strikes via `Span::strike`). |
+| 12 | Bottom docked/status bar API | **✅ holds (no dedicated API)** | No dock/status-bar widget in `rune-shell`, `rune-window`, `rune-el`, or `rune-kit-core` (searched `dock|panel|status.?bar` — only overlay/tray/popover hits). The app-drawn bottom bar remains the right approach. Blocked-with-evidence (nothing to fix; keep as is). |
+| 13 | Tooltip / shortcut hints: `El::help`, keycaps, menu shortcut display | **✅ all exist (and are already used)** | `el/help.rs:86` (`Help::icon`), `help_keys` accepting `shortcut.keycaps()` (`help.rs:61`); `Shortcut::keycaps()` / `menu_keycaps()` / `menu_display()` (`shortcuts/keys.rs:269–298`, incl. macOS `⇧⌘S` compaction). Past claims that these were missing are **❌ wrong**; the app already benefits. |
+| 14 | BACKLOG "Known Gaps": "No favicon/head-meta injection API in rune at pinned rev" | **✅ holds at this rev** | No head-injection/favicon API found in `rune-window/src/web` (searched `favicon|<head|head_meta` — zero hits in window web sources). Claim stands; stays blocked-with-evidence until rune adds it. |
+| 15 | BACKLOG "Known Gaps": "No runtime label switch for shortcuts (`Chord::label_on` possible upgrade)" | **✅ holds as written** | `shortcuts/keys.rs` has `keycaps`/`menu_keycaps`/`menu_display` but no runtime re-labeling hook. Claim stands (minor). |
+
+### High-risk findings from the audit
+
+- **SVG icon support was wrongly declared absent** and drove a whole class of glyph approximations (brand mark, ⊞ table toolbar button with tofu risk, • bullet, caret glyphs, search glyphs). This is the largest fixable cluster; ⊞ (U+229E) is not in most UI fallback fonts and renders as tofu on Windows — replacing toolbar glyphs with real `Icon`s should be prioritized.
+- **Checkbox, dashed borders, pulse animation, and live text filtering** were all available and bypassed. Each maps to a concrete user-visible gap.
+
+## Lazy approximations (2026-12-23)
+
+Inventory of shortcuts/approximations in `crates/app/src/lib.rs`, `wysiwyg.rs`, `theme.rs`, each with status.
+
+| # | Approximation | Location | Status | Fix path |
+|---|---------------|----------|--------|----------|
+| 1 | Sidebar search box is a fake button that opens the Ctrl+K panel instead of a real input | `lib.rs:4056–4112` (`search_box`) | **fixable** | Real `text_input` + `on_input_change` live tree filtering (rune supports it — audit claim #4); keep Enter → Ctrl+K as a bonus. |
+| 2 | Task checkbox rendered as tinted `[ ]`/`[x]` glyph text, done lines muted instead of struck | `wysiwyg.rs:230–232`, `lib.rs:3991`, Tasks view rows | **fixable** | Use `Checkbox` widget in the Tasks view (audit #11); editable-field strikethrough itself is blocked-with-evidence (audit #6), so in-editor done-lines stay muted. |
+| 3 | Brand "book" mark is a text glyph approximating the mockup | `lib.rs:3292–3293` | **fixable** | Inline SVG via `OwnedIcon::from_restricted_svg` + `el::icon(...)` (audit #1). |
+| 4 | Toolbar buttons are text glyphs ("B", "I", "H1", "[ ]", **⊞ table with tofu risk**, "?" bullets) | `lib.rs:4936–5006` (`toolbar_button`) | **fixable, high priority** | Replace with SVG icons (audit #1). ⊞ (U+229E) is not in common fallback fonts — tofu on Windows is near-certain. Also `"?"` bullets visible in source suggest mojibake-risk glyphs worth double-checking. |
+| 5 | Italic toggle on a `**bold**` selection produces `***` (bold-italic) rather than plain italic — `(true,true,_) => ("***","***")` in the wrap logic | `lib.rs:3038–3039` region (`toggle_wrap_marker` / `inline_text`) | **pending** | Behavior needs a product decision: pressing I on bold text turning `**x**` into `***x***` is arguably correct markdown, but pressing I twice doesn't cleanly return to bold-only. Needs a small spec note before fixing. |
+| 6 | Wasm: popup menus fall back to a centered modal card (desktop uses native anchored `Tx::popup_menu`) | `lib.rs:30`, `4069–4072`, `4222` | **blocked-with-evidence** | `popup_menu_supported()` (`rune-shell/src/popup_menu/mod.rs:72`) is desktop-shell only (win32/macos); wasm genuinely lacks the native presenter. The modal fallback is the correct rune-supported pattern; only the *placement* differs. |
+| 7 | Wasm: dates/clocks render as a dash (no system clock wired) | `lib.rs:874–908` (`fmt_date`/`fmt_clock` cfg-wasm) | **fixable** | Wire a wasm clock source (e.g. `js_sys::Date::now` via existing wasm glue) and compute unix seconds; the format functions are shared. |
+| 8 | Plain-text character count walks parsed AST inline text only — "approximation without a shared markdown→plain text API in noter-markdown" | `lib.rs:913` (`plain_char_count`) | **pending** | Counts skip link text contexts/inline images consistently; acceptable today. A `noter-markdown` plain-text helper would make one canonical count; low priority. |
+| 9 | Tree row press: whole-row press toggles expansion, label text carries selection — "an approximation" | `lib.rs:4191–4195` | **fixable (structural)** | Migrate sidebar tree to rune's `Tree` widget (`rune-kit-core/src/tree/view.rs:577`) which supports per-row leading + checkboxes + expansion natively (audit #5). Or accept as-is; current behavior matches EdgeEver reference. |
+| 10 | Empty-directory ghost rows and "All notes" root label handled ad hoc in `build_tree` | `lib.rs:4180–4189` | **fixable (cosmetic)** | Working correctly per EdgeEver spec (ghost rows, localized root). No change needed unless the `Tree` migration (#9) happens. |
+| 11 | Table cells: no per-cell column alignment — plain grid layout | `lib.rs:3165` | **pending** | See audit #9 — verify rune's own markdown table renderer capabilities first (`rune-kit-core/src/markdown/table/`). |
+| 12 | Sync dot cannot pulse — kept solid | `lib.rs:3349` | **fixable** | Audit #3: `rune-motion` `pulse` API exists. Wire via the motion store. |
+| 13 | Sign-in server field in a muted solid box instead of dashed border | `lib.rs:3411` | **fixable (trivial)** | `.border_dash(4.0, 3.0)` (audit #2). |
+| 14 | AI chat: `/commands` live in a plain text input because "the multiline editor cannot intercept Enter" | `ai.rs:632` | **pending** | Needs verification against `on_input_key` (`el/input.rs:395`, returns `bool` — can swallow Enter). Possibly a wrong claim; re-check before scheduling. |
+
+### CHANGELOG gaps (documented here; CHANGELOG itself intentionally untouched this task)
+
+`CHANGELOG.md` [Unreleased] has no entries for these already-landed commits:
+
+- `f220049` feat(app): anchored popup menus, hover states, motion polish
+- `135b8b0` feat(app): unified row hover tint and notebook entry points
+- `30e4df8` feat(app): match EdgeEver layout geometry
+- `3b848d5` feat(app): accent color picker in settings
+- `7561dac` feat(app): markdown editor toolbar
+- `e93c791` fix(app): show the All Notes label on the tree root label
+
+(Boundary estimate: Unreleased currently ends at the `BACKLOG.md` entry; everything from `f220049` up through `HEAD` needs Added/Changed/Fixed entries.)
+
+### BACKLOG structure note
+
+Sections above are retained as-is; the two new audit sections were appended rather than restructuring existing tables, so prior issue links and phrasing remain stable. The "Known Gaps" upstream table was audited in place (rows 14–15 above) rather than rewritten.
