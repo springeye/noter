@@ -11,6 +11,7 @@
 pub mod ai;
 pub mod auth;
 pub mod cors;
+pub mod locks;
 pub mod oauth;
 pub mod storage;
 pub mod sync;
@@ -59,6 +60,14 @@ pub struct AppState {
     pub ai_max_tokens: u32,
     /// Per-user AI rate counters: user_id -> (count, window_start_secs).
     pub ai_counters: Mutex<HashMap<i64, (u32, u64)>>,
+    /// Edit-session lock table (route D). In-memory, single instance only;
+    /// see the `locks` module docs for the expiry and persistence trade-offs.
+    pub locks: crate::locks::LockTable,
+    /// Per-user SSE senders for `lock_changed` events: user_id -> sender.
+    pub lock_events: Mutex<HashMap<i64, broadcast::Sender<String>>>,
+    /// Lock heartbeat TTL in seconds (NOTER_LOCK_TTL, default 30): a lock
+    /// with no heartbeat for this long is treated as expired (lazy checks).
+    pub lock_ttl_secs: u64,
     /// GitHub OAuth client id (NOTER_GITHUB_CLIENT_ID); None = OAuth disabled.
     pub github_client_id: Option<String>,
     /// GitHub OAuth client secret (NOTER_GITHUB_SECRET).
@@ -97,6 +106,9 @@ impl AppState {
             ai_rate_limit: env_u64("NOTER_AI_RATE_LIMIT", 10) as u32,
             ai_max_tokens: env_u64("NOTER_AI_MAX_TOKENS", 1024) as u32,
             ai_counters: Mutex::new(HashMap::new()),
+            locks: crate::locks::LockTable::default(),
+            lock_events: Mutex::new(HashMap::new()),
+            lock_ttl_secs: env_u64("NOTER_LOCK_TTL", 30),
             github_client_id: std::env::var("NOTER_GITHUB_CLIENT_ID").ok(),
             github_client_secret: std::env::var("NOTER_GITHUB_SECRET").ok(),
             github_redirect_url: std::env::var("NOTER_GITHUB_REDIRECT_URL").ok(),
@@ -179,6 +191,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sync/push", post(sync::push))
         .route("/api/sync/pull", post(sync::pull))
         .route("/api/sync/sse", get(sync::sse))
+        .route("/api/locks/acquire", post(locks::acquire))
+        .route("/api/locks/heartbeat", post(locks::heartbeat))
+        .route("/api/locks/release", post(locks::release))
+        .route("/api/locks/active", get(locks::active))
         .route(
             "/api/ai/chat",
             post(ai::chat).layer(axum::extract::DefaultBodyLimit::max(ai::AI_BODY_LIMIT)),

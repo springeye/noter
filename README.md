@@ -109,6 +109,7 @@ All variables in one place. `Where read` says which binary parses it and when.
 | `NOTER_ADDR` | `127.0.0.1:18080` | server startup (`run()`) | Listen address |
 | `NOTER_MAX_FILE_SIZE` | `5242880` (5 MB) | server startup (`AppState::new`) | Max accepted file size per push entry in bytes; larger files are rejected with `ok:false` + reason |
 | `NOTER_RATE_LIMIT` | `60` | server startup (`AppState::new`) | Max push requests per user per 60s fixed window; excess requests get `429 {error}` |
+| `NOTER_LOCK_TTL` | `30` | server startup (`AppState::new`) | Edit-session lock heartbeat TTL in seconds; a lock with no heartbeat for this long is treated as expired (lazy checks on acquire/heartbeat/release/push/active) |
 | `NOTER_AI_PROVIDER` | unset | server startup (`AppState::new`) | Hosted AI upstream protocol: `openai` (OpenAI-compatible), `anthropic`, or `ollama`. Unset (or missing model) disables `/api/ai/chat` with `501 {error: "hosted ai not configured"}` |
 | `NOTER_AI_BASE_URL` | provider default | server startup (`AppState::new`) | Hosted AI upstream endpoint override (e.g. `https://api.deepseek.com/v1`) |
 | `NOTER_AI_MODEL` | unset | server startup (`AppState::new`) | Model name as known to the upstream provider (required together with `NOTER_AI_PROVIDER`) |
@@ -193,10 +194,24 @@ values are lowercase blake3 hex; `content_base64` is standard base64.
 | `GET /api/auth/me` | Bearer | `200 {id, email}` | `401 {error}` |
 | `GET /api/auth/github` | — | `302` to GitHub authorize page (requires the three `NOTER_GITHUB_*` vars) | `501 {error}` when OAuth is not configured |
 | `GET /api/auth/github/callback?code=...` | — | `302` to `<NOTER_GITHUB_REDIRECT_URL>#token=<jwt>`; frontend reads the token from the URL fragment | `400 {error}` bad GitHub exchange / no usable email; `501 {error}` not configured |
-| `POST /api/sync/push` | Bearer + array of changes `[{path, hash, size, content_base64, deleted}]` | `200 [{path, ok, reason?}]` (`reason` present only when `ok:false`) | `401 {error}`; over rate limit `429 {error}`; server fault `500 {error}` |
+| `POST /api/sync/push` | Bearer + array of changes `[{path, hash, size, content_base64, deleted, session_id?}]` (`session_id` optional: the editing-session id used to claim an edit-session lock) | `200 [{path, ok, reason?}]` (`reason` present only when `ok:false`) | `401 {error}`; over rate limit `429 {error}`; server fault `500 {error}` |
 | `POST /api/sync/pull` | Bearer + `{snapshots: [{path, hash}]}` | `200 {to_pull: [{path, hash, size, content_base64}], to_delete: [path], conflicts: [path]}` | same as above |
-| `GET /api/sync/sse` | Bearer | `200` `text/event-stream`; one `event: changed` is broadcast after each push is persisted (signal-only payload, no replay) | `401 {error}` |
+| `GET /api/sync/sse` | Bearer | `200` `text/event-stream`; one `event: changed` is broadcast after each push is persisted, and one `event: lock_changed` (JSON `{change, path, holder_email}`; `change`: `acquired`/`released`/`expired`) per lock acquire/release/expiry (signal-only payloads, no replay) | `401 {error}` |
 | `POST /api/ai/chat` | Bearer + `{messages: [{role, content}], max_tokens?, temperature?, stream?}` (`role`: `system`/`user`/`assistant`) | `200 {content}` — forwarded via the hosted provider account (`NOTER_AI_*`) | `400 {error}` empty messages or `stream: true`; `401 {error}`; `429 {error}` over `NOTER_AI_RATE_LIMIT`; `501 {error: "hosted ai not configured"}` when `NOTER_AI_PROVIDER`/`NOTER_AI_MODEL` are unset; upstream errors are passed through with the upstream status (wrapped as `upstream ai error: ...`) |
+| `POST /api/locks/acquire` | Bearer + `{path, session_id?}` | `200 {path, holder_email}` (also the renewal path when the caller already holds the lock via the same `session_id`; refreshes the heartbeat) | `400 {error}` invalid path; `409 {error, holder_email}` a live lock is held by another editing session; `401 {error}` |
+| `POST /api/locks/heartbeat` | Bearer + `{path, session_id?}` | `200 {path}` | `400 {error}` invalid path; `409 {error, holder_email?}` no live lock held by this session (expired or foreign lock); `401 {error}` |
+| `POST /api/locks/release` | Bearer + `{path, session_id?}` | `200 {path}` (idempotent when no live lock exists) | `400 {error}` invalid path; `409 {error, holder_email}` a live lock is held by another editing session; `401 {error}` |
+| `GET /api/locks/active` | Bearer | `200 {locks: [{path, session_id, last_heartbeat}]}` — the caller's own live locks (expired ones are pruned on sight) | `401 {error}` |
+
+Edit-session locks (route D phase 1) are held per (vault user, path) with a
+30s heartbeat TTL (`NOTER_LOCK_TTL`). While a lock is live, pushes for that
+path are rejected with reason `locked by <email>` unless the push entry
+carries the holder's `session_id` — the holder's successful push releases the
+lock (writing = giving up the editing right). Lock state is in-memory
+(single-instance deployment) and lost on restart, which is safe: a lost lock
+can always be re-acquired; durable persistence is left for a future iteration.
+Expiry is lazy (no background sweeper): expired locks are pruned whenever a
+competing lock operation touches them.
 
 Behavior details:
 

@@ -52,6 +52,11 @@ pub struct PushEntry {
     pub content_base64: Option<String>,
     #[serde(default)]
     pub deleted: bool,
+    /// Optional editing-session id (route D locks): lets the lock holder's
+    /// push claim its own lock (and thereby release it). Clients that never
+    /// use locks omit it; old wire contracts are unaffected.
+    #[serde(default)]
+    pub session_id: String,
 }
 
 #[derive(Serialize)]
@@ -175,6 +180,16 @@ pub async fn push(
                 continue;
             }
         };
+
+        // Edit-session lock gate: a live lock rejects the entry unless the
+        // push carries the holder's session id; the holder's push releases
+        // its lock (write = give up editing right).
+        if let Some(reason) =
+            crate::locks::push_gate(&state, user.user_id, &path, &entry.session_id).await
+        {
+            results.push(PushResult::reject(path, reason));
+            continue;
+        }
 
         if !entry.deleted && entry.size > state.max_file_size {
             results.push(PushResult::reject(
@@ -509,12 +524,29 @@ pub async fn sse(
             .or_insert_with(|| tokio::sync::broadcast::channel(64).0);
         sender.subscribe()
     };
+    // Lock events ride the same SSE connection under a second event name.
+    let rx_locks = {
+        let mut map = state.lock_events.lock().await;
+        let sender = map
+            .entry(user.user_id)
+            .or_insert_with(|| tokio::sync::broadcast::channel(64).0);
+        sender.subscribe()
+    };
 
-    let stream = BroadcastStream::new(rx).map(|_item| {
+    let changed = BroadcastStream::new(rx).map(|_item| {
         // Lagged receivers just get the next signal; closed means shutdown.
         Ok::<_, std::convert::Infallible>(
             axum::response::sse::Event::default().event("changed").data("1"),
         )
     });
+    let lock_events = BroadcastStream::new(rx_locks).map(|item| match item {
+        Ok(payload) => Ok::<_, std::convert::Infallible>(
+            axum::response::sse::Event::default().event("lock_changed").data(payload),
+        ),
+        // Lagged lock receivers fall back to a bare change signal (harmless:
+        // clients re-check lock state on demand).
+        Err(_) => Ok(axum::response::sse::Event::default().event("changed").data("1")),
+    });
+    let stream = changed.merge(lock_events);
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
 }

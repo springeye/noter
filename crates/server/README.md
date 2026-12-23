@@ -1,7 +1,8 @@
 # crates/server
 
 noter server crate: accounts (argon2 + JWT), file sync API (push/pull/SSE),
-disk content store + PostgreSQL metadata index, GitHub OAuth, and the hosted
+edit-session locks (acquire/heartbeat/release, SSE `lock_changed`), disk
+content store + PostgreSQL metadata index, GitHub OAuth, and the hosted
 AI proxy. Full documentation (setup, environment variables, API wire
 contract, deployment) lives in the root [README](../../README.md) under
 "Server (crates/server)".
