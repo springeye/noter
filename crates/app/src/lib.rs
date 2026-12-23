@@ -53,6 +53,16 @@ fn hover_out() -> Anim {
     Curve::tween(0.18, Easing::EASE_OUT).into()
 }
 
+/// Shared hover fill for row-like controls (tree rows, note cards, outline
+/// rows, todo rows, group rows): a faint wash of the accent so hover and the
+/// 14% accent selection read as one hue family instead of hover being grey
+/// and selected being accent. Works on both built-in themes — the accent
+/// already passes the theme's contrast validation, and hover only changes
+/// the row fill, never the text color, so WCAG text contrast is unchanged.
+fn row_hover(tk: TokenTable) -> Color {
+    tk.accent.alpha(0.07)
+}
+
 /// Presence enter curve (panel/menu appearance).
 fn enter_in() -> Anim {
     Curve::tween(0.18, Easing::EASE_OUT).into()
@@ -439,6 +449,8 @@ enum ListSort {
 /// note list card, `TrashItem` a soft-deleted path.
 #[derive(Clone, PartialEq, Eq)]
 enum Ctx {
+    /// The "All notes" virtual root (scope above every notebook).
+    Root,
     Dir(String),
     /// Pending empty directory (no backing notes yet).
     GhostDir(String),
@@ -3556,7 +3568,7 @@ fn settings_opt_row(
                 .color(if active { tk.accent } else { tk.text_secondary })
                 .px(8.0).py(3.0).radius(radius::SM)
                 .fill(if active { tk.control_track } else { Color::TRANSPARENT })
-                .hover(tk.muted)
+                .hover(row_hover(tk))
                 .hover_motion(hover_in(), hover_out())
                 .on_press(move |st: &mut State| st.set_settings(|g| pick(g, i))),
         );
@@ -3638,7 +3650,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
                     .color(if g.theme_pack.is_none() { tk.accent } else { tk.text_secondary })
                     .px(8.0).py(3.0).radius(radius::SM)
                     .fill(if g.theme_pack.is_none() { tk.control_track } else { Color::TRANSPARENT })
-                    .hover(tk.muted)
+                    .hover(row_hover(tk))
                     .hover_motion(hover_in(), hover_out())
                     .on_press(|st: &mut State| st.set_settings(|g| g.theme_pack = None)))
                 .children(s.theme_packs.iter().enumerate().map(|(i, pack)| {
@@ -3653,7 +3665,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
                             else { tk.text_secondary })
                         .px(8.0).py(3.0).radius(radius::SM)
                         .fill(if active { tk.control_track } else { Color::TRANSPARENT })
-                        .hover(tk.muted)
+                        .hover(row_hover(tk))
                         .hover_motion(hover_in(), hover_out())
                         .on_press(move |st: &mut State| {
                             let name = name.clone();
@@ -3933,7 +3945,7 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
             // takes no press (no accidental toggles while selecting text).
             let mut task_row = row().key(format!("task-{path}-{line}")).w_full()
                 .px(16.0).py(10.0).gap(8.0)
-                .hover(tk.muted)
+                .hover(row_hover(tk))
                 .hover_motion(hover_in(), hover_out())
                 .border_sides(if ri == last_row { [0.0; 4] } else { [0.0, 0.0, 1.0, 0.0] },
                     tk.border)
@@ -4073,7 +4085,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         .child(text("+").key("tree-add-notebook")
             .font(TextStyle::new(14.0, 600.0)).color(tk.text_secondary)
             .px(8.0).radius(radius::SM)
-            .hover(tk.muted).hover_motion(hover_in(), hover_out())
+            .hover(row_hover(tk)).hover_motion(hover_in(), hover_out())
             .on_press(|st: &mut State| st.begin_new_dir(String::new()))));
     for item in &s.tree {
         let scope = s.list_dir.as_deref();
@@ -4135,7 +4147,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         let mut row = row().key(format!("tree-{}", item.key)).w_full().h(30.0)
             .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
             .radius(6.0)
-            .hover(tk.muted)
+            .hover(row_hover(tk))
             .hover_motion(hover_in(), hover_out())
             .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| {
@@ -4161,12 +4173,16 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         // cursor; wasm keeps the centered modal fallback.
         let ctx_key = item.key.clone();
         row = row.on_secondary_press(move |st: &mut State, p: PointerPress, tx: &mut Tx| {
-            if is_all || is_trash {
-                // No menu on the root and trash nodes.
+            if is_trash {
+                // No menu on the trash node.
                 return;
             }
             st.dir_del_arm = false;
-            let target = if is_ghost {
+            // The "All notes" root only offers creating a new (root-level)
+            // notebook; directory rows carry the full menu.
+            let target = if is_all {
+                Ctx::Root
+            } else if is_ghost {
                 Ctx::GhostDir(ctx_key.clone())
             } else {
                 Ctx::Dir(ctx_key.clone())
@@ -4294,7 +4310,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                 .color(if active { tk.accent } else { tk.text_secondary })
                 .px(8.0).py(3.0).radius(radius::SM)
                 .fill(if active { tk.control_track } else { Color::TRANSPARENT })
-                .hover(tk.muted)
+                .hover(row_hover(tk))
                 .hover_motion(hover_in(), hover_out())
                 .on_press(move |st: &mut State| {
                     if st.list_sort == sort {
@@ -4327,7 +4343,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         let ctx_path = p.clone();
         let mut card = col().key(format!("card-{i}-{p}")).w_full().gap(3.0)
             .px(10.0).py(8.0).radius(radius::SM)
-            .hover(tk.muted)
+            .hover(row_hover(tk))
             .hover_motion(hover_in(), hover_out())
             .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| {
@@ -4413,7 +4429,7 @@ fn outline_rail(s: &State, tk: TokenTable, allow_open: bool) -> El {
         let selected = s.outline_sel == Some(i);
         let mut r = row().key(format!("outline-{i}")).w_full()
             .pl(4.0 + (*lvl as f32 - 1.0) * 12.0).pr(4.0).py(3.0)
-            .radius(radius::SM).hover(tk.muted)
+            .radius(radius::SM).hover(row_hover(tk))
             .hover_motion(hover_in(), hover_out())
             .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| st.outline_sel = Some(i))
@@ -4454,6 +4470,9 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
     let t = s.t();
     let mut menu = PopupMenu::new();
     match target {
+        Ctx::Root => {
+            menu = menu.item(PopupItem::new("ctx-newdir", t.new_dir_title));
+        }
         Ctx::Dir(_) => {
             menu = menu
                 .item(PopupItem::new("ctx-new", t.ctx_new_note_here))
@@ -4489,6 +4508,7 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
 fn run_ctx_pick(st: &mut State, target: Ctx, picked: Option<&str>, tx: &mut Tx, at: (f32, f32)) {
     let Some(id) = picked else { return };
     match (&target, id) {
+        (Ctx::Root, "ctx-newdir") => st.begin_new_dir(String::new()),
         (Ctx::Dir(d), "ctx-new") => st.create_note_in(Some(d.clone())),
         (Ctx::Dir(d), "ctx-newdir") => st.begin_new_dir(d.clone()),
         (Ctx::Dir(d), "ctx-rename") => st.begin_rename_dir(d.clone()),
@@ -4548,6 +4568,13 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
         .transition_motion(enter_in(), exit_out())
         .modal(false, |st: &mut State| st.ctx = None);
     match &target {
+        Ctx::Root => {
+            menu = menu.child(text(t.list_all_notes).key("ctx-target")
+                    .font(type_::SECTION).color(tk.text_secondary).px(8.0).py(3.0))
+                .child(ctx_item(String::from(t.new_dir_title), "ctx-newdir", tk, {
+                    move |st: &mut State| st.begin_new_dir(String::new())
+                }));
+        }
         Ctx::Dir(d) => {
             menu = menu
                 .child(text(format!("{d}/")).key("ctx-target").font(type_::SECTION)
