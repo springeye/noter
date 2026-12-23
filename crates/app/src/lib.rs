@@ -17,6 +17,8 @@
 mod ai;
 #[cfg(desktop)]
 mod plugins;
+#[cfg(desktop)]
+mod secure_store;
 mod theme;
 mod wysiwyg;
 
@@ -618,7 +620,20 @@ fn run_sync(h: &SyncHandles) {
                 ui.conflict_paths = conflict_paths;
             }
             Err(e) => {
-                ui.error = Some(e);
+                // A 401 means the (possibly keyring-restored) token was
+                // rejected: drop the stored session and return to the
+                // logged-out state instead of looping on a dead token.
+                if e.contains("api error 401") {
+                    crate::secure_store::clear_sync();
+                    if let Ok(mut core) = h.core.lock() {
+                        if let Ok(fresh) = SyncClient::new(&core.base_url) {
+                            core.client = fresh;
+                        }
+                    }
+                    *ui = SyncUi::default();
+                } else {
+                    ui.error = Some(e);
+                }
             }
         }
     }
@@ -714,8 +729,11 @@ struct Settings {
     ai_provider: u8,
     ai_base_url: String,
     ai_model: String,
-    /// API key. Stored in the local settings file for now (plaintext);
-    /// keyring integration is deliberately deferred.
+    /// API key. The store of record on desktop is the OS keyring; this
+    /// field only mirrors it in memory for the AI panel, and
+    /// `skip_serializing` keeps it out of the settings JSON. wasm keeps
+    /// the in-memory demo value.
+    #[cfg_attr(desktop, serde(skip_serializing))]
     ai_key: String,
 }
 
@@ -751,10 +769,24 @@ fn settings_path() -> std::path::PathBuf {
 /// file, malformed json, bad field values).
 #[cfg(desktop)]
 fn load_settings() -> Settings {
-    std::fs::read(settings_path())
+    let mut s: Settings = std::fs::read(settings_path())
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Legacy plaintext key still present in the settings JSON: move it into
+    // the OS keyring and rewrite the file without it (skip_serializing
+    // drops the field on the next save).
+    if !s.ai_key.is_empty() {
+        crate::secure_store::save_ai_key(&s.ai_key);
+        s.ai_key.clear();
+        save_settings(&s);
+    }
+    // Seed the in-memory mirror from the keyring (empty when the keyring
+    // is unavailable: the key then lives in memory only).
+    if s.ai_key.is_empty() {
+        s.ai_key = crate::secure_store::load_ai_key().unwrap_or_default();
+    }
+    s
 }
 
 /// Best-effort persist; a failed write never blocks the UI.
@@ -828,6 +860,7 @@ fn init_desktop() -> Option<State> {
     if let Ok(mut core) = save.lock() {
         core.debounce = Duration::from_millis(settings.autosave_ms);
     }
+    let mut restored_base: Option<String> = None;
     // Plugin registry: scan <home>/plugins/*/plugin.json and instantiate
     // each entry wasm in the wasmtime host (demo plugin is seeded on
     // first run). Shared with the sync hook.
@@ -843,6 +876,23 @@ fn init_desktop() -> Option<State> {
         plugins: Arc::clone(&plugins),
     });
     spawn_sse_watcher(&handles);
+
+    // Restore a previous sync session from the OS keyring, if one was
+    // stored. Token validity is not probed here: the first API call made
+    // with the restored token settles it, and a 401 clears the session
+    // and returns to the logged-out state (see run_sync). Keyring
+    // failures degrade to the plain logged-out start.
+    if let Some(creds) = crate::secure_store::load_sync() {
+        if let (Ok(mut core), Ok(client)) = (save.lock(), SyncClient::new(&creds.base_url)) {
+            client.set_token(&creds.token);
+            core.client = client;
+            core.base_url = String::from(&creds.base_url);
+        }
+        if let Ok(mut ui) = handles.ui.lock() {
+            ui.email = Some(creds.email);
+        }
+        restored_base = Some(creds.base_url);
+    }
 
     Some(State {
         ai: crate::ai::AiPanel::default(),
@@ -863,7 +913,7 @@ fn init_desktop() -> Option<State> {
         save: Some(save),
         sync: Some(handles),
         sync_panel: false,
-        sync_server: TextEdit::new(DEFAULT_SERVER),
+        sync_server: TextEdit::new(restored_base.unwrap_or_else(|| String::from(DEFAULT_SERVER))),
         sync_email: TextEdit::new(String::new()),
         sync_pass: TextEdit::new(String::new()),
         settings_open: false,
@@ -1240,7 +1290,12 @@ impl State {
         self.settings.ai_model = self.ai_model_edit.text.trim().to_string();
         let key = self.ai_key_edit.text.clone();
         if !key.is_empty() {
-            self.settings.ai_key = key;
+            // The keyring is the store of record on desktop; the settings
+            // field only mirrors the key in memory (never written to
+            // JSON). On wasm there is no keyring: memory only.
+            self.settings.ai_key = String::from(&key);
+            #[cfg(desktop)]
+            crate::secure_store::save_ai_key(&key);
             // Never echo the key back into the input.
             self.ai_key_edit = TextEdit::new(String::new());
         }
@@ -1283,7 +1338,8 @@ impl State {
     /// Login on a background thread: build a fresh client for the given
     /// server, POST /api/auth/login, and on success store the client (its
     /// clones share the token) in the core, then run a first sync round.
-    /// Credentials stay in memory only; nothing is persisted.
+    /// On success the session (email + base URL + token) is stored in
+    /// the OS keyring; a keyring failure keeps it in memory only.
     #[cfg(desktop)]
     fn desktop_login(&mut self) {
         let Some(h) = self.sync.clone() else { return };
@@ -1315,14 +1371,24 @@ impl State {
             if let Err(e) = h.rt.block_on(client.login(&email, &pass)) {
                 return fail(format!("Login failed: {e}"));
             }
+            // Capture the token before the client moves into the core.
+            // Some() is guaranteed after a successful login.
+            let token = client.token().unwrap_or_default();
             {
                 let mut core = match h.core.lock() {
                     Ok(c) => c,
                     Err(_) => return,
                 };
                 core.client = client;
-                core.base_url = server;
+                core.base_url = String::from(&server);
             }
+            // Best-effort persist (email + base URL + token); a keyring
+            // failure keeps the session in memory only.
+            crate::secure_store::save_sync(&crate::secure_store::SyncCreds {
+                email: String::from(&email),
+                base_url: String::from(&server),
+                token,
+            });
             if let Ok(mut ui) = h.ui.lock() {
                 ui.email = Some(email);
                 ui.login_error = None;
@@ -1337,6 +1403,8 @@ impl State {
     /// connect attempt then no-ops) and clear the shared UI state.
     #[cfg(desktop)]
     fn desktop_logout(&mut self) {
+        // Forget the stored session (best-effort).
+        crate::secure_store::clear_sync();
         let Some(h) = self.sync.clone() else { return };
         if let Ok(mut core) = h.core.lock() {
             // SyncClient::new only fails on a bad reqwest builder config,
@@ -1965,7 +2033,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
                 .font(type_::LABEL).color(tk.accent).px(10.0).py(4.0)
                 .radius(radius::SM).fill(tk.control_track)
                 .on_press(|st: &mut State| st.save_ai_settings()))
-            .child(settings_note("Leave the key empty to keep it; no plaintext echo. This milestone is form + persistence only, no calls are made. The key is currently stored in plaintext in the local settings file; keyring integration is deferred.", tk)),
+            .child(settings_note("Leave the key empty to keep it; no plaintext echo. This milestone is form + persistence only, no calls are made. The key is stored in the OS keyring on desktop (in memory on wasm).", tk)),
     ], tk));
 
     // 6. Plugins: discovered registry (desktop, wasmtime host); placeholder on wasm.

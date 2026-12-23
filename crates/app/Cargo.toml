@@ -36,6 +36,15 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # network.fetch host proxy: real HTTP forwarding for plugins (desktop only)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# OS keyring credential storage (sync session + AI API key; desktop only).
+# No default features: platform stores are opt-in in keyring 3.x. Windows
+# uses the Credential Manager, macOS the Keychain, Linux the Secret Service.
+keyring = { version = "3", default-features = false, features = [
+    "windows-native",
+    "apple-native",
+    "sync-secret-service",
+    "crypto-rust",
+] }
 base64 = { workspace = true }
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dev-dependencies]
