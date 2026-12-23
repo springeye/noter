@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 rune = { workspace = true }
+rune-kit = { path = "../../.verify/rune/crates/rune-kit" }
 noter-markdown = { path = "../markdown" }
 
 # Desktop-only: local-disk persistence + real sync chain + AI + plugin stack.

@@ -20,6 +20,7 @@ mod plugins;
 #[cfg(desktop)]
 mod secure_store;
 mod i18n;
+mod icons;
 mod theme;
 mod wysiwyg;
 
@@ -29,11 +30,14 @@ use rune::tok::{radius, type_, TextStyle};
 // Native pop-up menus are a macOS/Windows shell capability; wasm keeps the
 // centered modal fallback, so the menu types are desktop-only imports.
 #[cfg(desktop)]
-use rune::{PopupItem, PopupMenu};
+#[cfg(desktop)]
+use rune::{PopupItem, PopupMenu, PopupMenuStyle};
 use rune::{
-    Anim, AppSpec, Color, Curve, Cx, Easing, El, Key, KeyEvent, PointerPress,
-    ScrollSpec, TextEdit, Transition, Tx, col, el, row, text, text_input,
+    Anim, AppSpec, Color, Curve, Cx, Easing, El, IconSource, Key, KeyEvent,
+    PointerPress, ScrollSpec, TextEdit, Transition, Tx, col, el, row, text, text_input,
 };
+#[cfg(desktop)]
+use rune::LoopSpec;
 use crate::theme::TokenTable;
 
 // ---------------------------------------------------------------------------
@@ -616,6 +620,11 @@ struct State {
     mkdir: Option<(String, TextEdit)>,
     /// Right-press "delete directory" two-step confirm armed?
     dir_del_arm: bool,
+    /// Resolved dark-appearance flag, refreshed each frame from the same
+    /// theme resolution the view uses. Drives native pop-up menu styling
+    /// (menu requests can fire from event handlers where no `tk` is at hand).
+    /// A `Cell` because the view builder only holds `&State`.
+    dark: std::cell::Cell<bool>,
     /// Outline rail visible? (collapsible)
     outline_open: bool,
     /// Outline row the user last clicked (highlight only; see the outline
@@ -1657,6 +1666,7 @@ fn init_desktop() -> Option<State> {
         pending_dirs: settings.pending_dirs.clone(),
         mkdir: None,
         dir_del_arm: false,
+        dark: std::cell::Cell::new(false),
         filter: TaskFilter::All,
         trash_open: false,
         trash_items: Vec::new(),
@@ -1742,6 +1752,7 @@ impl State {
             pending_dirs: Vec::new(),
             mkdir: None,
             dir_del_arm: false,
+            dark: std::cell::Cell::new(false),
             filter: TaskFilter::All,
             trash_open: false,
             trash_items: Vec::new(),
@@ -3294,6 +3305,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         2 => true,
         _ => cx.system_dark(),
     };
+    // Menu requests can fire from event handlers that hold no tokens, so the
+    // resolved appearance is mirrored onto the state for them (Cell: the view
+    // only holds `&State`).
+    s.dark.set(dark);
     // Accent resolution: the settings-page 主色调 preset (None = built-in
     // accent); the preset wins over theme packs, each base resolves its own
     // light/dark variant hex. Unknown persisted ids fall back to None.
@@ -3317,7 +3332,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(settings_pane(s, tk, dark)))
         } else if s.todo_view {
             // Todo aggregate view fills the main area (sidebar tree kept).
-            Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, tk)))
+            Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, tk, dark)))
         } else {
             // Window-width driven collapse priority (small windows): the
             // outline folds first, then the preview pane hides, then the note
@@ -3419,42 +3434,48 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
 /// Right end of the top bar: live sync status on desktop, static marker on
 /// wasm. Design mockup's `.sync-status` capsule: a colored dot + label on the
 /// muted surface. Desktop chip actions: open the panel / retry / manual sync
-/// / refresh. Rune cannot animate the syncing dot (`pulse`): it stays solid.
+/// / refresh. The syncing dot pulses through rune-motion's opacity loop
+/// (`LoopSpec::opacity`); Reduce Motion holds it at the calm full opacity.
 #[cfg(desktop)]
 fn sync_area(s: &State, tk: TokenTable) -> El {
     let t = s.t();
-    let chip = |label: String, dot: Color, act: SyncPress| {
+    let chip = |label: String, dot: Color, pulsing: bool, act: SyncPress| {
+        let mut dot_el = el().key("sync-dot").w(8.0).h(8.0).radius(4.0).fill(dot);
+        if pulsing {
+            dot_el = dot_el.looping(LoopSpec::opacity(1.6, 0.0, 1.0, 0.35));
+        }
         row().key("sync").center_y().gap(6.0)
             .px(12.0).py(5.0).radius(radius::MD)
             .fill(tk.muted).border(1.0, tk.border)
             .hover_border(tk.text_secondary)
             .hover_motion(hover_in(), hover_out())
             .on_press(move |st: &mut State| st.sync_press(act))
-            .child(el().key("sync-dot").w(8.0).h(8.0).radius(4.0).fill(dot))
+            .child(dot_el)
             .child(text(label).font(type_::LABEL).color(tk.text_secondary).truncate())
     };
     let Some(ui) = s.sync_ui_snapshot() else {
-        return chip(t.local_library.to_string(), tk.text_secondary, SyncPress::TogglePanel);
+        return chip(t.local_library.to_string(), tk.text_secondary, false, SyncPress::TogglePanel);
     };
     if ui.syncing {
-        chip(String::from(t.syncing), tk.accent, SyncPress::TogglePanel)
+        chip(String::from(t.syncing), tk.accent, true, SyncPress::TogglePanel)
     } else if ui.error.is_some() {
-        chip(String::from(t.sync_failed_retry), tk.danger, SyncPress::Retry)
+        chip(String::from(t.sync_failed_retry), tk.danger, false, SyncPress::Retry)
     } else if ui.sse_live {
         // Live remote-change sync connected (design's "SSE live" state);
         // press for a manual round.
-        chip(String::from(t.sse_live), tk.sync_ok, SyncPress::SyncNow)
+        chip(String::from(t.sse_live), tk.sync_ok, false, SyncPress::SyncNow)
     } else if let (Some(rep), Some(at)) = (&ui.report, ui.at_unix) {
         let removed = rep.deleted_local + rep.deleted_remote;
         chip(
             t.sync_report(rep.pushed, rep.pulled, removed, rep.conflicts, &fmt_clock(at)),
             tk.sync_ok,
+            false,
             SyncPress::Refresh,
         )
     } else if let Some(email) = &ui.email {
-        chip(t.click_to_sync(email), tk.sync_ok, SyncPress::SyncNow)
+        chip(t.click_to_sync(email), tk.sync_ok, false, SyncPress::SyncNow)
     } else {
-        chip(String::from(t.sync_chip), tk.accent, SyncPress::TogglePanel)
+        chip(String::from(t.sync_chip), tk.accent, false, SyncPress::TogglePanel)
     }
 }
 
@@ -3990,7 +4011,8 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
 /// Aggregated todo view (mockup todos.html): page header + segmented filter
 /// group + per-file group cards with muted headers, hover rows and striken
 /// done items, each row carrying its source line number.
-fn todo_pane(s: &State, tk: TokenTable) -> El {
+#[allow(clippy::too_many_arguments)]
+fn todo_pane(s: &State, tk: TokenTable, dark: bool) -> El {
     let t = s.t();
     let count_done = |notes: &[NoteDoc]| {
         notes.iter().map(|n| extract_tasks(&n.text.text)).flatten()
@@ -4058,10 +4080,9 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
         let last_row = visible.len().saturating_sub(1);
         for (ri, task) in visible.iter().enumerate() {
             let line = task.line;
-            let mark = if task.checked { "☑ " } else { "☐ " };
             let task_path = path.clone();
             let row_text = task.text.clone();
-            // Only the checkbox glyph toggles the task; the rest of the row
+            // Only the checkbox toggles the task; the rest of the row
             // takes no press (no accidental toggles while selecting text).
             let mut task_row = row().key(format!("task-{path}-{line}")).w_full()
                 .px(16.0).py(10.0).gap(8.0)
@@ -4069,10 +4090,28 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
                 .hover_motion(hover_in(), hover_out())
                 .border_sides(if ri == last_row { [0.0; 4] } else { [0.0, 0.0, 1.0, 0.0] },
                     tk.border)
-                .child(el().key(format!("task-mark-{path}-{line}"))
-                    .on_press(move |st: &mut State| st.toggle_task(task_path.clone(), line))
-                    .child(text(mark).font(type_::BODY)
-                        .color(if task.checked { tk.sync_ok } else { tk.accent })))
+                .child({
+                    // Real checkbox widget (rune-kit-core), tinted to the
+                    // noter palette: checked = accent fill, mark = on_accent;
+                    // unchecked = card fill with the token border. Toggling
+                    // rewrites `- [ ]` <-> `- [x]` in the Markdown source
+                    // through the same programmatic-edit path as Ctrl+L
+                    // (autosave/snapshot hooks included).
+                    let mut k = rune_kit::Kit::neutral(dark);
+                    k.metrics.checkbox = Some(rune_kit::CheckboxColors {
+                        fill: tk.accent,
+                        border: tk.accent,
+                        mark: tk.on_accent,
+                        unchecked_fill: Some(tk.card),
+                        unchecked_border: Some(tk.border),
+                        size: 15.0,
+                        radius: 3.0,
+                        border_width: 1.0,
+                    });
+                    rune_kit::Checkbox::new(task.checked)
+                        .on_toggle(move |st: &mut State| st.toggle_task(task_path.clone(), line))
+                        .build(&k)
+                })
                 .child(text(row_text.clone()).key(format!("task-text-{path}-{line}"))
                     .font(type_::BODY)
                     .color(if task.checked { tk.text_secondary } else { tk.text })
@@ -4141,17 +4180,22 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     // `Tx::popup_menu` anchored to this element's `new-note-btn` key; wasm
     // keeps the centered modal fallback, since popup menus are a
     // macOS/Windows shell capability — see `popup_menu_supported()`).
+    #[cfg(desktop)]
+    let dark_now = s.dark.get();
     let new_btn = row().key("new-note-btn").w_full().h(40.0).px(12.0).gap(6.0)
         .center_y().radius(radius::MD).fill(tk.accent).hover(tk.accent)
         .hover_brightness(1.08).hover_motion(hover_in(), hover_out())
         .press_scale(0.97).press_motion(hover_in(), hover_out())
-        .on_press(|st: &mut State, tx: &mut Tx| {
+        .on_press(move |st: &mut State, tx: &mut Tx| {
             #[cfg(desktop)]
             {
                 let t = st.t();
-                let menu = PopupMenu::new()
-                    .item(PopupItem::new("new-note", t.new_note))
-                    .item(PopupItem::new("new-root-dir", t.new_note_root_dir));
+                let menu = crate::theme_styled(
+                    PopupMenu::new()
+                        .item(PopupItem::new("new-note", t.new_note))
+                        .item(PopupItem::new("new-root-dir", t.new_note_root_dir)),
+                    dark_now,
+                );
                 tx.popup_menu(menu, "new-note-btn", |st: &mut State, picked, _| {
                     match picked {
                         Some("new-note") => st.create_note_in(st.current_dir()),
@@ -4274,12 +4318,19 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         // node toggles its scope.
         let toggle_key = row_key.clone();
         let select_key = row_key.clone();
+        // Pending empty directories draw a dashed token border instead of a
+        // solid one, the standard "placeholder" affordance (real directories
+        // keep the plain hover-only row).
         let mut row = row().key(format!("tree-{}", item.key)).w_full().h(30.0)
             .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
             .radius(6.0)
             .hover(row_hover(tk))
             .hover_motion(hover_in(), hover_out())
-            .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
+            .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT });
+        if is_ghost {
+            row = row.border(1.0, tk.border).border_dash(3.0, 3.0);
+        }
+        let mut row = row
             .on_press(move |st: &mut State| {
                 if is_all {
                     st.list_dir = None;
@@ -4635,7 +4686,27 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
             menu = menu.item(PopupItem::new("ctx-restore", t.restore));
         }
     }
-    menu
+    crate::theme_styled(menu, s.dark.get())
+}
+
+/// Popup-menu style wired to the app's theme tokens, so a rune presenter that
+/// honors `PopupMenuStyle` (the web renderer) draws the menu on the app
+/// palette instead of its built-in light default. Desktop native menus
+/// (macOS NSMenu / Windows TrackPopupMenuEx) ignore it and follow the
+/// window's dark scheme (rune-shell/src/popup_menu/{macos,win32}.rs), and
+/// noter's wasm fallback is the themed modal card — so this is a no-op for
+/// both current presenters, kept so future styled presenters inherit the
+/// palette. Field mapping: background=muted surface, text=text,
+/// muted=text_secondary, separator/border=border, highlight=row hover accent.
+#[cfg(desktop)]
+fn theme_styled(menu: PopupMenu, dark: bool) -> PopupMenu {
+    let tk = crate::theme::builtin_tokens(dark);
+    menu.style(PopupMenuStyle::new()
+        .background(tk.card)
+        .text(tk.text)
+        .muted(tk.text_secondary)
+        .separator(tk.border)
+        .highlight(tk.accent.alpha(0.07)))
 }
 
 /// Dispatch a picked context-menu item. `at` is the anchor point, kept so the
@@ -5026,18 +5097,25 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
 // Editor Markdown toolbar
 // ---------------------------------------------------------------------------
 
-/// One glyph button in the editor Markdown toolbar: a 28 px square that
-/// wraps/inserts Markdown syntax at the editor's primary caret. Tooltips come
-/// from i18n (glyphs need no translation); hover/press follow the shared
+/// One toolbar button: a 28 px square icon button that wraps/inserts
+/// Markdown syntax at the editor's primary caret. The icon is a rune
+/// `IconSource` (a kit glyph or a restricted-SVG `OwnedIcon` from
+/// `crate::icons`), tinted with the element colour; ASCII-text buttons
+/// ("H1"/"H2") pass `None` and fall back to a text glyph. Tooltips come
+/// from i18n (icons need no translation); hover/press follow the shared
 /// control conventions.
 fn toolbar_button(
     key: &'static str,
+    icon_src: Option<IconSource>,
     glyph: &'static str,
     tip: &'static str,
-    glyph_size: f32,
     tk: TokenTable,
     act: impl Fn(&mut State) + 'static,
 ) -> El {
+    let inner = match icon_src {
+        Some(src) => el::icon(src, 15.0),
+        None => text(glyph).font(TextStyle::new(10.5, 600.0)),
+    };
     row().key(key).w(28.0).h(28.0).center_y().justify_center()
         .radius(radius::SM)
         .hover(tk.control_track)
@@ -5045,7 +5123,7 @@ fn toolbar_button(
         .press_scale(0.94).press_motion(hover_in(), hover_out())
         .help(tip)
         .on_press(move |st: &mut State| act(st))
-        .child(text(glyph).font(TextStyle::new(glyph_size, 600.0)).color(tk.text_secondary))
+        .child(inner.color(tk.text_secondary))
 }
 
 /// The Markdown toolbar band between the editor head and the body (replaces
@@ -5059,41 +5137,41 @@ fn editor_toolbar(s: &State, tk: TokenTable) -> El {
     let t = s.t();
     row().key("editor-toolbar").w_full().h(40.0).px(16.0).gap(4.0).center_y()
         .fill(tk.card)
-        .child(toolbar_button("tb-h1", "H1", t.tb_heading1, 10.5, tk,
+        .child(toolbar_button("tb-h1", None, "H1", t.tb_heading1, tk,
             |st| toggle_heading(st.editor_lens(), 1)))
-        .child(toolbar_button("tb-h2", "H2", t.tb_heading2, 10.5, tk,
+        .child(toolbar_button("tb-h2", None, "H2", t.tb_heading2, tk,
             |st| toggle_heading(st.editor_lens(), 2)))
-        .child(toolbar_button("tb-bold", "B", t.tb_bold, 12.5, tk, |st| {
+        .child(toolbar_button("tb-bold", Some(icons::bold::get()), "", t.tb_bold, tk, |st| {
             let ph = st.t().tb_text;
             toggle_wrap_marker(st.editor_lens(), "**", ph);
         }))
-        .child(toolbar_button("tb-italic", "I", t.tb_italic, 12.5, tk, |st| {
+        .child(toolbar_button("tb-italic", Some(icons::italic::get()), "", t.tb_italic, tk, |st| {
             let ph = st.t().tb_text;
             toggle_wrap_marker(st.editor_lens(), "*", ph);
         }))
-        .child(toolbar_button("tb-strike", "S", t.tb_strike, 12.5, tk, |st| {
+        .child(toolbar_button("tb-strike", Some(icons::strike::get()), "", t.tb_strike, tk, |st| {
             let ph = st.t().tb_text;
             toggle_wrap_marker(st.editor_lens(), "~~", ph);
         }))
-        .child(toolbar_button("tb-code", "`", t.tb_code, 12.5, tk, |st| {
+        .child(toolbar_button("tb-code", Some(icons::code::get()), "", t.tb_code, tk, |st| {
             let ph = st.t().tb_text;
             toggle_wrap_marker(st.editor_lens(), "`", ph);
         }))
-        .child(toolbar_button("tb-code-block", "```", t.tb_code_block, 9.5, tk,
+        .child(toolbar_button("tb-code-block", Some(icons::code_block::get()), "", t.tb_code_block, tk,
             |st| insert_code_block(st.editor_lens())))
-        .child(toolbar_button("tb-quote", ">", t.tb_quote, 12.5, tk,
+        .child(toolbar_button("tb-quote", Some(icons::quote::get()), "", t.tb_quote, tk,
             |st| toggle_line_prefix(st.editor_lens(), "> ")))
-        .child(toolbar_button("tb-bullet", "•", t.tb_bullet, 13.0, tk,
+        .child(toolbar_button("tb-bullet", Some(icons::bullet::get()), "", t.tb_bullet, tk,
             |st| toggle_line_prefix(st.editor_lens(), "- ")))
-        .child(toolbar_button("tb-numbered", "1.", t.tb_numbered, 10.5, tk,
+        .child(toolbar_button("tb-numbered", Some(icons::ordered::get()), "", t.tb_numbered, tk,
             |st| toggle_line_prefix(st.editor_lens(), "1. ")))
-        .child(toolbar_button("tb-task", "[ ]", t.tb_task, 9.5, tk,
+        .child(toolbar_button("tb-task", Some(icons::task::get()), "", t.tb_task, tk,
             |st| toggle_line_prefix(st.editor_lens(), "- [ ] ")))
-        .child(toolbar_button("tb-link", "@", t.tb_link, 12.5, tk, |st| {
+        .child(toolbar_button("tb-link", Some(icons::link::get()), "", t.tb_link, tk, |st| {
             let ph = st.t().tb_text;
             insert_link(st.editor_lens(), ph);
         }))
-        .child(toolbar_button("tb-table", "⊞", t.tb_table, 12.5, tk,
+        .child(toolbar_button("tb-table", Some(icons::table::get()), "", t.tb_table, tk,
             |st| insert_table(st.editor_lens())))
 }
 
