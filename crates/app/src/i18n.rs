@@ -273,6 +273,7 @@ pub struct Tr {
     pub tb_numbered: &'static str,
     pub tb_task: &'static str,
     pub tb_link: &'static str,
+    pub tb_hr: &'static str,
     pub tb_table: &'static str,
     /// Placeholder word inserted for empty selections (bold/italic/link...).
     pub tb_text: &'static str,
@@ -534,6 +535,7 @@ pub const EN: Tr = Tr {
     tb_numbered: "Toggle numbered list (1. )",
     tb_task: "Toggle task item (- [ ] )",
     tb_link: "Insert link ([text](url))",
+    tb_hr: "Insert horizontal rule (---)",
     tb_table: "Insert table",
     tb_text: "text",
 };
@@ -731,6 +733,7 @@ pub const ZH: Tr = Tr {
     tb_numbered: "切换有序列表（1. ）",
     tb_task: "切换任务项（- [ ] ）",
     tb_link: "插入链接（[文字](url)）",
+    tb_hr: "插入分隔线（---）",
     tb_table: "插入表格",
     tb_text: "文字",
 };

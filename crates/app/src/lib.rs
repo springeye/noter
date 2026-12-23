@@ -34,7 +34,7 @@ use rune::tok::{radius, type_, TextStyle};
 use rune::{PopupItem, PopupMenu, PopupMenuStyle};
 use rune::{
     Anim, AppSpec, Color, Curve, Cx, Drag, Easing, El, IconSource, Key, KeyEvent,
-    Phase, PointerPress, ScrollSpec, TextEdit, Transition, Tx, col, el, row, text, text_input,
+    Phase, PointerPress, ScrollSpec, Span, TextEdit, Transition, Tx, col, el, row, text, text_input,
 };
 #[cfg(desktop)]
 use rune::LoopSpec;
@@ -3520,10 +3520,55 @@ fn inline_text(inlines: &[Inline]) -> String {
     out
 }
 
+/// Flatten `Inline` segments to a display string plus per-range style spans
+/// (EdgeEver `editor-code-mermaid.css`: inline `code` gets a mono family and
+/// a muted tint; bold/italic/strikethrough keep their Markdown-marker text
+/// but gain the matching glyph weight/decoration). Offsets are byte ranges
+/// into the returned string, which `El::spans` paints over the static text.
+fn inline_text_and_spans(inlines: &[Inline], tk: TokenTable) -> (String, Vec<Span>) {
+    let mut out = String::new();
+    let mut spans = Vec::new();
+    fn walk(out: &mut String, spans: &mut Vec<Span>, tk: &TokenTable, inlines: &[Inline]) {
+        for i in inlines {
+            match i {
+                Inline::Text { text, bold, italic, strikethrough, code } => {
+                    let (pre, post) = match (bold, italic, strikethrough) {
+                        (true, true, _) => ("***", "***"),
+                        (true, false, false) => ("**", "**"),
+                        (false, true, false) => ("*", "*"),
+                        (false, false, true) => ("~~", "~~"),
+                        _ => ("", ""),
+                    };
+                    let start = out.len();
+                    if *code {
+                        out.push('`');
+                    }
+                    out.push_str(pre);
+                    out.push_str(text);
+                    out.push_str(post);
+                    if *code {
+                        out.push('`');
+                    }
+                    let end = out.len();
+                    // Inline code: mono family + muted tint over the whole
+                    // `` `code` `` run (EdgeEver colors just the inner text;
+                    // the backticks stay plain here).
+                    if *code {
+                        spans.push(Span::new(start, end).mono().color(tk.text_secondary));
+                    }
+                }
+                Inline::Link { inlines, .. } => walk(out, spans, tk, inlines),
+                Inline::Image { alt, .. } => out.push_str(&format!("[image:{alt}]")),
+            }
+        }
+    }
+    walk(&mut out, &mut spans, &tk, inlines);
+    (out, spans)
+}
+
 /// Render a parsed `Document` (or any block slice) into preview children,
 /// appending to `body` and returning it.
-fn render_blocks(
-    body: rune::El,
+fn render_blocks(    body: rune::El,
     tk: TokenTable,
     blocks: &[Block],
     tab_width: u8,
@@ -3539,33 +3584,47 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
     match b {
         Block::Heading { level, inlines } => {
             let line = inline_text(inlines);
-            // Mockup `.preview-area` headings: 26 / 20 / 16 pt.
-            let style = match level {
-                1 => TextStyle::new(26.0, 700.0),
-                2 => TextStyle::new(20.0, 600.0),
-                _ => TextStyle::new(16.0, 600.0),
+            // EdgeEver `editor-prose.css`: h1 1.875em/650, h2 1.5em/600,
+            // h3 1.25em/600 over a ~15 pt body. Absolute pt sizes with the
+            // pre-block top margin approximated by per-heading pb (the
+            // preview column's gap carries the bottom spacing).
+            let (size, weight) = match level {
+                1 => (27.0, 650.0), // 1.875em over 14.4 pt body
+                2 => (21.0, 600.0), // 1.5em
+                _ => (17.5, 600.0), // 1.25em
             };
-            body.child(text(line).font(style).color(tk.text).wrap())
+            let bottom = match level {
+                1 => 13.0, // 0.9rem
+                2 => 9.0,  // 0.65rem
+                _ => 8.0,  // 0.55rem
+            };
+            body.child(text(line).font(TextStyle::new(size, weight))
+                .color(tk.text).pb(bottom).wrap())
         }
-        Block::Paragraph { inlines } => body.child(
-            text(inline_text(inlines))
-                // `TextStyle::lh` is an absolute point height (see
-                // `TextStyle::line_px`), not a multiplier: 14 pt text at 1.5x
-                // needs 21 pt, not 1.5 pt (1.5 pt stacked every line).
-                .font(TextStyle::new(14.0, 400.0).lh(21.0))
-                .color(tk.text)
-                .wrap(),
-        ),
+        Block::Paragraph { inlines } => {
+            let (line, spans) = inline_text_and_spans(inlines, tk);
+            body.child(
+                text(line)
+                    // `TextStyle::lh` is an absolute point height (see
+                    // `TextStyle::line_px`), not a multiplier: 14 pt text at
+                    // 1.65x needs ~23 pt, not 1.65 pt (1.65 pt stacked every
+                    // line). 1.65x is EdgeEver's `--editor-body-line-height`.
+                    .font(TextStyle::new(14.0, 400.0).lh(23.0))
+                    .spans(spans)
+                    .color(tk.text)
+                    .wrap(),
+            )
+        }
         Block::CodeBlock { language, code, .. } => {
-            // Code blocks render in the monospace family so the tab-width
-            // preference (`El::mono_tab_columns`, rune's `tab-size`
-            // equivalent) governs their tab stops. Muted surface + hairline
-            // border + rounded corners (mockup inline-`code` styling).
+            // EdgeEver `editor-code-mermaid.css` pre: rounded 8 px, 1 px
+            // slate-300/60 hairline border, slate-50/75 surface (tk.muted),
+            // padding 0.9rem 1rem ≈ 14/16 pt. Monospace family so the
+            // tab-width preference (`El::mono_tab_columns`) governs tabs.
             let tab = std::num::NonZeroU8::new(tab_width.max(1))
                 .expect("tab width is clamped to >= 1");
             let mut col = col().gap(4.0)
-                .pl(12.0).pr(8.0).py(4.0)
-                .radius(radius::SM)
+                .pl(16.0).pr(16.0).py(14.0)
+                .radius(8.0)
                 .fill(tk.muted).border(1.0, tk.border);
             if let Some(lang) = language {
                 col = col.child(text(lang.clone()).font(type_::LABEL)
@@ -3582,7 +3641,11 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
             for (i, item) in items.iter().enumerate() {
                 let (prefix, done) = match item.task {
                     Some(done) => {
-                        let mark = if done { "☑ " } else { "☐ " };
+                        // Task marker kept as text, but with a trailing space
+                        // so the checkbox glyph reads as separate from the
+                        // content (EdgeEver grid gap 0.55rem); checked text
+                        // stays dimmed.
+                        let mark = if done { "☑  " } else { "☐  " };
                         (String::from(mark), Some(done))
                     }
                     None => {
@@ -3596,11 +3659,12 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
                 };
                 let line = format!("{prefix}{}", inline_text(&list_item_text(item)));
                 let mut entry = text(line.clone())
-                    // Absolute line height again: 14 pt * 1.5 = 21 pt.
-                    .font(TextStyle::new(14.0, 400.0).lh(21.0))
+                    // Absolute line height: 14 pt * 1.65 ≈ 23 pt.
+                    .font(TextStyle::new(14.0, 400.0).lh(23.0))
                     .wrap();
                 match done {
-                    // Checked tasks: muted + strikethrough (mockup `.task.done`).
+                    // Checked tasks: muted + strikethrough (EdgeEver taskList
+                    // `[data-checked="true"]`).
                     Some(true) => entry = entry.color(tk.text_secondary)
                         .strike(prefix.len(), line.len(), None),
                     Some(false) => entry = entry.color(tk.text),
@@ -3611,14 +3675,13 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
             body.child(list)
         }
         Block::BlockQuote { blocks } => {
-            // Mockup blockquote: neutral charcoal left bar (EdgeEver editor
-            // spec: filled card, slate bar — not brand green), muted surface,
-            // rounded right corners, muted-foreground text.
+            // EdgeEver `editor-code-mermaid.css` blockquote: a **filled card**
+            // (radius 8 px, padding 0.75rem 1rem ≈ 12/16 pt, muted surface)
+            // with **no left bar** — the earlier left-rule style is gone.
             let mut inner = col().gap(6.0);
             inner = render_blocks(inner, tk, blocks, tab_width);
-            body.child(el().pl(16.0).pr(16.0).py(8.0)
-                .corners([0.0, 8.0, 8.0, 0.0])
-                .border_sides([0.0, 0.0, 0.0, 3.0], tk.text_secondary)
+            body.child(el().pl(16.0).pr(16.0).py(12.0)
+                .radius(8.0)
                 .fill(tk.muted)
                 .child(inner))
         }
@@ -3652,7 +3715,12 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
             }
             body.child(tbl)
         }
-        Block::ThematicBreak => body,
+        Block::ThematicBreak => {
+            // EdgeEver hr: a 1 px hairline with vertical breathing room on
+            // both sides (the earlier no-op rendering left `---` invisible).
+            body.child(col().key("hr-wrap").pt(6.0).pb(6.0)
+                .child(el().key("hr").h(1.0).w_full().fill(tk.border)))
+        }
     }
 }
 
@@ -5795,39 +5863,47 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
         .child(editor_toolbar(s, tk))
         .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0)
             .fill(tk.card)
-            .child({
-                // Tab width: rune's tab-size equivalent (`El::mono_tab_columns`)
-                // applied to the editor's monospace runs — with the wysiwyg
-                // decorations on, every code fence is a mono span, so its tabs
-                // render at the configured width. Plain proportional text has
-                // no per-field tab-stop API in rune (Tab always inserts the
-                // literal `\t`), which the settings note states.
-                let tab = std::num::NonZeroU8::new(s.settings.tab_width.max(1))
-                    .expect("tab width is clamped to >= 1");
-                // Absolute line height (TextStyle::lh is points, not a
-                // multiplier): 13.5 pt * 1.7 ≈ 23 pt. Passing 1.7 directly
-                // stacked every editor line into one blob.
-                // EdgeEver reading rhythm: wider side gutters than the
-                // panes' 16 pt chrome padding, balanced left/right.
-                let input = text_input(edit, TextStyle::new(13.5, 400.0).mono().lh(23.0))
-                    .key("editor-input")
-                    .mono_tab_columns(tab)
-                    .w_full().h_full()
-                    .pt(12.0).pb(16.0).pl(24.0).pr(24.0)
-                    .color(tk.text)
-                    .on_edit(|st: &mut State| {
-                        // Snapshot now too: this runs before the runtime applies
-                        // the edit, so the revision diff picks up the previous
-                        // edit's content; the view build catches the trailing one.
-                        #[cfg(desktop)]
-                        st.snapshot_edits();
-                        st.editor_lens()
-                    });
-                match deco {
-                    Some(d) => input.spans(d.spans).conceal(d.conceal).line_fills(d.fills),
-                    None => input,
-                }
-            }))
+            .child(
+                // EdgeEver canvas column: content capped at 880 px and
+                // centered (`--editor-content-max-width` + `mx-auto`),
+                // shrinking naturally on narrow windows. The 24 pt side
+                // padding inside the column stands in for EdgeEver's
+                // 1rem → 1.75rem → 6rem reading-gutter tiers (rune has no
+                // breakpoint var pipeline in the editor pane).
+                el().key("editor-column").max_w(880.0).self_center().w_full().h_full()
+                    .pl(24.0).pr(24.0)
+                    .child({
+                        // Tab width: rune's tab-size equivalent (`El::mono_tab_columns`)
+                        // applied to the editor's monospace runs — with the wysiwyg
+                        // decorations on, every code fence is a mono span, so its tabs
+                        // render at the configured width. Plain proportional text has
+                        // no per-field tab-stop API in rune (Tab always inserts the
+                        // literal `\t`), which the settings note states.
+                        let tab = std::num::NonZeroU8::new(s.settings.tab_width.max(1))
+                            .expect("tab width is clamped to >= 1");
+                        // Absolute line height (TextStyle::lh is points, not a
+                        // multiplier): 13.5 pt * 1.7 ≈ 23 pt. Passing 1.7 directly
+                        // stacked every editor line into one blob.
+                        let input = text_input(edit, TextStyle::new(13.5, 400.0).mono().lh(23.0))
+                            .key("editor-input")
+                            .mono_tab_columns(tab)
+                            .w_full().h_full()
+                            .pt(12.0).pb(16.0)
+                            .color(tk.text)
+                            .on_edit(|st: &mut State| {
+                                // Snapshot now too: this runs before the runtime applies
+                                // the edit, so the revision diff picks up the previous
+                                // edit's content; the view build catches the trailing one.
+                                #[cfg(desktop)]
+                                st.snapshot_edits();
+                                st.editor_lens()
+                            });
+                        match deco {
+                            Some(d) => input.spans(d.spans).conceal(d.conceal).line_fills(d.fills),
+                            None => input,
+                        }
+                    }),
+            ))
 }
 
 // ---------------------------------------------------------------------------
@@ -5872,12 +5948,18 @@ fn toolbar_button(
 /// the source renders in the preview as-is.
 fn editor_toolbar(s: &State, tk: TokenTable) -> El {
     let t = s.t();
+    // Group divider (EdgeEver toolbar: "dividers between groups") — a 1 px
+    // hairline between semantic button groups.
+    let divider = || row().key("tb-div").w(1.0).h(18.0).fill(tk.border);
     row().key("editor-toolbar").w_full().h(40.0).px(16.0).gap(4.0).center_y()
         .fill(tk.card)
+        // Headings
         .child(toolbar_button("tb-h1", None, "H1", t.tb_heading1, tk,
             |st| toggle_heading(st.editor_lens(), 1)))
         .child(toolbar_button("tb-h2", None, "H2", t.tb_heading2, tk,
             |st| toggle_heading(st.editor_lens(), 2)))
+        .child(divider())
+        // Inline marks
         .child(toolbar_button("tb-bold", Some(icons::bold::get()), "", t.tb_bold, tk, |st| {
             let ph = st.t().tb_text;
             toggle_wrap_marker(st.editor_lens(), "**", ph);
@@ -5894,16 +5976,26 @@ fn editor_toolbar(s: &State, tk: TokenTable) -> El {
             let ph = st.t().tb_text;
             toggle_wrap_marker(st.editor_lens(), "`", ph);
         }))
+        .child(divider())
+        // Blocks: code fence + horizontal rule
         .child(toolbar_button("tb-code-block", Some(icons::code_block::get()), "", t.tb_code_block, tk,
             |st| insert_code_block(st.editor_lens())))
+        .child(toolbar_button("tb-hr", Some(icons::hr::get()), "", t.tb_hr, tk,
+            |st| insert_horizontal_rule(st.editor_lens())))
+        .child(divider())
+        // Quote
         .child(toolbar_button("tb-quote", Some(icons::quote::get()), "", t.tb_quote, tk,
             |st| toggle_line_prefix(st.editor_lens(), "> ")))
+        .child(divider())
+        // Lists
         .child(toolbar_button("tb-bullet", Some(icons::bullet::get()), "", t.tb_bullet, tk,
             |st| toggle_line_prefix(st.editor_lens(), "- ")))
         .child(toolbar_button("tb-numbered", Some(icons::ordered::get()), "", t.tb_numbered, tk,
             |st| toggle_line_prefix(st.editor_lens(), "1. ")))
         .child(toolbar_button("tb-task", Some(icons::task::get()), "", t.tb_task, tk,
             |st| toggle_line_prefix(st.editor_lens(), "- [ ] ")))
+        .child(divider())
+        // Link + table
         .child(toolbar_button("tb-link", Some(icons::link::get()), "", t.tb_link, tk, |st| {
             let ph = st.t().tb_text;
             insert_link(st.editor_lens(), ph);
@@ -6013,6 +6105,20 @@ fn insert_code_block(edit: &mut TextEdit) {
     edit.set_selection(caret, caret);
 }
 
+/// Insert a thematic break (`---`) on a fresh line at the primary caret
+/// (a newline is added first when the caret is mid-line), with the caret
+/// left on a blank line after the rule so typing continues below it.
+fn insert_horizontal_rule(edit: &mut TextEdit) {
+    let (a, b) = primary_range(edit);
+    let pre = if a > 0 && edit.text.as_bytes()[a - 1] != b'\n' { "\n" } else { "" };
+    let post = if b < edit.text.len() && edit.text.as_bytes()[b] != b'\n' { "\n" } else { "" };
+    let ins = format!("{pre}---\n{post}");
+    edit.set_selection(a, b);
+    edit.insert(&ins);
+    let caret = a + pre.len() + 4; // just past "---\n"
+    edit.set_selection(caret, caret);
+}
+
 /// Wrap the primary selection as `[text](url)`; without a selection insert
 /// `[placeholder](url)`. The `url` segment is selected so typing replaces it.
 fn insert_link(edit: &mut TextEdit, placeholder: &str) {
@@ -6066,7 +6172,10 @@ fn preview_pane(s: &State, tk: TokenTable) -> El {
         )
         .child(col().key("preview-scroll").w_full().grow(1.0).min_h(0.0)
             .fill(tk.card).padding(24.0)
-            .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
+            // Same 880 px centered column as the editor (EdgeEver canvas
+            // `max-width` + `mx-auto`), so Split mode shows aligned gutters.
+            .child(el().key("preview-column").max_w(880.0).self_center().w_full()
+                .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))))
 }
 
 /// The AI chat column: desktop docks the panel beside the editor when open.
@@ -6784,6 +6893,19 @@ mod toolbar_tests {
         t.set_selection(1, 1);
         insert_table(&mut t);
         assert!(t.text.starts_with("a\n| Header | Header |\n| --- | --- |"), "{}", t.text);
+    }
+
+    /// HR insert starts on a fresh line when the caret is mid-line.
+    #[test]
+    fn hr_insert_starts_on_a_fresh_line() {
+        let mut e = TextEdit::new(String::from("abc"));
+        e.set_selection(1, 1);
+        insert_horizontal_rule(&mut e);
+        assert!(e.text.starts_with("a\n---\n\nb"), "{}", e.text);
+        let mut e2 = TextEdit::new(String::from("x\n"));
+        e2.set_selection(e2.text.len(), e2.text.len());
+        insert_horizontal_rule(&mut e2);
+        assert!(e2.text.starts_with("x\n---\n"), "{}", e2.text);
     }
 
     /// Link: the selection becomes the label, the url segment is selected.
