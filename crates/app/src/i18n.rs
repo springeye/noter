@@ -157,6 +157,8 @@ pub struct Tr {
     #[allow(dead_code)]
     pub contents: &'static str,
     pub search_placeholder: &'static str,
+    /// Superseded by the list-header search redesign (kept for parity).
+    #[allow(dead_code)]
     pub search_hint: &'static str,
     pub new_note: &'static str,
     pub confirm_q: &'static str,
@@ -207,6 +209,15 @@ pub struct Tr {
     pub list_empty: &'static str,
     pub sort_title: &'static str,
     pub sort_updated: &'static str,
+    // -- sidebar / list header redesign ----------------------------------------
+    /// Tree column group title above the directory rows.
+    pub section_notebooks: &'static str,
+    /// "New root directory" item in the new-note dropdown menu.
+    pub new_note_root_dir: &'static str,
+    /// Suffix for the list count helper (`12 …`).
+    pub notes_count_suffix: &'static str,
+    /// Suffix for the editor word-count helper (`340 …`).
+    pub char_count_suffix: &'static str,
     // -- context menus (right-click) ------------------------------------------
     pub ctx_open: &'static str,
     pub ctx_rename: &'static str,
@@ -236,6 +247,16 @@ impl Tr {
         clock: &str,
     ) -> String {
         format!("↑{pushed} ↓{pulled} 🗑{removed} ⚠{conflicts} · {clock}")
+    }
+
+    /// List column header count, e.g. `12 notes` / `12 条笔记`.
+    pub fn notes_count(&self, n: usize) -> String {
+        format!("{n} {}", self.notes_count_suffix)
+    }
+
+    /// Editor meta word count, e.g. `340 chars` / `340 字`.
+    pub fn char_count(&self, n: usize) -> String {
+        format!("{n} {}", self.char_count_suffix)
     }
 
     /// Sync chip while logged in without a fresh report.
@@ -433,6 +454,10 @@ pub const EN: Tr = Tr {
     list_empty: "No notes here yet",
     sort_title: "Title",
     sort_updated: "Updated",
+    section_notebooks: "Notebooks",
+    new_note_root_dir: "New root directory",
+    notes_count_suffix: "notes",
+    char_count_suffix: "chars",
     ctx_open: "Open",
     ctx_rename: "Rename",
     ctx_delete: "Move to Trash",
@@ -602,6 +627,10 @@ pub const ZH: Tr = Tr {
     list_empty: "这里还没有笔记",
     sort_title: "标题",
     sort_updated: "更新时间",
+    section_notebooks: "笔记本",
+    new_note_root_dir: "新建根目录",
+    notes_count_suffix: "条笔记",
+    char_count_suffix: "字",
     ctx_open: "打开",
     ctx_rename: "重命名",
     ctx_delete: "移入回收站",

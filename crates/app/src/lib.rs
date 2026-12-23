@@ -253,6 +253,9 @@ struct TreeRow {
     count: u32,
     /// Renders muted style (the `.trash` node).
     trash: bool,
+    /// Has subdirectories (drives the ▾/▸ collapse glyph; leaf
+    /// directories get an empty spacer instead so labels stay aligned).
+    has_children: bool,
 }
 
 /// Build the tree rows for a sorted list of note paths: the "All notes"
@@ -285,6 +288,7 @@ fn build_tree(paths: &[String], pending: &[String]) -> Vec<TreeRow> {
         ghost: false,
         count: paths.len() as u32,
         trash: false,
+        has_children: false,
     }];
     for dir in &dirs {
         let prefix = format!("{dir}/");
@@ -302,6 +306,11 @@ fn build_tree(paths: &[String], pending: &[String]) -> Vec<TreeRow> {
                 .filter(|p| parent_dir(p).as_deref() == Some(dir.as_str()))
                 .count() as u32,
             trash: false,
+            // A strict descendant directory ("a/b" under "a") makes this
+            // row collapsible.
+            has_children: dirs
+                .iter()
+                .any(|d| d.len() > prefix.len() && d.starts_with(&prefix)),
         });
     }
     rows.push(TreeRow {
@@ -312,6 +321,7 @@ fn build_tree(paths: &[String], pending: &[String]) -> Vec<TreeRow> {
         ghost: false,
         count: 0,
         trash: true,
+        has_children: false,
     });
     rows
 }
@@ -547,6 +557,11 @@ struct State {
     /// Note list sort key + direction (the same pill flips the direction).
     list_sort: ListSort,
     list_sort_desc: bool,
+    /// Sidebar tree expansion per directory path (missing entry = expanded;
+    /// default is everything expanded). Keyed by full directory path.
+    tree_expanded: std::collections::HashMap<String, bool>,
+    /// "New note ▾" dropdown open? (new note / new root directory).
+    new_menu_open: bool,
     /// Open right-click menu target, if any.
     ctx: Option<Ctx>,
     /// Open rename overlay (path + input), if any.
@@ -819,10 +834,79 @@ fn fmt_clock(unix: u64) -> String {
 }
 
 /// wasm fallback: no system clock source wired for unix seconds this
-/// milestone, so note timestamps render as a dash.
+/// milestone; desktop callers only (cards now show dates via fmt_date).
 #[cfg(not(desktop))]
+#[allow(dead_code)]
 fn fmt_clock(_unix: u64) -> String {
     String::from("-")
+}
+
+/// Calendar date (UTC+8) in the EdgeEver card style `2026/12/14` — the card
+/// header shows the date only, no time of day. Civil-from-days conversion
+/// (Howard Hinnant's algorithm), avoiding a chrono dep.
+#[cfg(desktop)]
+fn fmt_date(unix: u64) -> String {
+    let z = (unix + 8 * 3600) / 86400 + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y}/{m:02}/{d:02}")
+}
+
+/// wasm fallback: dates render as a dash (see [`fmt_clock`]).
+#[cfg(not(desktop))]
+fn fmt_date(_unix: u64) -> String {
+    String::from("-")
+}
+
+/// Plain-text character count of a Markdown document (whitespace excluded):
+/// walks the parsed tree and counts `Inline::Text` segments, code-block
+/// bodies and table cells — approximation without a shared markdown→plain
+/// text API in noter-markdown.
+fn plain_char_count(text: &str) -> usize {
+    fn count_inlines(inlines: &[Inline], n: &mut usize) {
+        for i in inlines {
+            if let Inline::Text { text, .. } = i {
+                *n += text.chars().filter(|c| !c.is_whitespace()).count();
+            }
+        }
+    }
+    fn walk(blocks: &[Block], n: &mut usize) {
+        for b in blocks {
+            match b {
+                Block::Heading { inlines, .. } | Block::Paragraph { inlines } => {
+                    count_inlines(inlines, n)
+                }
+                Block::CodeBlock { code, .. } => {
+                    *n += code.chars().filter(|c| !c.is_whitespace()).count();
+                }
+                Block::List { items, .. } => {
+                    for it in items {
+                        walk(&it.blocks, n);
+                    }
+                }
+                Block::Table { rows, .. } => {
+                    for row in rows {
+                        for cell in &row.cells {
+                            count_inlines(&cell.inlines, n);
+                        }
+                    }
+                }
+                Block::BlockQuote { blocks } => walk(blocks, n),
+                Block::ThematicBreak => {}
+            }
+        }
+    }
+    let doc = noter_markdown::parse_document_tree(text);
+    let mut n = 0;
+    walk(&doc.blocks, &mut n);
+    n
 }
 
 #[cfg(desktop)]
@@ -1315,7 +1399,11 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            theme: 0,
+            // First launch defaults to the built-in Light base (warm
+            // cream/stone/amber tokens per the design); "Follow system" (0)
+            // and Dark (2) stay selectable in the settings page — a chosen
+            // value persists and wins.
+            theme: 1,
             theme_pack: None,
             body_font: 1,
             lang: 0,
@@ -1530,6 +1618,8 @@ fn init_desktop() -> Option<State> {
         list_dir: None,
         list_sort: ListSort::Updated,
         list_sort_desc: true,
+        tree_expanded: std::collections::HashMap::new(),
+        new_menu_open: false,
         ctx: None,
         rename: None,
         outline_open: true,
@@ -1585,6 +1675,8 @@ impl State {
             list_dir: None,
             list_sort: ListSort::Updated,
             list_sort_desc: true,
+            tree_expanded: std::collections::HashMap::new(),
+            new_menu_open: false,
             ctx: None,
             rename: None,
             outline_open: true,
@@ -1704,6 +1796,33 @@ impl State {
         match self.list_dir.as_deref() {
             Some(d) if d != ".trash" => Some(d.to_string()),
             _ => None,
+        }
+    }
+
+    /// Big editor-header title: the first H1's plain text (falling back to
+    /// the file-name stem), or "Untitled" when nothing is open.
+    fn editor_title(&self) -> String {
+        match self.selected.as_deref() {
+            Some(p) => {
+                let n = self.notes.iter().find(|n| n.path == p);
+                match n {
+                    Some(n) => note_title(&n.path, &n.text.text),
+                    None => String::from(p),
+                }
+            }
+            None => String::from("Untitled"),
+        }
+    }
+
+    /// Editor-header last-updated date ("2026/12/14"); "-" when unknown
+    /// (wasm demo notes).
+    fn editor_updated(&self) -> String {
+        match self.selected.as_deref() {
+            Some(p) => {
+                let time = self.mtime_of(p);
+                if time > 0 { fmt_date(time) } else { String::from("-") }
+            }
+            None => String::from("-"),
         }
     }
 
@@ -3102,6 +3221,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(outline_rail(s, tk, outline_open)))
         })
         .children(ctx_overlay(s, tk).map(|o| el().key("ctx-host").w_full().pb(6.0).child(o)))
+        .children(new_menu_overlay(s, tk).map(|o| el().key("new-menu-host").w_full().pb(6.0).child(o)))
         .children(rename_overlay(s, tk).map(|o| el().key("rename-host").w_full().pb(6.0).child(o)))
         .children(mkdir_overlay(s, tk).map(|o| el().key("mkdir-host").w_full().pb(6.0).child(o)))
 }
@@ -3150,7 +3270,8 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
             .child(mode_button(Mode::Split, !s.todo_view && !s.settings_open && s.mode == Mode::Split))
             .child(mode_button(Mode::Edit, !s.todo_view && !s.settings_open && s.mode == Mode::Edit))
             .child(mode_button(Mode::Preview, !s.todo_view && !s.settings_open && s.mode == Mode::Preview)))
-        .child(sync_area(s, tk))
+        // (The sync status chip moved into the sidebar head per the
+        // EdgeEver reference layout.)
         .child(el().key("spacer").grow(1.0))
         .child(pill(t.tasks, "todos-entry", s.todo_view && !s.settings_open,
             |st: &mut State| { st.todo_view = true; st.settings_open = false; }))
@@ -3827,39 +3948,50 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
 /// Left pane: the notebook tree (EdgeEver convention) — an "All notes"
 /// root, one row per directory (ghost rows for pending empty ones) and the
 /// `.trash` entry. Notes never appear here: the middle column lists them.
-/// Top: search box (opens the Ctrl+K panel) + "New note" primary action,
-/// per design mockups/workspace.html. The `.trash` node carries the
-/// whole-trash "Empty" button behind a two-step confirm (desktop).
+/// Head, per the EdgeEver reference: sync status row, full-width accent
+/// "New note ▾" button (dropdown: new note / new root directory), then the
+/// search box (opens the Ctrl+K panel); the tree section carries a muted
+/// "Notebooks" group title. The `.trash` node keeps the whole-trash
+/// "Empty" button behind a two-step confirm (desktop).
 fn sidebar(s: &State, tk: TokenTable) -> El {
     let t = s.t();
+    // Sync status row: the same dot + label chip the top bar used, driven by
+    // the same SyncUi state machine (moved here per the EdgeEver layout).
+    let sync_row = row().key("sidebar-sync").w_full().px(16.0).py(10.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+        .child(sync_area(s, tk));
+    // Full-width accent "New note" primary with a caret zone; pressing it
+    // toggles the dropdown menu (rune has no anchored popover — the menu
+    // opens centered under the top bar, same approximation as the
+    // right-click menu).
+    let new_btn = row().key("new-note-btn").w_full().h(40.0).px(12.0).gap(6.0)
+        .center_y().radius(radius::MD).fill(tk.accent).hover(tk.accent)
+        .on_press(|st: &mut State| st.new_menu_open = !st.new_menu_open)
+        .child(text(t.new_note).key("new-note").font(TextStyle::new(13.0, 600.0))
+            .color(tk.on_accent))
+        .child(el().key("new-note-spacer").grow(1.0))
+        .child(text("▾").key("new-note-caret").font(type_::LABEL)
+            .color(tk.on_accent));
     // Search box: a button styled as the mockup's muted rounded input; press
     // opens the Ctrl+K panel (rune text fields cannot filter the tree live).
-    let search_box = col().key("search-section").w_full().padding(16.0).gap(6.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
-        .child(
-            row().key("search-box").w_full().h(32.0).px(12.0).center_y()
-                .radius(radius::MD).fill(tk.muted).border(1.0, tk.border)
-                .on_press(|st: &mut State| st.open_search())
-                .child(text("⌕").key("search-glyph").font(type_::BODY)
-                    .color(tk.text_secondary))
-                .child(text(t.search_placeholder).font(type_::BODY)
-                    .color(tk.text_secondary)),
-        )
-        .child(text(t.search_hint).font(TextStyle::new(12.0, 400.0))
+    let search_box = row().key("search-box").w_full().h(32.0).px(12.0).center_y()
+        .radius(radius::MD).fill(tk.muted).border(1.0, tk.border)
+        .on_press(|st: &mut State| st.open_search())
+        .child(text("⌕").key("search-glyph").font(type_::BODY)
+            .color(tk.text_secondary))
+        .child(text(t.search_placeholder).font(type_::BODY)
             .color(tk.text_secondary));
-    // Actions: "New note" as the accent primary button. The mockup's ghost
-    // "Folder" button has no backing feature (folders derive from note
-    // paths), so it is not rendered.
-    let actions = row().key("sidebar-actions").w_full().padding(16.0).gap(8.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
-        .child(
-            text(t.new_note).key("new-note").font(TextStyle::new(13.0, 600.0))
-                .px(12.0).py(7.0).radius(radius::MD)
-                .fill(tk.accent).color(tk.on_accent)
-                .hover(tk.accent)
-                .on_press(|st: &mut State| st.create_note_in(st.current_dir())),
-        );
+    let head = col().key("sidebar-head").w_full().gap(0.0)
+        .child(sync_row)
+        .child(col().key("sidebar-actions").w_full().padding(16.0).gap(10.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+            .child(new_btn)
+            .child(search_box));
     let mut list = col().key("tree").w_full().gap(2.0).padding(8.0);
+    // Muted group title above the directory rows (EdgeEver spec).
+    list = list.child(text(t.section_notebooks).key("tree-section-title")
+        .font(TextStyle::new(11.0, 600.0)).color(tk.text_secondary)
+        .px(8.0).py(2.0));
     for item in &s.tree {
         let scope = s.list_dir.as_deref();
         let selected = if item.all {
@@ -3869,19 +4001,46 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         } else {
             scope == Some(item.key.as_str())
         };
-        let prefix = if item.trash {
-            if s.trash_open { "▾ " } else { "▸ " }
-        } else {
-            ""
-        };
         let row_key = item.key.clone();
         let is_trash = item.trash;
         let is_all = item.all;
         let is_ghost = item.ghost;
-        let count = item.count;
+        let is_collapsible = item.has_children && !is_ghost && !is_trash && !is_all;
+        let expanded = is_collapsible
+            && s.tree_expanded.get(&item.key).copied().unwrap_or(true);
+        // Hide rows under a collapsed ancestor (default is all expanded).
+        if !is_all && !is_trash {
+            let segs: Vec<&str> = item.key.split('/').collect();
+            let mut hidden = false;
+            for d in 1..segs.len() {
+                let anc = segs[..d].join("/");
+                if !s.tree_expanded.get(&anc).copied().unwrap_or(true) {
+                    hidden = true;
+                    break;
+                }
+            }
+            if hidden {
+                continue;
+            }
+        }
+        // Collapsible directories carry a ▾/▸ glyph (leaf directories get
+        // an empty spacer so labels stay aligned).
+        let prefix = if is_trash {
+            if s.trash_open { "▾ " } else { "▸ " }
+        } else if is_collapsible {
+            if expanded { "▾ " } else { "▸ " }
+        } else {
+            ""
+        };
         let label_color = if is_ghost || is_trash { tk.text_secondary } else { tk.text };
-        // A directory click scopes the note list column; the "All notes"
-        // root clears the scope; the trash node toggles its scope.
+        let count = item.count;
+        // Row press: a collapsible directory toggles its expansion (rune
+        // rows have a single press surface, so the label text carries the
+        // selection press instead — an approximation; leaf rows select as
+        // before); the "All notes" root clears the list scope; the trash
+        // node toggles its scope.
+        let toggle_key = row_key.clone();
+        let select_key = row_key.clone();
         let mut row = row().key(format!("tree-{}", item.key)).w_full().h(30.0)
             .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
             .radius(6.0)
@@ -3897,6 +4056,10 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                     {
                         let _ = is_trash;
                     }
+                } else if is_collapsible {
+                    let e = st.tree_expanded.entry(toggle_key.clone())
+                        .or_insert(true);
+                    *e = !*e;
                 } else {
                     st.list_dir = Some(row_key.clone());
                 }
@@ -3915,11 +4078,27 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                     st.ctx = Some(Ctx::Dir(ctx_key.clone()));
                 }
             }
-        })
-            .child(text(format!("{prefix}{}", item.label))
+        });
+        if is_collapsible {
+            // Glyph + selectable label: the glyph text is decorative (the
+            // row itself toggles), the label press scopes the list column.
+            row = row.child(text(prefix.to_string())
+                    .key(format!("tree-caret-{}", item.key))
+                    .font(type_::LABEL).color(tk.text_secondary))
+                .child(text(item.label.clone())
+                    .key(format!("tree-label-{}", item.key))
+                    .truncate().min_w(0.0).grow(1.0)
+                    .font(TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }))
+                    .color(if selected { tk.text } else { label_color })
+                    .on_press(move |st: &mut State| {
+                        st.list_dir = Some(select_key.clone());
+                    }));
+        } else {
+            row = row.child(text(format!("{prefix}{}", item.label))
                 .truncate()
                 .font(TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }))
                 .color(if selected { tk.text } else { label_color }));
+        }
         if is_ghost {
             row = row.child(text(t.dir_empty).key(format!("ghost-{}", item.key))
                 .font(type_::LABEL).color(tk.text_secondary));
@@ -3955,8 +4134,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     // settings page's Plugins section instead.)
     col().key("sidebar").w_full().h_full().fill(tk.card)
         .border_sides([0.0, 1.0, 0.0, 0.0], tk.border)
-        .child(search_box)
-        .child(actions)
+        .child(head)
         .child(el().key("tree-scroll").w_full().grow(1.0).min_h(0.0)
             .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
@@ -3972,19 +4150,38 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         Some(d) => d.to_string(),
         None => String::from(t.list_all_notes),
     };
-    let mut header = row().key("list-head").w_full().px(12.0).py(8.0).gap(6.0).center_y()
+    let paths = s.list_paths();
+    // Header, per the EdgeEver reference: row 1 — column title + the search
+    // box (opens the Ctrl+K panel; rune text fields cannot filter live);
+    // row 2 — muted "N notes" count + the sort pills on the right.
+    let search_box = row().key("list-search").h(28.0).px(10.0).gap(4.0).center_y()
+        .radius(radius::MD).fill(tk.muted).border(1.0, tk.border)
+        .on_press(|st: &mut State| st.open_search())
+        .child(text("⌕").key("list-search-glyph").font(type_::BODY)
+            .color(tk.text_secondary))
+        .child(text(t.search_placeholder).font(TextStyle::new(12.0, 400.0))
+            .color(tk.text_secondary));
+    let mut header = col().key("list-head").w_full().px(12.0).py(8.0).gap(6.0)
         .fill(tk.card)
         .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
-        .child(text(scope_label).key("list-scope").font(TextStyle::new(12.0, 600.0))
-            .color(tk.text_secondary));
-    header = header.child(el().key("list-head-spacer").grow(1.0));
+        .child(
+            row().key("list-head-title").w_full().gap(6.0).center_y()
+                .child(text(scope_label).key("list-scope")
+                    .font(TextStyle::new(13.0, 600.0)).color(tk.text)
+                    .truncate().min_w(0.0).grow(1.0))
+                .child(search_box),
+        );
+    let mut second = row().key("list-head-count").w_full().gap(6.0).center_y()
+        .child(text(t.notes_count(paths.len())).key("list-count")
+            .font(TextStyle::new(12.0, 400.0)).color(tk.text_secondary));
+    second = second.child(el().key("list-head-spacer").grow(1.0));
     for (key, sort, label) in [
         ("list-sort-title", ListSort::Title, t.sort_title),
         ("list-sort-updated", ListSort::Updated, t.sort_updated),
     ] {
         let active = s.list_sort == sort;
         let arrow = if active && s.list_sort_desc { " ↓" } else if active { " ↑" } else { "" };
-        header = header.child(
+        second = second.child(
             text(format!("{label}{arrow}")).key(key).font(type_::LABEL)
                 .color(if active { tk.accent } else { tk.text_secondary })
                 .px(8.0).py(3.0).radius(radius::SM)
@@ -3998,9 +4195,9 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                 }),
         );
     }
+    header = header.child(second);
     let mut cards = col().key("list-cards").w_full().gap(2.0).padding(6.0);
     let in_trash_scope = s.list_dir.as_deref() == Some(".trash");
-    let paths = s.list_paths();
     if paths.is_empty() {
         cards = cards.child(text(t.list_empty).key("list-empty")
             .font(type_::BODY).color(tk.text_secondary).padding(8.0));
@@ -4013,7 +4210,8 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         };
         let summary = note.map(|n| note_summary(&n.text.text)).unwrap_or_default();
         let time = s.mtime_of(p);
-        let time_str = if time > 0 { fmt_clock(time) } else { String::from("-") };
+        // EdgeEver card spec: the date only ("2026/12/14"), no clock time.
+        let time_str = if time > 0 { fmt_date(time) } else { String::from("-") };
         let selected = s.selected.as_deref() == Some(p.as_str());
         let open_path = p.clone();
         let ctx_path = p.clone();
@@ -4244,6 +4442,36 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
 /// Rename overlay: a small modal card with the pre-filled name field. Enter
 /// confirms and Esc cancels — both routed through `handle_shortcut`'s
 /// capture-phase branch; a click outside just cancels.
+/// "New note ▾" dropdown from the sidebar's big primary button: new note
+/// (in the current list scope) or a new root directory. Rune has no
+/// anchored/popover placement (no absolute positioning against the
+/// triggering element), so the menu appears centered under the top bar —
+/// the same approximation as the right-click menu. A click outside
+/// dismisses it.
+fn new_menu_overlay(s: &State, tk: TokenTable) -> Option<El> {
+    s.new_menu_open.then_some(())?;
+    let t = s.t();
+    let menu = col().key("new-menu").w(190.0).padding(6.0).gap(2.0)
+        .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+        .modal(false, |st: &mut State| st.new_menu_open = false)
+        .child(text(t.new_note).key("new-menu-note").w_full().px(8.0).py(5.0)
+            .radius(radius::SM).font(type_::BODY).color(tk.text)
+            .hover(tk.control_track)
+            .on_press(|st: &mut State| {
+                st.new_menu_open = false;
+                st.create_note_in(st.current_dir());
+            }))
+        .child(text(t.new_note_root_dir).key("new-menu-root-dir").w_full()
+            .px(8.0).py(5.0)
+            .radius(radius::SM).font(type_::BODY).color(tk.text)
+            .hover(tk.control_track)
+            .on_press(|st: &mut State| {
+                st.new_menu_open = false;
+                st.begin_new_dir(String::new());
+            }));
+    Some(menu)
+}
+
 fn rename_overlay(s: &State, tk: TokenTable) -> Option<El> {
     let r = s.rename.as_ref()?;
     let t = s.t();
@@ -4325,6 +4553,7 @@ fn hash_str(s: &str) -> u64 {
 
 /// Middle pane: multi-line Rune text input bound to the selected note.
 fn editor_pane(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
     let title = s.selected.clone().unwrap_or_else(|| "Untitled.md".to_string());
     let edit = s.selected_edit();
     // Route C pseudo-WYSIWYG (wysiwyg module): display-only Markdown spans,
@@ -4346,17 +4575,32 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
     col().key("editor").w_full().h_full().fill(tk.card)
         .border_sides([0.0, 1.0, 0.0, 0.0], tk.border)
         .child(
-            // Pane header: small uppercase title + path right-aligned
-            // (mockup `.pane-header`).
-            row().key("editor-head").w_full().px(16.0).py(8.0).gap(8.0).center_y()
+            // Pane header, per the EdgeEver reference: the note's display
+            // title (H1 text or file-name stem) in large bold type, with a
+            // muted meta line under it — relative path, plain-text character
+            // count and the last-updated date. Inline renaming is not
+            // offered (the rename flow stays on the context menu).
+            col().key("editor-head").w_full().px(16.0).py(8.0).gap(4.0)
                 .fill(tk.card)
                 .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
-                .child(text(s.t().edit.to_uppercase()).key("editor-title")
-                    .font(TextStyle::new(12.0, 600.0).tracking(0.5))
-                    .color(tk.text_secondary))
-                .child(el().key("editor-head-spacer").grow(1.0))
-                .child(text(title.clone()).key("editor-path")
-                    .font(type_::LABEL).color(tk.text_secondary).truncate()),
+                .child(text(s.editor_title()).key("editor-title")
+                    .font(TextStyle::new(22.0, 700.0)).color(tk.text)
+                    .truncate().min_w(0.0))
+                .child(
+                    row().key("editor-meta").w_full().gap(8.0).center_y()
+                        .child(text(title.clone()).key("editor-path")
+                            .font(type_::LABEL).color(tk.text_secondary)
+                            .truncate().min_w(0.0))
+                        .child(text("·").key("editor-meta-sep1")
+                            .font(type_::LABEL).color(tk.text_secondary))
+                        .child(text(t.char_count(plain_char_count(&edit.text)))
+                            .key("editor-chars")
+                            .font(type_::LABEL).color(tk.text_secondary))
+                        .child(text("·").key("editor-meta-sep2")
+                            .font(type_::LABEL).color(tk.text_secondary))
+                        .child(text(s.editor_updated()).key("editor-updated")
+                            .font(type_::LABEL).color(tk.text_secondary)),
+                ),
         )
         .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0)
             .fill(tk.card)
