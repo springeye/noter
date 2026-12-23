@@ -4034,6 +4034,14 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         };
         let label_color = if is_ghost || is_trash { tk.text_secondary } else { tk.text };
         let count = item.count;
+        // The "All notes" virtual root has no directory name; fall back to
+        // the localized label (build_tree is i18n-free, so the empty label
+        // is resolved here, where the translation table is at hand).
+        let display_label = if item.label.is_empty() {
+            String::from(t.list_all_notes)
+        } else {
+            item.label.clone()
+        };
         // Row press: a collapsible directory toggles its expansion (rune
         // rows have a single press surface, so the label text carries the
         // selection press instead — an approximation; leaf rows select as
@@ -4085,7 +4093,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             row = row.child(text(prefix.to_string())
                     .key(format!("tree-caret-{}", item.key))
                     .font(type_::LABEL).color(tk.text_secondary))
-                .child(text(item.label.clone())
+                .child(text(display_label)
                     .key(format!("tree-label-{}", item.key))
                     .truncate().min_w(0.0).grow(1.0)
                     .font(TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }))
@@ -4094,7 +4102,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                         st.list_dir = Some(select_key.clone());
                     }));
         } else {
-            row = row.child(text(format!("{prefix}{}", item.label))
+            row = row.child(text(format!("{prefix}{display_label}"))
                 .truncate()
                 .font(TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }))
                 .color(if selected { tk.text } else { label_color }));
