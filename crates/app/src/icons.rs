@@ -28,7 +28,11 @@ macro_rules! icon_module {
         pub(crate) mod $mod_name {
             use std::sync::OnceLock;
             use rune::{IconSource, OwnedIcon};
+            // Platform-gated call sites (sync rows are desktop-only) can
+            // leave an icon unused on the other target.
+            #[cfg_attr(not(desktop), allow(dead_code))]
             static CELL: OnceLock<OwnedIcon> = OnceLock::new();
+            #[cfg_attr(not(desktop), allow(dead_code))]
             pub(crate) fn get() -> IconSource {
                 super::owned(stringify!($mod_name), $svg, &CELL)
             }
@@ -56,3 +60,20 @@ icon_module!(sliders, "<svg viewBox=\"0 0 16 16\"><path d=\"M2 4.5h12M2 8h12M2 1
 icon_module!(cloud, "<svg viewBox=\"0 0 16 16\"><path d=\"M4.5 11.5a3 3 0 1 1 .4-5.97A4 4 0 0 1 12.7 7.2 2.4 2.4 0 0 1 12 11.5Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/></svg>");
 icon_module!(user, "<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"5.5\" r=\"2.6\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\"/><path d=\"M3 13.5a5 5 0 0 1 10 0\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\"/></svg>");
 icon_module!(plug, "<svg viewBox=\"0 0 16 16\"><path d=\"M5.5 2v3M10.5 2v3M4 5h8v2.2a4 4 0 0 1-8 0Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/><path d=\"M8 11.3V14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\"/></svg>");
+
+// Settings-page row icons (EdgeEver row semantics: SunMoon / Palette /
+// Type / Languages / Layers / RefreshCw / LogOut / KeyRound / Folder /
+// Sparkles / Wand2 / IndentIncrease / Check).
+icon_module!(sun, "<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"3\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\"/><path d=\"M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\"/></svg>");
+icon_module!(palette, "<svg viewBox=\"0 0 16 16\"><path d=\"M8 1.5a6.5 6.5 0 1 0 0 13c1.1 0 1.5-.7 1.5-1.4 0-1.6 1-1.6 2.3-1.6h1A1.7 1.7 0 0 0 14.5 10 6.5 6.5 0 0 0 8 1.5Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\"/><circle cx=\"5\" cy=\"6.5\" r=\"1\" fill=\"currentColor\"/><circle cx=\"8\" cy=\"5\" r=\"1\" fill=\"currentColor\"/><circle cx=\"11\" cy=\"6.5\" r=\"1\" fill=\"currentColor\"/></svg>");
+icon_module!(type_icon, "<svg viewBox=\"0 0 16 16\"><path d=\"M3 4V2.5h10V4M8 2.5v11M5.5 13.5h5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>");
+icon_module!(globe, "<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\"/><path d=\"M2 8h12M8 2c-3.5 3.8-3.5 8.2 0 12M8 2c3.5 3.8 3.5 8.2 0 12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.1\"/></svg>");
+icon_module!(layers, "<svg viewBox=\"0 0 16 16\"><path d=\"M8 2l6 3-6 3-6-3 6-3Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/><path d=\"M2 8.5l6 3 6-3M2 11.5l6 3 6-3\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/></svg>");
+icon_module!(refresh, "<svg viewBox=\"0 0 16 16\"><path d=\"M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 1.5v3h-3\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>");
+icon_module!(logout, "<svg viewBox=\"0 0 16 16\"><path d=\"M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3M10 5l3 3-3 3M13 8H6\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>");
+icon_module!(key, "<svg viewBox=\"0 0 16 16\"><circle cx=\"5\" cy=\"8\" r=\"2.6\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\"/><path d=\"M7.6 8h6.4M11.5 8v2.5M13.5 8v2\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\"/></svg>");
+icon_module!(folder, "<svg viewBox=\"0 0 16 16\"><path d=\"M1.5 4a1 1 0 0 1 1-1h3.4l1.6 1.8h6a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/></svg>");
+icon_module!(sparkle, "<svg viewBox=\"0 0 16 16\"><path d=\"M8 1.5l1.5 4 4 1.5-4 1.5L8 12.5 6.5 8.5l-4-1.5 4-1.5L8 1.5Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></svg>");
+icon_module!(wand, "<svg viewBox=\"0 0 16 16\"><path d=\"M3 13L11 5M12.5 1.5l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5L10.5 3.5l1.5-.5.5-1.5ZM9 2.5l.3.9.9.3-.9.3-.3.9-.3-.9-.9-.3.9-.3.3-.9Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>");
+icon_module!(indent, "<svg viewBox=\"0 0 16 16\"><path d=\"M2.5 3.5h11M2.5 8h6M2.5 12.5h11\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\"/><path d=\"M9.5 5.5l2 2.5-2 2.5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>");
+icon_module!(check, "<svg viewBox=\"0 0 16 16\"><path d=\"M3 8.5l3.2 3.2L13 5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>");

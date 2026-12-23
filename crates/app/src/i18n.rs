@@ -277,6 +277,37 @@ pub struct Tr {
     pub tb_table: &'static str,
     /// Placeholder word inserted for empty selections (bold/italic/link...).
     pub tb_text: &'static str,
+    // -- settings rebuild (EdgeEver PreferenceCard design language) ------------
+    /// Group-card title above the general interface rows.
+    pub group_interface: &'static str,
+    /// Group-card title above the data / sync / storage rows.
+    pub group_data: &'static str,
+    /// Group-card title above the editor rows.
+    pub group_editor: &'static str,
+    /// Group-card title above the account rows.
+    pub group_account: &'static str,
+    /// Group-card title above the AI rows.
+    pub group_ai: &'static str,
+    /// Group-card title above the plugin rows.
+    pub group_plugins: &'static str,
+    /// Secondary description on the data-directory row.
+    pub data_dir_desc: &'static str,
+    /// Button opening the data directory in the OS file manager.
+    pub open_folder: &'static str,
+    /// Secondary description on the auto-sync switch row.
+    pub auto_sync_desc: &'static str,
+    /// Info row label: the last completed sync round's time.
+    pub last_sync_time: &'static str,
+    /// Value when no sync round completed yet.
+    pub never_synced: &'static str,
+    /// Secondary description of the conflict-policy row (keep-both policy).
+    pub conflict_policy_desc: &'static str,
+    /// Conflict-policy row title.
+    pub conflict_policy: &'static str,
+    /// Avatar placeholder label (initials fallback) on the account card.
+    pub avatar_placeholder: &'static str,
+    /// Value when the account email is hidden / unavailable.
+    pub email_hidden: &'static str,
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -540,6 +571,21 @@ pub const EN: Tr = Tr {
     tb_hr: "Insert horizontal rule (---)",
     tb_table: "Insert table",
     tb_text: "text",
+    group_interface: "Interface",
+    group_data: "Data & sync",
+    group_editor: "Editor",
+    group_account: "Account",
+    group_ai: "AI",
+    group_plugins: "Plugins",
+    data_dir_desc: "Notes are stored as Markdown files in this folder",
+    open_folder: "Open",
+    auto_sync_desc: "Sync automatically when remote changes arrive",
+    last_sync_time: "Last sync",
+    never_synced: "Never",
+    conflict_policy: "Conflict handling",
+    conflict_policy_desc: "When the same note changed on both sides, both versions are kept: the conflicting copy is saved next to the original as a separate file, so no edits are ever lost",
+    avatar_placeholder: "N",
+    email_hidden: "Not available",
 };
 
 /// Chinese table (运行时 UI 语言数据).
@@ -740,6 +786,21 @@ pub const ZH: Tr = Tr {
     tb_hr: "插入分隔线（---）",
     tb_table: "插入表格",
     tb_text: "文字",
+    group_interface: "界面",
+    group_data: "数据与同步",
+    group_editor: "编辑器",
+    group_account: "账号",
+    group_ai: "AI",
+    group_plugins: "插件",
+    data_dir_desc: "笔记以 Markdown 文件形式保存在此目录",
+    open_folder: "打开",
+    auto_sync_desc: "远端有变更时自动同步",
+    last_sync_time: "上次同步",
+    never_synced: "从未",
+    conflict_policy: "冲突处理",
+    conflict_policy_desc: "同一笔记在两端都被修改时，两个版本都会保留：冲突副本以独立文件保存在原笔记旁，不会丢失任何改动",
+    avatar_placeholder: "N",
+    email_hidden: "暂不可用",
 };
 
 /// Map `Settings.lang` (0 = zh, 1 = en) to its copy table. Any other value

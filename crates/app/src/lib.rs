@@ -32,7 +32,7 @@ use rune::tok::{radius, type_, TextStyle};
 // centered modal fallback, so the menu types are desktop-only imports.
 #[cfg(desktop)]
 #[cfg(desktop)]
-use rune::{PopupItem, PopupMenu, PopupMenuStyle};
+use rune::{PopupItem, PopupMenu, PopupMenuStyle, popup_menu_supported};
 use rune::{
     Anim, AppSpec, Color, Curve, Cx, Drag, Easing, El, IconSource, Key, KeyEvent,
     Phase, PointerPress, ScrollSpec, Span, TextEdit, Transition, Tx, col, el, row, text, text_input,
@@ -4244,87 +4244,15 @@ fn lock_banner_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
     None
 }
 
-/// Static muted note line under a settings section.
-fn settings_note(txt: &str, tk: TokenTable) -> El {
-    text(txt.to_string()).font(type_::LABEL).color(tk.text_secondary).wrap()
-}
+use settings::{group_card, preference_row};
 
-/// One labeled option-pill row; `pick` writes the chosen index into the
-/// settings (persisted + live side effects via [`State::set_settings`]).
-fn settings_opt_row(
-    key: &'static str,
-    label: &'static str,
-    opts: &[&str],
-    cur: usize,
-    pick: fn(&mut Settings, usize),
-    tk: TokenTable,
-) -> El {
-    let mut pills = row().key(format!("{key}-pills")).gap(4.0).center_y();
-    for (i, opt) in opts.iter().enumerate() {
-        let active = i == cur;
-        pills = pills.child(
-            text((*opt).to_string()).key(format!("{key}-opt-{i}"))
-                .font(type_::LABEL)
-                // Neutral active state (EdgeEver: selection surface +
-                // primary text), not the brand accent.
-                .color(if active { tk.text } else { tk.text_secondary })
-                .px(8.0).py(3.0).radius(radius::SM)
-                .fill(if active { tk.selection } else { Color::TRANSPARENT })
-                .hover(row_hover(tk))
-                .hover_motion(hover_in(), hover_out())
-                .on_press(move |st: &mut State| st.set_settings(|g| pick(g, i))),
-        );
-    }
-    row().key(format!("{key}-row")).w_full().gap(8.0).center_y()
-        .child(text(label.to_string()).key(format!("{key}-label"))
-            .font(type_::LABEL).color(tk.text_secondary).w(120.0))
-        .child(pills)
-}
-
-/// One labeled static value row.
-fn settings_info_row(key: &str, label: &str, value: String, tk: TokenTable) -> El {
-    row().key(key).w_full().gap(8.0).center_y()
-        .child(text(label.to_string()).key(format!("{key}-label"))
-            .font(type_::LABEL).color(tk.text_secondary).w(120.0))
-        .child(text(value).key(format!("{key}-value"))
-            .font(type_::BODY).color(tk.text).wrap())
-}
-
-/// One labeled text input row (same pattern as the connection panel).
-fn settings_input_row(
-    key: &'static str,
-    label: &'static str,
-    edit: &TextEdit,
-    lens: fn(&mut State) -> &mut TextEdit,
-    tk: TokenTable,
-) -> El {
-    row().key(key).w_full().gap(8.0).center_y()
-        .child(text(label.to_string()).key(format!("{key}-label"))
-            .font(type_::LABEL).color(tk.text_secondary).w(120.0))
-        .child(text_input(edit, type_::BODY).key(format!("{key}-input"))
-            .w(280.0).h(30.0).px(8.0).radius(radius::SM)
-            .fill(tk.control_track).color(tk.text)
-            .on_edit(lens))
-}
-
-/// A card section: title + rows, same card token as the other panes.
-fn settings_section(key: &'static str, title: &'static str, rows: Vec<El>, tk: TokenTable) -> El {
-    let mut body = col().key(format!("{key}-body")).w_full().gap(8.0);
-    for r in rows {
-        body = body.child(r);
-    }
-    col().key(key).w_full().gap(8.0).padding(12.0)
-        .radius(radius::MD).fill(tk.card)
-        .child(text(title.to_string()).key(format!("{key}-title"))
-            .font(type_::SECTION).color(tk.text))
-        .child(body)
-}
-
-/// Settings page (EdgeEver `SettingsPane` parity): a left tab navigation +
-/// a right content area showing only the active section. Sections not
-/// present in noter (connectors, templates, speech, sharing…) are omitted;
-/// every section keeps its previous card content, regrouped per the
-/// EdgeEver tab table ([`settings::TABS`]).
+/// Settings page (EdgeEver `SettingsPane` parity, rebuilt to its design
+/// language): a header (icon + page title), a left icon-tab navigation
+/// (`aside.w-52`: 12 px label rows, selected row on the neutral selection
+/// surface) and a right content area with the active tab's group cards.
+/// Sections not present in noter (connectors, templates, speech, sharing…)
+/// are omitted; sync/data fold into General ([`settings::TABS`]).
+#[allow(clippy::too_many_lines)]
 fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
     let t = s.t();
     let active = s.settings_tab.min(settings::TABS.len() - 1);
@@ -4355,337 +4283,520 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
     // Right content: only the active tab's section(s) mount.
     let content = match active {
         settings::tab::GENERAL => settings_tab_general(s, tk, dark),
-        settings::tab::EDITING => settings_tab_editing(s, tk),
-        settings::tab::SYNC => settings_tab_sync(s, tk),
-        settings::tab::ACCOUNT => settings_tab_account(s, tk),
-        settings::tab::AI => settings_tab_ai(s, tk),
-        settings::tab::PLUGINS => settings_tab_plugins(s, tk),
-        settings::tab::SHORTCUTS => settings_tab_shortcuts(s, tk),
-        _ => settings_tab_about(s, tk),
+        settings::tab::EDITING => settings_tab_editing(s, tk, dark),
+        settings::tab::ACCOUNT => settings_tab_account(s, tk, dark),
+        settings::tab::AI => settings_tab_ai(s, tk, dark),
+        settings::tab::PLUGINS => settings_tab_plugins(s, tk, dark),
+        settings::tab::SHORTCUTS => settings_tab_shortcuts(s, tk, dark),
+        _ => settings_tab_about(s, tk, dark),
     };
 
+    // Header (EdgeEver header): icon + page title + close affordance.
+    let header = row().key("settings-head").w_full().gap(10.0).center_y()
+        .child(el::icon(icons::user::get(), 16.0).color(tk.text))
+        .child(text(t.settings_title).key("settings-title")
+            .font(settings::PAGE_TITLE).color(tk.text))
+        .child(el().key("settings-head-spacer").grow(1.0))
+        .child(text(t.close).key("settings-close").font(type_::LABEL)
+            .color(tk.text_secondary).px(10.0).py(4.0).radius(radius::SM)
+            .hover(row_hover(tk)).hover_motion(hover_in(), hover_out())
+            .on_press(|st: &mut State| st.settings_open = false));
+
     col().key("settings-pane").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(tk.card)
-        .child(row().key("settings-head").w_full().gap(8.0).center_y()
-            .child(text(t.settings_title).key("settings-title")
-                .font(type_::SECTION).color(tk.text_secondary))
-            .child(el().key("settings-head-spacer").grow(1.0))
-            .child(text(t.close).key("settings-close").font(type_::LABEL)
-                .color(tk.text_secondary).px(10.0).py(4.0)
-                .on_press(|st: &mut State| st.settings_open = false)))
-        .child(row().key("settings-columns").w_full().grow(1.0).min_h(0.0).gap(12.0)
+        .radius(radius::MD).fill(tk.background)
+        .child(header)
+        .child(row().key("settings-columns").w_full().grow(1.0).min_h(0.0).gap(settings::GROUP_GAP)
             .child(nav)
-            .child(el().key("settings-scroll").w_full().grow(1.0).min_h(0.0)
-                .radius(radius::SM).fill(tk.control_track).padding(8.0)
+            .child(el().key("settings-scroll").w_full().grow(1.0).min_h(0.0).shrink()
                 .child(content.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))))
 }
 
-/// General tab: appearance (theme / accent / body font / language / theme
-/// packs) — EdgeEver's "general" + reading preferences merged.
+// ---------------------------------------------------------------------------
+// EdgeEver preference-row builders (design language ported from
+// `.verify-edgeever` PreferenceCard.tsx / settings-ui.ts): rows of icon +
+// title + optional description + right control inside group cards with
+// hairline dividers; real Switches, popup-driven selects, unified inputs.
+// ---------------------------------------------------------------------------
+
+/// One labeled static value row: muted info icon + label + the value on
+/// the right in the secondary text color (EdgeEver info row).
+fn info_row(key: &'static str, icon: IconSource, label: &'static str, value: String, tk: &TokenTable) -> El {
+    preference_row(key, icon, String::from(label), None,
+        text(value).key(format!("{key}-value"))
+            .font(settings::ITEM_TITLE).color(tk.text_secondary).wrap().shrink(),
+        tk)
+}
+
+/// One labeled text input row (EdgeEver Select-trigger width: the 320 px
+/// right column, `sm:w-80`), unified input styling.
+fn input_row(key: &'static str, icon: IconSource, label: &'static str, edit: &TextEdit,
+    lens: fn(&mut State) -> &mut TextEdit, tk: &TokenTable) -> El {
+    preference_row(key, icon, String::from(label), None,
+        text_input(edit, type_::BODY).key(format!("{key}-input"))
+            .w(320.0).h(36.0).px(10.0)
+            .radius(radius::SM)
+            .fill(tk.control_track).border(1.0, tk.border)
+            .color(tk.text).on_edit(lens),
+        tk)
+}
+
+/// An EdgeEver Select row: title on the left, a 320 px trigger on the
+/// right showing the current value + caret. Desktop: pressing opens the
+/// native popup menu (`Tx::popup_menu`, themed by `theme_styled`); wasm
+/// has no shell popup, so the trigger cycles through the options.
+fn select_row(key: &'static str, icon: IconSource, label: &'static str,
+    options: Vec<String>, cur: usize, pick: fn(&mut State, usize), tk: &TokenTable, dark: bool) -> El {
+    let value = options.get(cur).cloned().unwrap_or_default();
+    let trigger = row().key(format!("{key}-trigger")).w(320.0).h(36.0).px(10.0).gap(6.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(tk.card).border(1.0, tk.border)
+        .hover_border(tk.text_secondary).hover_motion(hover_in(), hover_out())
+        .press_scale(0.98).press_motion(hover_in(), hover_out())
+        .child(text(value).key(format!("{key}-value")).font(type_::LABEL)
+            .color(tk.text).wrap().shrink())
+        .child(el().key(format!("{key}-spacer")).grow(1.0))
+        .child(el::icon(IconSource::from(&rune_kit::glyphs::CHEVRON_DOWN), 12.0)
+            .color(tk.text_secondary));
+    let trigger = {
+        #[cfg(desktop)]
+        {
+            if popup_menu_supported() {
+                trigger.on_press(move |_st: &mut State, tx: &mut Tx| {
+                    let mut menu = theme_styled(PopupMenu::new(), dark);
+                    for (i, o) in options.iter().enumerate() {
+                        menu = menu.item(PopupItem::new(format!("{key}-opt-{i}"), o.to_string())
+                            .checked(i == cur));
+                    }
+                    tx.popup_menu(menu, format!("{key}-trigger"), move |st: &mut State, picked, _| {
+                        if let Some(p) = picked {
+                            if let Some(idx) = p.rsplit_once("-opt-").and_then(|(_, b)| b.parse::<usize>().ok()) {
+                                pick(st, idx);
+                            }
+                        }
+                    });
+                })
+            } else {
+                // Native popups unsupported (Linux): cycle like wasm.
+                cycle_trigger(trigger, options, cur, pick)
+            }
+        }
+        #[cfg(not(desktop))]
+        {
+            let _ = dark;
+            cycle_trigger(trigger, options, cur, pick)
+        }
+    };
+    preference_row(key, icon, String::from(label), None, trigger, tk)
+}
+
+/// Cycle fallback for platforms without native popup menus: each press
+/// moves to the next option (the trigger keeps showing the current value).
+fn cycle_trigger(trigger: El, options: Vec<String>, cur: usize, pick: fn(&mut State, usize)) -> El {
+    trigger.on_press(move |st: &mut State| {
+        let next = if options.is_empty() { 0 } else { (cur + 1) % options.len() };
+        pick(st, next);
+    })
+}
+
+/// A real Switch in the web appearance (rune-kit `Switch::web`, the port
+/// of EdgeEver's `switch.css` 24×16 track + 12 px thumb), tinted to the
+/// neutral charcoal palette (`tk.primary` = EdgeEver `--switch-track-on`
+/// #525252), never the brand green. The kit draws hover/press stretch and
+/// the thumb slide animation.
+fn switch_control(key: &'static str, on: bool, dark: bool, primary: Color,
+    toggle: impl Fn(&mut Settings) + 'static) -> El {
+    let k = rune_kit::Kit::neutral(dark);
+    rune_kit::Switch::new(on)
+        .key(key)
+        .web()
+        .track_on_color(primary)
+        .on_toggle(move |st: &mut State| st.set_settings(&toggle))
+        .build(&k)
+}
+
+/// An action "button" styled as EdgeEver's outline Button: bordered pill
+/// with a hover wash; `danger` renders the red destructive style (sign
+/// out, empty trash).
+fn action_link(key: &'static str, label: &'static str, danger: bool, tk: &TokenTable, act: fn(&mut State)) -> El {
+    text(String::from(label)).key(key)
+        .font(type_::LABEL)
+        .color(if danger { tk.danger } else { tk.text })
+        .px(12.0).py(5.0)
+        .radius(radius::SM)
+        .border(1.0, if danger { tk.danger } else { tk.border })
+        .hover(tk.hover)
+        .hover_motion(hover_in(), hover_out())
+        .on_press(act)
+}
+
+/// The accent swatch row control (built-in pill + one swatch per preset).
+fn accent_swatch_control(s: &State, tk: &TokenTable, dark: bool) -> El {
+    let g = &s.settings;
+    let mut swatches = row().key("set-accent-pills").gap(6.0).center_y()
+        .child(text(s.t().builtin).key("set-accent-default").font(type_::LABEL)
+            .color(if g.accent.is_none() { tk.text } else { tk.text_secondary })
+            .px(8.0).py(3.0).radius(radius::SM)
+            .fill(if g.accent.is_none() { tk.selection } else { Color::TRANSPARENT })
+            .hover(row_hover(*tk))
+            .hover_motion(hover_in(), hover_out())
+            .on_press(|st: &mut State| st.set_settings(|gg| gg.accent = None)));
+    for p in theme::ACCENT_PRESETS {
+        let id = p.id;
+        let active = g.accent.as_deref() == Some(id);
+        let swatch = theme::accent_preset_color(id, dark).unwrap_or(tk.accent);
+        swatches = swatches.child(
+            el().key(format!("set-accent-{id}")).w(22.0).h(22.0)
+                .radius(radius::SM).fill(swatch)
+                .border(if active { 2.0 } else { 1.0 },
+                    if active { tk.text } else { tk.border })
+                .hover_border(tk.text)
+                .hover_motion(hover_in(), hover_out())
+                .on_press(move |st: &mut State| {
+                    st.set_settings(|gg| gg.accent = Some(String::from(id)))
+                }));
+    }
+    swatches
+}
+
+// -- tab contents -----------------------------------------------------------
+
+/// General tab: Interface group (theme / accent / fonts / language / packs)
+/// and the Data & sync group (sync status, last-sync time, connection,
+/// auto-sync, interval, conflict policy, data directory) — EdgeEver's
+/// general + data tabs folded per noter's data model.
 #[allow(clippy::too_many_lines)]
 fn settings_tab_general(s: &State, tk: TokenTable, dark: bool) -> El {
     let t = s.t();
     let g = &s.settings;
-    let mut rows = Vec::new();
 
-    // 1. Appearance: theme (a real switch at rune's token layer, see view), body font size, language (live).
-    rows.push(settings_section("set-appearance", t.appearance, vec![
-        settings_opt_row("set-theme", t.theme,
-            &[t.follow_system, t.light, t.dark], g.theme as usize,
-            |g, i| g.theme = i as u8, tk),
-        // Accent presets (主色调): a "default" pill restoring the theme's
-        // built-in accent plus one swatch per preset (resolved for the
-        // active light/dark base). The active swatch gets a text-colored
-        // outline; the accent override is applied on top of the resolved
-        // token table app-wide (on_accent re-derived by contrast).
-        row().key("set-accent").w_full().gap(8.0).center_y()
-            .child(text(t.accent_color).key("set-accent-label")
-                .font(type_::LABEL).color(tk.text_secondary).w(120.0))
-            .child(row().key("set-accent-pills").gap(6.0).center_y()
-                .child(text(t.builtin).key("set-accent-default").font(type_::LABEL)
-                    .color(if g.accent.is_none() { tk.text } else { tk.text_secondary })
-                    .px(8.0).py(3.0).radius(radius::SM)
-                    .fill(if g.accent.is_none() { tk.selection } else { Color::TRANSPARENT })
-                    .hover(row_hover(tk))
-                    .hover_motion(hover_in(), hover_out())
-                    .on_press(|st: &mut State| st.set_settings(|gg| gg.accent = None)))
-                .children(theme::ACCENT_PRESETS.iter().map(|p| {
-                    let id = p.id;
-                    let active = g.accent.as_deref() == Some(id);
-                    let swatch = theme::accent_preset_color(id, dark)
-                        .unwrap_or(tk.accent);
-                    el().key(format!("set-accent-{id}")).w(22.0).h(22.0)
-                        .radius(radius::SM).fill(swatch)
-                        .border(if active { 2.0 } else { 1.0 },
-                            if active { tk.text } else { tk.border })
-                        .hover_border(tk.text)
-                        .hover_motion(hover_in(), hover_out())
-                        .on_press(move |st: &mut State| {
-                            st.set_settings(|gg| gg.accent = Some(String::from(id)))
-                        })
-                }).collect::<Vec<_>>())),
-        settings_opt_row("set-body-font", t.body_font,
-            &[t.small, t.medium, t.large], g.body_font as usize,
-            |g, i| g.body_font = i as u8, tk),
-        // Language pills keep their native names in both languages (self-
-        // describing choices, the usual convention for language pickers).
-        settings_opt_row("set-lang", t.lang_label,
-            &["中文", "English"], g.lang as usize,
-            |g, i| g.lang = i as u8, tk),
-        // Theme packs (desktop): pure-data JSON files under
-        // <data directory>/themes/*.json; a chosen pack overrides the
-        // built-in Light/Dark token table (it wins over the theme
-        // preference above). "Built-in" clears the choice.
-        row().key("set-pack").w_full().gap(8.0).center_y()
-            .child(text(t.theme_pack).key("set-pack-label").font(type_::LABEL)
-                .color(tk.text_secondary).w(120.0))
-            .child(row().key("set-pack-pills").gap(4.0).center_y()
-                .child(text(t.builtin).key("set-pack-builtin").font(type_::LABEL)
-                    .color(if g.theme_pack.is_none() { tk.text } else { tk.text_secondary })
-                    .px(8.0).py(3.0).radius(radius::SM)
-                    .fill(if g.theme_pack.is_none() { tk.selection } else { Color::TRANSPARENT })
-                    .hover(row_hover(tk))
-                    .hover_motion(hover_in(), hover_out())
-                    .on_press(|st: &mut State| st.set_settings(|g| g.theme_pack = None)))
-                .children(s.theme_packs.iter().enumerate().map(|(i, pack)| {
-                    let name = pack.name.clone();
-                    let active = g.theme_pack.as_ref() == Some(&pack.name);
-                    // Packs that failed the WCAG contrast gate stay visible
-                    // but are tinted with the danger color and never applied.
-                    let invalid = !pack.warnings.is_empty();
-                    text(name.clone()).key(format!("set-pack-{i}")).font(type_::LABEL)
-                        .color(if invalid { tk.danger }
-                            else if active { tk.text }
-                            else { tk.text_secondary })
-                        .px(8.0).py(3.0).radius(radius::SM)
-                        .fill(if active { tk.selection } else { Color::TRANSPARENT })
-                        .hover(row_hover(tk))
-                        .hover_motion(hover_in(), hover_out())
-                        .on_press(move |st: &mut State| {
-                            let name = name.clone();
-                            st.set_settings(move |g| g.theme_pack = Some(name));
-                        })
-                }).collect::<Vec<_>>())),
-        // Contrast gate: one danger line per invalid pack, e.g.
-        // "highvis: contrast too low: text 3.8:1".
-        row().key("set-pack-warnings").w_full().gap(4.0)
-            .children(s.theme_packs.iter().enumerate()
-                .filter(|(_, p)| !p.warnings.is_empty())
-                .map(|(i, pack)| {
-                    text(format!("{}: {}", pack.name, pack.warnings.join("; ")))
-                        .key(format!("set-pack-warn-{i}")).font(type_::LABEL)
-                        .color(tk.danger)
-                }).collect::<Vec<_>>()),
-        settings_note(t.note_lang_font, tk),
-        settings_note(t.note_theme_packs, tk),
-    ], tk));
-    card_list(rows)
-}
+    // -- Interface group ----------------------------------------------------
+    let mut iface: Vec<El> = Vec::new();
 
-/// Editing tab: editor font size, autosave, tab width, markdown decorations.
-fn settings_tab_editing(s: &State, tk: TokenTable) -> El {
-    let t = s.t();
-    let g = &s.settings;
-    card_list(vec![
-        settings_section("set-editor", t.editor_sec, vec![
-        settings_opt_row("set-editor-font", t.font_size,
-            &[t.small, t.medium, t.large], g.editor_font as usize,
-            |g, i| g.editor_font = i as u8, tk),
-        settings_opt_row("set-autosave", t.autosave_interval,
-            &["300 ms", "800 ms", "2000 ms"],
-            match g.autosave_ms { 300 => 0, 2000 => 2, _ => 1 },
-            |g, i| g.autosave_ms = [300, 800, 2000][i], tk),
-        settings_opt_row("set-tab", t.tab_width,
-            &["2", "4", "8"],
-            match g.tab_width { 2 => 0, 8 => 2, _ => 1 },
-            |g, i| g.tab_width = [2u8, 4, 8][i], tk),
-        settings_opt_row("set-wysiwyg", t.markdown_deco,
-            &[t.on, t.off], if g.wysiwyg { 0 } else { 1 },
-            |g, i| g.wysiwyg = i == 0, tk),
-        settings_note(t.note_editor, tk),
-    ], tk)])
-}
+    // Theme: Select row with the three-way choice.
+    iface.push(select_row("set-theme", icons::sun::get(), t.theme,
+        vec![String::from(t.follow_system), String::from(t.light), String::from(t.dark)],
+        g.theme as usize,
+        |st, i| st.set_settings(|g| g.theme = i as u8),
+        &tk, dark));
 
-/// Sync tab: the full sync configuration surface — status, server, account
-/// login/logout, auto-sync, interval, sync-now, conflicts. Migrated from
-/// the old sidebar connection panel (login card) + the old Sync section;
-/// the sync engine functions are reused untouched.
-#[cfg(desktop)]
-fn settings_tab_sync(s: &State, tk: TokenTable) -> El {
-    let t = s.t();
-    let g = &s.settings;
-    let ui = s.sync_ui_snapshot().unwrap_or_default();
+    // Accent presets: swatch row on its own preference row.
+    iface.push(preference_row("set-accent", icons::palette::get(),
+        String::from(t.accent_color), None, accent_swatch_control(s, &tk, dark), &tk));
 
-    let mut rows = Vec::new();
+    // Body font size.
+    iface.push(select_row("set-body-font", icons::type_icon::get(), t.body_font,
+        vec![String::from(t.small), String::from(t.medium), String::from(t.large)],
+        g.body_font as usize,
+        |st, i| st.set_settings(|g| g.body_font = i as u8),
+        &tk, dark));
 
-    // Status row (from the chip state machine) + "sync now" action.
-    let status = if ui.syncing {
-        String::from(t.syncing)
-    } else if let Some(err) = &ui.error {
-        t.last_sync_failed(err)
-    } else if ui.sse_live {
-        String::from(t.sse_live)
-    } else if let Some(email) = &ui.email {
-        t.click_to_sync(email)
-    } else if s.sync.is_some() {
-        String::from(t.sync_chip)
-    } else {
-        String::from(t.local_library_mode)
+    // Language (self-describing native names, both languages).
+    iface.push(preference_row("set-lang", icons::globe::get(),
+        String::from(t.lang_label), Some(String::from(t.note_lang_font)),
+        select_row("set-lang", icons::globe::get(), t.lang_label,
+            vec![String::from("中文"), String::from("English")],
+            g.lang as usize,
+            |st, i| st.set_settings(|g| g.lang = i as u8),
+            &tk, dark),
+        &tk));
+
+    // Theme packs (desktop): built-in + discovered packs; the contrast-gate
+    // failures render as danger lines under the card.
+    let pack_options = std::iter::once(String::from(t.builtin))
+        .chain(s.theme_packs.iter().map(|p| p.name.clone()))
+        .collect::<Vec<_>>();
+    let cur_pack = match g.theme_pack.as_ref() {
+        None => 0usize,
+        Some(name) => s.theme_packs.iter().position(|p| p.name == *name).map(|i| i + 1).unwrap_or(0),
     };
-    let mut status_row = row().key("set-sync-status").w_full().gap(8.0).center_y()
-        .child(text(t.sync_status).key("set-sync-status-label")
-            .font(type_::LABEL).color(tk.text_secondary).w(120.0))
-        .child(text(status).key("set-sync-status-value")
-            .font(type_::BODY).color(tk.text).wrap());
-    if ui.syncing {
-        status_row = status_row.child(el().key("set-sync-status-dot").w(8.0).h(8.0)
-            .radius(4.0).fill(tk.text_secondary).looping(LoopSpec::opacity(1.6, 0.0, 1.0, 0.35)));
-    }
-    rows.push(settings_section("set-sync-status-card", t.sync_sec, {
-        let mut sec = vec![status_row];
-        // Manual sync button (desktop, wired sync only).
+    iface.push(preference_row("set-pack", icons::layers::get(),
+        String::from(t.theme_pack), Some(String::from(t.note_theme_packs)),
+        select_row("set-pack", icons::layers::get(), t.theme_pack,
+        pack_options, cur_pack,
+        |st, i| {
+            let name = if i == 0 { None } else { st.theme_packs.get(i - 1).map(|p| p.name.clone()) };
+            st.set_settings(move |g| g.theme_pack = name);
+        },
+        &tk, dark), &tk));
+
+    let mut general = group_card("set-iface", String::from(t.group_interface), iface, &tk);
+
+    // -- Data & sync group ----------------------------------------------------
+    let mut data: Vec<El> = Vec::new();
+
+    #[cfg(desktop)]
+    {
+        let ui = s.sync_ui_snapshot().unwrap_or_default();
+
+        // Sync status (from the chip state machine) + a pulse while syncing.
+        let status = if ui.syncing {
+            String::from(t.syncing)
+        } else if let Some(err) = &ui.error {
+            t.last_sync_failed(err)
+        } else if ui.sse_live {
+            String::from(t.sse_live)
+        } else if let Some(email) = &ui.email {
+            t.click_to_sync(email)
+        } else if s.sync.is_some() {
+            String::from(t.sync_chip)
+        } else {
+            String::from(t.local_library_mode)
+        };
+        data.push(preference_row("set-sync-status", icons::cloud::get(),
+            String::from(t.sync_status), None,
+            row().key("set-sync-status-side").gap(8.0).center_y()
+                .child(text(status).key("set-sync-status-value")
+                    .font(settings::ITEM_TITLE).color(tk.text_secondary).wrap().shrink())
+                .children(if ui.syncing {
+                    vec![el().key("set-sync-status-dot").w(8.0).h(8.0).radius(4.0)
+                        .fill(tk.text_secondary)
+                        .looping(LoopSpec::opacity(1.6, 0.0, 1.0, 0.35))]
+                } else { Vec::new() }),
+            &tk));
+
+        // Last successful round's completion time.
+        let last = ui.at_unix
+            .map(fmt_date)
+            .unwrap_or_else(|| String::from(t.never_synced));
+        data.push(preference_row("set-sync-last", IconSource::from(&rune_kit::glyphs::CLOCK),
+            String::from(t.last_sync_time), Some(String::from(t.sync_sec)),
+            text(last).key("set-sync-last-value")
+                .font(settings::ITEM_TITLE).color(tk.text_secondary),
+            &tk));
+
+        // Manual sync action when wired.
         if s.sync.is_some() {
-            sec.push(text(t.sync_now).key("set-sync-now").font(type_::LABEL)
-                .color(tk.text).px(10.0).py(4.0).radius(radius::SM)
-                .fill(tk.selection)
-                .on_press(|st: &mut State| st.desktop_sync_now()));
+            data.push(preference_row("set-sync-now", icons::refresh::get(),
+                String::from(t.sync_now), None,
+                action_link("set-sync-now-btn", t.sync_now, false, &tk,
+                    |st: &mut State| st.desktop_sync_now()),
+                &tk));
         }
-        sec
-    }, tk));
 
-    // Connection: server + login form (email / password / sign in) or the
-    // signed-in account + sign out. Semantics migrated verbatim from the
-    // old connection panel (`sync_panel`), EdgeEver account-card styling.
-    let mut conn_rows = vec![
-        settings_input_row("set-sync-server", t.server_address, &s.sync_server,
-            |st| &mut st.sync_server, tk),
-    ];
-    if ui.email.is_some() {
-        conn_rows.push(settings_info_row("set-sync-account", t.current_account,
-            ui.email.clone().unwrap_or_default(), tk));
-        // Danger zone: sign out (EdgeEver AccountInfoCard's red logout).
-        conn_rows.push(
-            text(t.sign_out).key("set-logout").font(type_::LABEL)
-                .color(tk.danger).px(10.0).py(4.0).radius(radius::SM)
-                .fill(tk.control_track)
-                .on_press(|st: &mut State| st.desktop_logout()));
-    } else {
-        conn_rows.push(settings_input_row("set-sync-email", t.email, &s.sync_email,
-            |st| &mut st.sync_email, tk));
-        conn_rows.push(settings_input_row("set-sync-pass", t.password, &s.sync_pass,
-            |st| &mut st.sync_pass, tk));
-        conn_rows.push(
-            text(if ui.login_error.is_some() { t.signing_in } else { t.sign_in })
-                .key("set-sync-login").font(type_::LABEL).color(tk.on_primary)
-                .px(14.0).py(5.0).radius(radius::SM).fill(tk.primary)
-                .on_press(|st: &mut State| st.desktop_login()));
-    }
-    if let Some(err) = &ui.login_error {
-        conn_rows.push(settings_note(err, tk));
-    }
-    if !ui.conflict_paths.is_empty() {
-        conn_rows.push(settings_note(t.conflict_files_title, tk));
-        for (i, p) in ui.conflict_paths.iter().enumerate() {
-            conn_rows.push(text(p.clone()).key(format!("set-sync-conflict-{i}"))
-                .font(type_::BODY).color(tk.danger).wrap());
+        // Conflict copies found by past rounds, under the policy explainer.
+        if !ui.conflict_paths.is_empty() {
+            data.push(preference_row("set-sync-conflict-title",
+                IconSource::from(&rune_kit::glyphs::FILE),
+                String::from(t.conflict_files_title), None, el(), &tk));
+            for (i, p) in ui.conflict_paths.iter().enumerate() {
+                data.push(info_row("set-sync-conflict", IconSource::from(&rune_kit::glyphs::FILE),
+                    t.conflict_files_title, p.clone(), &tk));
+                let _ = i;
+            }
         }
+
+        // Connection: server + login form or the signed-in account.
+        data.push(input_row("set-sync-server", icons::cloud::get(), t.server_address,
+            &s.sync_server, |st| &mut st.sync_server, &tk));
+        if let Some(email) = &ui.email {
+            data.push(preference_row("set-sync-account", icons::user::get(),
+                String::from(t.current_account), None,
+                text(email.to_string()).key("set-sync-account-value")
+                    .font(settings::ITEM_TITLE).color(tk.text_secondary),
+                &tk));
+            // Danger zone: red destructive sign-out row.
+            data.push(preference_row("set-logout", icons::logout::get(),
+                String::from(t.sign_out), None,
+                action_link("set-logout-btn", t.sign_out, true, &tk,
+                    |st: &mut State| st.desktop_logout()),
+                &tk));
+        } else {
+            data.push(input_row("set-sync-email", icons::user::get(), t.email,
+                &s.sync_email, |st| &mut st.sync_email, &tk));
+            data.push(input_row("set-sync-pass", icons::key::get(), t.password,
+                &s.sync_pass, |st| &mut st.sync_pass, &tk));
+            data.push(preference_row("set-sync-login", icons::user::get(),
+                String::from(t.sign_in), None,
+                action_link("set-sync-login-btn", t.sign_in, false, &tk,
+                    |st: &mut State| st.desktop_login()),
+                &tk));
+        }
+        if let Some(err) = &ui.login_error {
+            data.push(info_row("set-sync-login-err", IconSource::from(&rune_kit::glyphs::WARNING),
+                t.sign_in, err.clone(), &tk));
+        }
+        // Server hint under the connection rows (EdgeEver muted note).
+        data.push(preference_row("set-server-hint", IconSource::from(&rune_kit::glyphs::INFO),
+            String::from(t.server_hint), None, el(), &tk));
     }
-    rows.push(settings_section("set-sync-connection", t.account, conn_rows, tk));
 
-    // Options: auto-sync gate + interval + data directory.
-    let mut opt_rows = vec![
-        settings_opt_row("set-auto-sync", t.auto_sync,
-            &[t.on, t.off], if g.auto_sync { 0 } else { 1 },
-            |g, i| g.auto_sync = i == 0, tk),
-        settings_opt_row("set-sync-interval", t.sync_interval,
-            &[t.off, "30 s", "1 min", "5 min"], g.sync_interval.min(3) as usize,
-            |g, i| g.sync_interval = i as u8, tk),
-        settings_info_row("set-sync-home", t.data_directory,
-            noter_home().display().to_string(), tk),
-    ];
-    opt_rows.push(settings_note(t.server_hint, tk));
-    rows.push(settings_section("set-sync-options", t.sync_sec, opt_rows, tk));
+    // Conflict-policy explainer row (the sync engine keeps both copies).
+    data.push(preference_row("set-conflict", IconSource::from(&rune_kit::glyphs::WARNING),
+        String::from(t.conflict_policy), Some(String::from(t.conflict_policy_desc)),
+        el(), &tk));
 
-    card_list(rows)
+    // Auto-sync: a real Switch with a description.
+    data.push(preference_row("set-auto-sync", icons::refresh::get(),
+        String::from(t.auto_sync), Some(String::from(t.auto_sync_desc)),
+        switch_control("set-auto-sync-sw", g.auto_sync, dark, tk.primary, |g| g.auto_sync = !g.auto_sync),
+        &tk));
+
+    // Sync interval.
+    data.push(select_row("set-sync-interval", IconSource::from(&rune_kit::glyphs::CLOCK),
+        t.sync_interval,
+        vec![String::from(t.off), String::from("30 s"), String::from("1 min"), String::from("5 min")],
+        g.sync_interval.min(3) as usize,
+        |st, i| st.set_settings(|g| g.sync_interval = i as u8),
+        &tk, dark));
+
+    // Data directory: the path + an open-in-file-manager action (desktop).
+    #[cfg(desktop)]
+    {
+        let home = noter_home();
+        data.push(preference_row("set-sync-home", icons::folder::get(),
+            String::from(t.data_directory), Some(String::from(t.data_dir_desc)),
+            row().key("set-sync-home-side").gap(8.0).center_y()
+                .child(text(home.display().to_string()).key("set-sync-home-path")
+                    .font(type_::MONO_CAPTION).color(tk.text_secondary).wrap().shrink())
+                .child(text(String::from(t.open_folder)).key("set-sync-home-open")
+                    .font(type_::LABEL).color(tk.text)
+                    .px(12.0).py(5.0).radius(radius::SM)
+                    .border(1.0, tk.border).hover(tk.hover)
+                    .hover_motion(hover_in(), hover_out())
+                    .href(format!("file://{}", home.display()))),
+            &tk));
+    }
+    #[cfg(not(desktop))]
+    {
+        data.push(info_row("set-sync-server", icons::cloud::get(), t.server_address,
+            s.server_display(), &tk));
+        data.push(info_row("set-sync-home", icons::folder::get(), t.data_directory,
+            String::from(t.desktop_only), &tk));
+    }
+
+    general = general.child(group_card("set-data", String::from(t.group_data), data, &tk));
+    general
 }
 
-/// Sync tab on wasm: no sync stack, one explanatory card.
-#[cfg(not(desktop))]
-fn settings_tab_sync(s: &State, tk: TokenTable) -> El {
+/// Editing tab: editor group as one preference card (font size, autosave,
+/// tab width, markdown decorations switch).
+fn settings_tab_editing(s: &State, tk: TokenTable, dark: bool) -> El {
     let t = s.t();
-    card_list(vec![
-        settings_section("set-sync", t.sync_sec, vec![
-            settings_info_row("set-sync-server", t.server_address, s.server_display(), tk),
-            settings_opt_row("set-auto-sync", t.auto_sync,
-                &[t.on, t.off], if s.settings.auto_sync { 0 } else { 1 },
-                |g, i| g.auto_sync = i == 0, tk),
-            settings_info_row("set-sync-interval", t.sync_interval,
-                String::from(t.desktop_only), tk),
-            settings_info_row("set-sync-home", t.data_directory,
-                String::from(t.desktop_only), tk),
-        ], tk),
-    ])
+    let g = &s.settings;
+    let mut rows: Vec<El> = Vec::new();
+
+    rows.push(select_row("set-editor-font", icons::type_icon::get(), t.font_size,
+        vec![String::from(t.small), String::from(t.medium), String::from(t.large)],
+        g.editor_font as usize,
+        |st, i| st.set_settings(|g| g.editor_font = i as u8),
+        &tk, dark));
+
+    rows.push(select_row("set-autosave", IconSource::from(&rune_kit::glyphs::CLOCK),
+        t.autosave_interval,
+        vec![String::from("300 ms"), String::from("800 ms"), String::from("2000 ms")],
+        match g.autosave_ms { 300 => 0, 2000 => 2, _ => 1 },
+        |st, i| st.set_settings(|g| g.autosave_ms = [300, 800, 2000][i]),
+        &tk, dark));
+
+    rows.push(select_row("set-tab", icons::indent::get(), t.tab_width,
+        vec![String::from("2"), String::from("4"), String::from("8")],
+        match g.tab_width { 2 => 0, 8 => 2, _ => 1 },
+        |st, i| st.set_settings(|g| g.tab_width = [2u8, 4, 8][i]),
+        &tk, dark));
+
+    // Markdown decorations: a real Switch with a description.
+    rows.push(preference_row("set-wysiwyg", icons::wand::get(),
+        String::from(t.markdown_deco), Some(String::from(t.note_editor)),
+        switch_control("set-wysiwyg-sw", g.wysiwyg, dark, tk.primary, |g| g.wysiwyg = !g.wysiwyg),
+        &tk));
+
+    group_card("set-editor", String::from(t.group_editor), rows, &tk)
 }
 
-/// Account tab (desktop shows the live account; wasm a note only).
-fn settings_tab_account(s: &State, tk: TokenTable) -> El {
+/// Account tab: avatar placeholder (initial monogram) + email display +
+/// sign-out danger row (EdgeEver AccountInfoCard in noter's data model).
+fn settings_tab_account(s: &State, tk: TokenTable, _dark: bool) -> El {
     let t = s.t();
     #[cfg(desktop)]
-    let account = match s.sync_ui_snapshot() {
-        Some(ui) => ui.email.unwrap_or_else(|| String::from(t.not_signed_in)),
-        None => String::from(t.local_library_mode),
+    let (email, signed_in) = match s.sync_ui_snapshot() {
+        Some(ui) => match ui.email {
+            Some(e) => (e, true),
+            None => (String::from(t.not_signed_in), false),
+        },
+        None => (String::from(t.local_library_mode), false),
     };
     #[cfg(not(desktop))]
-    let account = String::from(t.wasm_no_sync_account);
-    let mut account_rows = vec![
-        settings_info_row("set-account", t.current_account, account, tk),
-    ];
+    let (email, signed_in) = (String::from(t.wasm_no_sync_account), false);
+
+    let mut rows: Vec<El> = Vec::new();
+
+    // Avatar placeholder: the email's initial in a neutral circle, next to
+    // the address itself.
+    let display_email = if email.is_empty() { String::from(t.email_hidden) } else { email.clone() };
+    // Empty email → the "N" monogram placeholder (avatar_placeholder).
+    let initial = if email.is_empty() {
+        t.avatar_placeholder.chars().next().unwrap_or('N')
+    } else {
+        display_email.chars().next().unwrap_or('N').to_ascii_uppercase()
+    };
+    rows.push(preference_row("set-account", icons::user::get(),
+        display_email.to_string(), None,
+        el().key("set-account-avatar").w(36.0).h(36.0).radius(18.0)
+            .fill(tk.selection).border(1.0, tk.border).center()
+            .child(text(String::from(initial)).key("set-account-initial")
+                .font(type_::TITLE).color(tk.text_secondary)),
+        &tk));
+
+    rows.push(info_row("set-account-status", icons::cloud::get(), t.sync_status,
+        if signed_in { String::from(t.sse_live) } else { String::from(t.local_library_mode) },
+        &tk));
+
     #[cfg(desktop)]
-    if s.sync_ui_snapshot().is_some_and(|ui| ui.email.is_some()) {
-        account_rows.push(
-            text(t.sign_out).key("set-logout").font(type_::LABEL)
-                .color(tk.danger).px(10.0).py(4.0).radius(radius::SM)
-                .fill(tk.control_track)
-                .on_press(|st: &mut State| st.desktop_logout()));
+    if signed_in {
+        rows.push(preference_row("set-logout", icons::logout::get(),
+            String::from(t.sign_out), None,
+            action_link("set-logout-btn", t.sign_out, true, &tk,
+                |st: &mut State| st.desktop_logout()),
+            &tk));
     }
-    card_list(vec![settings_section("set-account-card", t.account, account_rows, tk)])
+
+    group_card("set-account-card", String::from(t.group_account), rows, &tk)
 }
 
-/// AI tab: provider / base URL / model / key (no plaintext echo), saved to
-/// the local settings file.
-fn settings_tab_ai(s: &State, tk: TokenTable) -> El {
+/// AI tab: provider / base URL / model / key as unified preference rows,
+/// saved to the local settings file (no plaintext echo of the key).
+fn settings_tab_ai(s: &State, tk: TokenTable, dark: bool) -> El {
     let t = s.t();
     let g = &s.settings;
-    card_list(vec![settings_section("set-ai-card", "AI", vec![
-        settings_opt_row("set-ai-provider", t.provider,
-            &["OpenAI-compatible", "Anthropic", "Ollama"], g.ai_provider as usize,
-            |g, i| g.ai_provider = i as u8, tk),
-        settings_input_row("set-ai-base", t.base_url, &s.ai_base_edit,
-            |st| &mut st.ai_base_edit, tk),
-        settings_input_row("set-ai-model", t.model, &s.ai_model_edit,
-            |st| &mut st.ai_model_edit, tk),
-        settings_input_row("set-ai-key", t.api_key, &s.ai_key_edit,
-            |st| &mut st.ai_key_edit, tk),
-        settings_info_row("set-ai-key-state", t.key_status,
-            if g.ai_key.is_empty() { String::from(t.not_set) } else { String::from(t.set) }, tk),
-        row().key("set-ai-actions").w_full().gap(8.0).center_y()
-            .child(text(t.save_ai).key("set-ai-save")
-                .font(type_::LABEL).color(tk.text).px(10.0).py(4.0)
-                .radius(radius::SM).fill(tk.selection)
-                .on_press(|st: &mut State| st.save_ai_settings()))
-            .child(settings_note(t.note_ai, tk)),
-    ], tk)])
+    let mut rows: Vec<El> = Vec::new();
+
+    rows.push(select_row("set-ai-provider", icons::sparkle::get(), t.provider,
+        vec![String::from("OpenAI-compatible"), String::from("Anthropic"), String::from("Ollama")],
+        g.ai_provider as usize,
+        |st, i| st.set_settings(|g| g.ai_provider = i as u8),
+        &tk, dark));
+    rows.push(input_row("set-ai-base", icons::cloud::get(), t.base_url,
+        &s.ai_base_edit, |st| &mut st.ai_base_edit, &tk));
+    rows.push(input_row("set-ai-model", icons::wand::get(), t.model,
+        &s.ai_model_edit, |st| &mut st.ai_model_edit, &tk));
+    rows.push(input_row("set-ai-key", icons::key::get(), t.api_key,
+        &s.ai_key_edit, |st| &mut st.ai_key_edit, &tk));
+    rows.push(info_row("set-ai-key-state", icons::key::get(), t.key_status,
+        if g.ai_key.is_empty() { String::from(t.not_set) } else { String::from(t.set) },
+        &tk));
+
+    rows.push(preference_row("set-ai-save", icons::check::get(),
+        String::from(t.save_ai), Some(String::from(t.note_ai)),
+        action_link("set-ai-save-btn", t.save_ai, false, &tk,
+            |st: &mut State| st.save_ai_settings()),
+        &tk));
+
+    group_card("set-ai-card", String::from(t.group_ai), rows, &tk)
 }
 
-/// Plugins tab: discovered registry (desktop, wasmtime host); wasm shows an
-/// explanatory note only.
+/// Plugins tab (desktop): one row per discovered plugin with a real Switch
+/// enable control and the permission badges as the row description; wasm
+/// shows the explanatory note only.
 #[cfg(desktop)]
-fn settings_tab_plugins(s: &State, tk: TokenTable) -> El {
+fn settings_tab_plugins(s: &State, tk: TokenTable, dark: bool) -> El {
     let t = s.t();
     let p = crate::plugins::lock_plugins(&s.plugins);
-    let mut plugin_rows: Vec<El> = Vec::new();
+    let mut rows: Vec<El> = Vec::new();
+
     if p.entries.is_empty() {
-        plugin_rows.push(settings_note(t.no_plugins, tk));
+        rows.push(preference_row("set-plugins-empty", IconSource::from(&rune_kit::glyphs::INFO),
+            String::from(t.no_plugins), None, el(), &tk));
     }
     for (i, e) in p.entries.iter().enumerate() {
         let name = e.manifest.name.clone();
@@ -4694,48 +4805,46 @@ fn settings_tab_plugins(s: &State, tk: TokenTable) -> El {
             .map(|l| if l == "none" { String::from(t.perm_none) } else { l.clone() })
             .collect::<Vec<_>>()
             .join(", ");
-        plugin_rows.push(
-            row().key(format!("set-plugin-{i}")).w_full().gap(8.0).center_y()
-                .child(text(format!("{} v{}", e.manifest.name, e.manifest.version))
-                    .key(format!("set-plugin-name-{i}")).font(type_::BODY).color(tk.text))
-                .child(text(badges).key(format!("set-plugin-perms-{i}"))
-                    .font(type_::LABEL).color(tk.text_secondary))
-                .child(el().key(format!("set-plugin-spacer-{i}")).grow(1.0))
-                .child(text(if enabled { t.on } else { t.off })
-                    .key(format!("set-plugin-toggle-{i}")).font(type_::LABEL)
-                    .color(if enabled { tk.text } else { tk.text_secondary })
-                    .px(8.0).py(3.0).radius(radius::SM).fill(tk.selection)
-                    .on_press(move |st: &mut State| {
-                        crate::plugins::lock_plugins(&st.plugins)
-                            .set_enabled(&name, !enabled);
-                    })),
-        );
+        let k = rune_kit::Kit::neutral(dark);
+        let sw = rune_kit::Switch::new(enabled)
+            .key(format!("set-plugin-{i}-sw"))
+            .web()
+            .track_on_color(tk.primary)
+            .on_toggle(move |st: &mut State| {
+                crate::plugins::lock_plugins(&st.plugins).set_enabled(&name, !enabled);
+            })
+            .build(&k);
+        rows.push(preference_row("set-plugin", IconSource::from(&rune_kit::glyphs::FILE_CODE),
+            format!("{} v{}", e.manifest.name, e.manifest.version), Some(badges), sw, &tk));
     }
     for (i, err) in p.load_errors.iter().enumerate() {
-        plugin_rows.push(text(err.clone()).key(format!("set-plugin-err-{i}"))
-            .font(type_::LABEL).color(tk.danger));
+        rows.push(info_row("set-plugin-err", IconSource::from(&rune_kit::glyphs::WARNING),
+            t.plugins_sec, err.clone(), &tk));
+        let _ = i;
     }
-    plugin_rows.push(settings_note(t.note_plugins, tk));
-    card_list(vec![settings_section("set-plugins", t.plugins_sec, plugin_rows, tk)])
+    rows.push(preference_row("set-plugins-note", IconSource::from(&rune_kit::glyphs::INFO),
+        String::from(t.note_plugins), None, el(), &tk));
+
+    group_card("set-plugins", String::from(t.group_plugins), rows, &tk)
 }
 
 /// Plugins tab on wasm.
 #[cfg(not(desktop))]
-fn settings_tab_plugins(s: &State, tk: TokenTable) -> El {
+fn settings_tab_plugins(s: &State, tk: TokenTable, _dark: bool) -> El {
     let t = s.t();
-    card_list(vec![settings_section("set-plugins", t.plugins_sec, vec![
-        settings_note(t.plugins_wasm_note, tk),
-    ], tk)])
+    group_card("set-plugins", String::from(t.group_plugins), vec![
+        preference_row("set-plugins-note", IconSource::from(&rune_kit::glyphs::INFO),
+            String::from(t.plugins_wasm_note), None, el(), &tk),
+    ], &tk)
 }
 
-/// Shortcuts tab: generated from the central SHORTCUTS table (the same
-/// source that binds the window-level handlers in `handle_shortcut`).
-fn settings_tab_shortcuts(s: &State, tk: TokenTable) -> El {
+/// Shortcuts tab: one preference row per shortcut (the action as the row
+/// title, the key combo as a mono value).
+fn settings_tab_shortcuts(s: &State, tk: TokenTable, _dark: bool) -> El {
     let t = s.t();
-    let mut key_rows = vec![settings_info_row(
-        "set-keys-note", t.shortcuts_note_label,
-        String::from(t.shortcuts_note_value), tk),
-    ];
+    let mut rows: Vec<El> = Vec::new();
+    rows.push(info_row("set-keys-note", IconSource::from(&rune_kit::glyphs::INFO),
+        t.shortcuts_note_label, String::from(t.shortcuts_note_value), &tk));
     for def in SHORTCUTS {
         let action = match def.label {
             "Ctrl+S" => t.key_save,
@@ -4751,32 +4860,30 @@ fn settings_tab_shortcuts(s: &State, tk: TokenTable) -> El {
             "Ctrl+\\" => t.key_sidebar,
             _ => t.key_search,
         };
-        key_rows.push(settings_info_row(
-            &format!("set-key-{}", def.label),
-            def.label,
-            format!("{action} ({})", if def.bound { t.bound } else { t.unbound }),
-            tk,
-        ));
+        rows.push(preference_row("set-key", IconSource::from(&rune_kit::glyphs::KEYBOARD),
+            action.to_string(),
+            Some(format!("{}", if def.bound { t.bound } else { t.unbound })),
+            text(def.label).key("set-key-combo").font(type_::MONO_CAPTION)
+                .color(tk.text_secondary),
+            &tk));
     }
-    card_list(vec![settings_section("set-keys", t.shortcuts_sec, key_rows, tk)])
+    group_card("set-keys", String::from(t.shortcuts_sec), rows, &tk)
 }
 
-/// System tab (EdgeEver "system" → noter "About").
-fn settings_tab_about(s: &State, tk: TokenTable) -> El {
+/// System tab (EdgeEver "system" → noter "About"): version / description /
+/// source rows.
+fn settings_tab_about(s: &State, tk: TokenTable, _dark: bool) -> El {
     let t = s.t();
-    card_list(vec![settings_section("set-about", t.about, vec![
-        settings_info_row("set-about-ver", t.version, env!("CARGO_PKG_VERSION").to_string(), tk),
-        settings_info_row("set-about-desc", t.description,
-            String::from(t.about_desc), tk),
-        settings_info_row("set-about-url", t.source,
-            "https://github.com/springeye/noter".to_string(), tk),
-    ], tk)])
+    let mut rows: Vec<El> = Vec::new();
+    rows.push(info_row("set-about-ver", IconSource::from(&rune_kit::glyphs::INFO),
+        t.version, env!("CARGO_PKG_VERSION").to_string(), &tk));
+    rows.push(info_row("set-about-desc", IconSource::from(&rune_kit::glyphs::INFO),
+        t.description, String::from(t.about_desc), &tk));
+    rows.push(info_row("set-about-url", icons::globe::get(),
+        t.source, String::from("https://github.com/springeye/noter"), &tk));
+    group_card("set-about", String::from(t.about), rows, &tk)
 }
 
-/// Wrap section cards in the scrollable content column.
-fn card_list(cards: Vec<El>) -> El {
-    col().key("settings-body").w_full().gap(8.0).children(cards)
-}
 
 /// Aggregated todo view (mockup todos.html): page header + segmented filter
 /// group + per-file group cards with muted headers, hover rows and striken
