@@ -33,8 +33,8 @@ use rune::tok::{radius, type_, TextStyle};
 #[cfg(desktop)]
 use rune::{PopupItem, PopupMenu, PopupMenuStyle};
 use rune::{
-    Anim, AppSpec, Color, Curve, Cx, Easing, El, IconSource, Key, KeyEvent,
-    PointerPress, ScrollSpec, TextEdit, Transition, Tx, col, el, row, text, text_input,
+    Anim, AppSpec, Color, Curve, Cx, Drag, Easing, El, IconSource, Key, KeyEvent,
+    Phase, PointerPress, ScrollSpec, TextEdit, Transition, Tx, col, el, row, text, text_input,
 };
 #[cfg(desktop)]
 use rune::LoopSpec;
@@ -720,6 +720,8 @@ struct State {
     ai_base_edit: TextEdit,
     ai_model_edit: TextEdit,
     ai_key_edit: TextEdit,
+    /// Pane-geometry persistence lives in `settings` (sidebar_width /
+    /// list_width / sidebar_collapsed); see `crate::geometry`.
     #[cfg_attr(not(desktop), allow(dead_code))]
     #[cfg(not(desktop))]
     save: (),
@@ -1436,6 +1438,63 @@ enum SyncPress {
 }
 
 // ---------------------------------------------------------------------------
+// EdgeEver three-pane geometry (ui-spec §2): draggable column widths and the
+// 56px icon rail. Pure functions are unit-tested below.
+// ---------------------------------------------------------------------------
+
+pub(crate) mod geometry {
+    /// Sidebar default width (EdgeEver `DEFAULT_NOTEBOOK_SIDEBAR_WIDTH_PX`).
+    pub(crate) const SIDEBAR_DEFAULT_W: f32 = 240.0;
+    /// Sidebar minimum expanded width (`MIN_NOTEBOOK_SIDEBAR_WIDTH_PX`).
+    pub(crate) const SIDEBAR_MIN_W: f32 = 180.0;
+    /// Sidebar maximum width (`MAX_NOTEBOOK_SIDEBAR_WIDTH_PX`).
+    pub(crate) const SIDEBAR_MAX_W: f32 = 420.0;
+    /// Collapsed icon-rail width (EdgeEver `3.5rem` / 56px).
+    pub(crate) const SIDEBAR_RAIL_W: f32 = 56.0;
+    /// Dragging the sidebar handle to (or below) this width folds the pane
+    /// into the icon rail (the "≤ ~56px collapse" behaviour).
+    pub(crate) const SIDEBAR_COLLAPSE_AT: f32 = 72.0;
+    /// Note list default width (`DEFAULT_MEMO_LIST_WIDTH_PX`).
+    pub(crate) const LIST_DEFAULT_W: f32 = 360.0;
+    /// Note list minimum width (`MIN_MEMO_LIST_WIDTH_PX`).
+    pub(crate) const LIST_MIN_W: f32 = 300.0;
+    /// Note list nominal maximum (`MAX_MEMO_LIST_WIDTH_PX`).
+    pub(crate) const LIST_MAX_W: f32 = 800.0;
+    /// The editor pane keeps at least this width (`MIN_EDITOR_WIDTH_PX`):
+    /// when the window shrinks the list column collapses to its own
+    /// minimum first, and the existing responsive fold thresholds take
+    /// over only below that.
+    pub(crate) const EDITOR_MIN_W: f32 = 640.0;
+
+    /// Expanded sidebar width, clamped to the 180–420 range (non-finite
+    /// values fall back to the default — persisted JSON could hold NaN).
+    pub(crate) fn clamp_sidebar_w(w: f32) -> f32 {
+        if !w.is_finite() {
+            return SIDEBAR_DEFAULT_W;
+        }
+        w.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+    }
+
+    /// Note-list width clamped to 300–800 and to the window: the editor
+    /// keeps at least [`EDITOR_MIN_W`], so the list maximum shrinks to
+    /// `window − sidebar − editor_min` (never below its own minimum; the
+    /// existing responsive folds hide panes before that point).
+    pub(crate) fn clamp_list_w(w: f32, win_w: f32, sidebar_eff: f32) -> f32 {
+        if !w.is_finite() {
+            return LIST_DEFAULT_W;
+        }
+        let max = LIST_MAX_W.min((win_w - sidebar_eff - EDITOR_MIN_W).max(LIST_MIN_W));
+        w.clamp(LIST_MIN_W, max)
+    }
+
+    /// Effective (drawn) sidebar width: the rail width when collapsed,
+    /// otherwise the clamped stored width.
+    pub(crate) fn sidebar_effective_w(collapsed: bool, stored: f32) -> f32 {
+        if collapsed { SIDEBAR_RAIL_W } else { clamp_sidebar_w(stored) }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // User settings: persisted to NOTER_HOME/.noter-settings.json on desktop;
 // wasm keeps in-memory defaults (no fs).
 // ---------------------------------------------------------------------------
@@ -1487,6 +1546,14 @@ struct Settings {
     /// the in-memory demo value.
     #[cfg_attr(desktop, serde(skip_serializing))]
     ai_key: String,
+    /// Sidebar column width in points (EdgeEver spec §2: default 240,
+    /// draggable 180–420). Clamped on load and before use.
+    sidebar_width: f32,
+    /// Note-list column width in points (default 360, draggable 300–800,
+    /// clamped so the editor keeps >= 640).
+    list_width: f32,
+    /// Sidebar collapsed to the 56px icon rail?
+    sidebar_collapsed: bool,
 }
 
 impl Default for Settings {
@@ -1512,6 +1579,9 @@ impl Default for Settings {
             ai_base_url: String::new(),
             ai_model: String::new(),
             ai_key: String::new(),
+            sidebar_width: crate::geometry::SIDEBAR_DEFAULT_W,
+            list_width: crate::geometry::LIST_DEFAULT_W,
+            sidebar_collapsed: false,
         }
     }
 }
@@ -1545,6 +1615,10 @@ fn load_settings() -> Settings {
     if s.ai_key.is_empty() {
         s.ai_key = crate::secure_store::load_ai_key().unwrap_or_default();
     }
+    // Pane geometry (spec §2): clamp persisted widths into the legal
+    // ranges so old or hand-edited files cannot produce unusable panes.
+    s.sidebar_width = crate::geometry::clamp_sidebar_w(s.sidebar_width);
+    s.list_width = crate::geometry::clamp_list_w(s.list_width, f32::INFINITY, 0.0);
     s
 }
 
@@ -2833,6 +2907,38 @@ impl State {
         self.plugins_menu_open = false;
     }
 
+    // -- pane geometry (EdgeEver spec §2) ------------------------------------
+
+    /// Persist the settings file (best-effort, desktop only). Used by the
+    /// pane-geometry drags: width changes write through on pointer-up like
+    /// EdgeEver's `save_widths`, not on every move frame.
+    fn persist_settings(&mut self) {
+        #[cfg(desktop)]
+        save_settings(&self.settings);
+        #[cfg(not(desktop))]
+        {
+            // wasm keeps geometry in memory only (no fs).
+        }
+    }
+
+    /// Toggle the sidebar between the icon rail and the expanded pane.
+    fn toggle_sidebar_collapsed(&mut self) {
+        self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+        self.persist_settings();
+    }
+
+    /// One sidebar-handle drag step: widths at or below
+    /// [`SIDEBAR_COLLAPSE_AT`] fold the pane into the rail; anything above
+    /// re-expands (and clamps) it.
+    fn drag_sidebar_width(&mut self, target: f32) {
+        if target <= crate::geometry::SIDEBAR_COLLAPSE_AT {
+            self.settings.sidebar_collapsed = true;
+        } else {
+            self.settings.sidebar_collapsed = false;
+            self.settings.sidebar_width = crate::geometry::clamp_sidebar_w(target);
+        }
+    }
+
     // -- settings page -------------------------------------------------------
 
     /// Mutate the settings and apply the live side effects that read them
@@ -3505,18 +3611,52 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // outline folds first, then the preview pane hides, then the note
             // list narrows — the tree column is always present.
             let (win_w, _) = cx.window_size();
-            // EdgeEver column geometry: sidebar and list are both ~305 pt
-            // (1:1), the editor takes the rest (>=3x). The collapse
-            // thresholds shift accordingly so the panes keep readable
-            // minimums on small windows.
+            // EdgeEver column geometry (spec §2): the sidebar is drag-resizable
+            // (180–420, 56px rail when collapsed), the list 300–800 clamped so
+            // the editor keeps >= 640; both via 6px drag handles.
+            let sidebar_collapsed = s.settings.sidebar_collapsed;
+            let sidebar_eff =
+                crate::geometry::sidebar_effective_w(sidebar_collapsed, s.settings.sidebar_width);
+            let list_w = crate::geometry::clamp_list_w(s.settings.list_width, win_w, sidebar_eff);
             let outline_open = win_w >= 1200.0 && s.outline_open;
             let show_preview = win_w >= 1040.0 && s.mode != Mode::Edit;
-            let list_w = if win_w >= 1040.0 { 305.0 } else { 240.0 };
             Some(row().key("workspace").w_full().grow(1.0).min_h(0.0)
-                .child(el().key("sidebar").w(305.0).h_full()
-                    .child(sidebar(s, tk)))
+                .child(if sidebar_collapsed {
+                    el().key("sidebar-rail").w(sidebar_eff).h_full()
+                        .child(sidebar_rail(s, tk))
+                } else {
+                    el().key("sidebar").w(sidebar_eff).h_full()
+                        .child(sidebar(s, tk))
+                })
+                .children(if !sidebar_collapsed {
+                    Some(pane_resize_handle(
+                        "sidebar-handle",
+                        1.0,
+                        |st: &mut State| {
+                            if st.settings.sidebar_collapsed {
+                                crate::geometry::SIDEBAR_RAIL_W
+                            } else {
+                                st.settings.sidebar_width
+                            }
+                        },
+                        |st: &mut State, target: f32| st.drag_sidebar_width(target),
+                        tk,
+                    ))
+                } else {
+                    None
+                })
                 .child(el().key("note-list").w(list_w).h_full()
                     .child(notes_list_pane(s, tk)))
+                .child(pane_resize_handle(
+                    "list-handle",
+                    -1.0,
+                    |st: &mut State| st.settings.list_width,
+                    move |st: &mut State, target: f32| {
+                        st.settings.list_width =
+                            crate::geometry::clamp_list_w(target, win_w, sidebar_eff);
+                    },
+                    tk,
+                ))
                 .children(if s.mode != Mode::Preview {
                     Some(el().key("editor").grow(1.0).min_w(0.0).h_full()
                         .child(editor_pane(s, tk)))
@@ -3547,6 +3687,89 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // while the card painted at the bottom of the window.
         .children(rename_overlay(s, tk))
         .children(mkdir_overlay(s, tk))
+}
+
+/// A 6px-wide column-resize hot zone between two panes (EdgeEver spec §2:
+/// `w-1.5` handles with `cursor-col-resize` and a hover divider highlight).
+///
+/// `start` reads the width the drag begins from (stored in `Drag::data`);
+/// `apply` writes the dragged width (start ± travel, per `dir`); writes
+/// happen live on Move, and the settings file persists once on pointer-up
+/// (`State::persist_settings`), like EdgeEver's `save_widths`.
+fn pane_resize_handle(
+    key: &'static str,
+    dir: f32,
+    start: impl Fn(&mut State) -> f32 + 'static,
+    apply: impl Fn(&mut State, f32) + 'static,
+    tk: TokenTable,
+) -> El {
+    el().key(key).w(6.0).h_full()
+        .cursor(rune::Cursor::ResizeColumn)
+        .fill(Color::TRANSPARENT)
+        .hover(tk.selection)
+        .hover_motion(hover_in(), hover_out())
+        .on_drag(move |st: &mut State, d: &mut Drag, tx: &mut Tx| {
+            tx.instant();
+            match d.phase {
+                Phase::Down => d.data = start(st),
+                Phase::Move => apply(st, d.data + dir * d.dx),
+                Phase::Up => st.persist_settings(),
+            }
+        })
+}
+
+/// Collapsed sidebar: the 56px icon rail (EdgeEver spec §2/§3). The tree and
+/// the search box are hidden; the New-note action shrinks to the 32px
+/// round brand-green FAB (still opening the type menu on desktop), and a
+/// chevron button at the bottom re-expands the pane.
+fn sidebar_rail(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    #[cfg(desktop)]
+    let dark_now = s.dark.get();
+    let fab = el().key("rail-new-fab").w(32.0).h(32.0)
+        .radius(16.0).center_y()
+        .fill(rune::hex("#12C578").expect("valid hex"))
+        .gradient(rune::hex("#36D98E").expect("valid hex"), rune::hex("#12C578").expect("valid hex"))
+        .hover_brightness(1.08).hover_motion(hover_in(), hover_out())
+        .press_scale(0.97).press_motion(hover_in(), hover_out())
+        .on_press(move |st: &mut State, tx: &mut Tx| {
+            #[cfg(desktop)]
+            {
+                let t = st.t();
+                let menu = crate::theme_styled(
+                    PopupMenu::new()
+                        .item(PopupItem::new("new-note", t.new_note))
+                        .item(PopupItem::new("new-root-dir", t.new_note_root_dir)),
+                    dark_now,
+                );
+                tx.popup_menu(menu, "rail-new-fab", |st: &mut State, picked, _| {
+                    match picked {
+                        Some("new-note") => st.create_note_in(st.current_dir()),
+                        Some("new-root-dir") => st.begin_new_dir(String::new()),
+                        _ => {}
+                    }
+                });
+            }
+            #[cfg(not(desktop))]
+            {
+                let _ = tx;
+                st.new_menu_open = !st.new_menu_open;
+            }
+        })
+        .child(text("+").key("rail-new-fab-glyph").font(TextStyle::new(16.0, 700.0))
+            .color(rune::hex("#052E1F").expect("valid hex")));
+    let expand = text("»").key("rail-expand").font(TextStyle::new(14.0, 600.0))
+        .color(tk.text_secondary).px(10.0).py(8.0).radius(radius::MD)
+        .hover(row_hover(tk)).hover_motion(hover_in(), hover_out())
+        .on_press(|st: &mut State| st.toggle_sidebar_collapsed());
+    col().key("sidebar-rail-col").w_full().h_full()
+        .fill(tk.card).border_sides([0.0, 1.0, 0.0, 0.0], tk.border)
+        .center_y().py(12.0).gap(12.0)
+        .child(fab)
+        .child(text(t.section_notebooks).key("rail-tree-glyph").font(type_::LABEL)
+            .color(tk.text_secondary))
+        .child(el().key("rail-spacer").grow(1.0))
+        .child(expand)
 }
 
 /// Top bar: brand wordmark, mode switcher (segmented group), sync status
@@ -3593,6 +3816,13 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
     row().key("topbar").w_full().h(52.0).px(16.0).gap(16.0).center_y()
         .fill(tk.card)
         .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+        // Sidebar collapse toggle (EdgeEver spec §2: expand/collapse also
+        // via the top bar): a neutral icon button before the brand mark.
+        .child(text("☰")
+            .key("sidebar-toggle").font(TextStyle::new(15.0, 600.0))
+            .color(tk.text_secondary).px(8.0).py(6.0).radius(radius::MD)
+            .hover(row_hover(tk)).hover_motion(hover_in(), hover_out())
+            .on_press(|st: &mut State| st.toggle_sidebar_collapsed()))
         .child(row().key("brand").gap(8.0).center_y()
             .child(book_mark)
             .child(text("noter").font(TextStyle::new(16.0, 700.0)).color(tk.text)))
@@ -4466,8 +4696,9 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         .gap(4.0)
         .radius(6.0);
     let mut style = style;
-    style.row_height = 30.0;
-    style.indent = 20.0;
+    // EdgeEver spec §3: 36px rows, 14px indent per level.
+    style.row_height = 36.0;
+    style.indent = 14.0;
     style.padding = 8.0;
     style.selected = tk.selection;
     style.guide = tk.border;
@@ -6304,5 +6535,103 @@ mod hover_spin_tests {
         let (settled, t) = settle(&mut rt, 2.0);
         assert!(settled, "hover on new-note-btn must settle; still animating at t={t:.3}s");
         assert!(!rt.animating(), "runtime fully idle after hovering app view");
+    }
+}
+
+#[cfg(test)]
+mod pane_geometry_tests {
+    use super::geometry::*;
+    use super::*;
+
+    /// Sidebar clamp: default inside the range, small and large values
+    /// clamped to 180–420 (spec §2), non-finite falls back to the default.
+    #[test]
+    fn sidebar_width_clamps_to_spec_range() {
+        assert!((clamp_sidebar_w(240.0) - 240.0).abs() < f32::EPSILON);
+        assert!((clamp_sidebar_w(50.0) - SIDEBAR_MIN_W).abs() < f32::EPSILON);
+        assert!((clamp_sidebar_w(900.0) - SIDEBAR_MAX_W).abs() < f32::EPSILON);
+        assert!((clamp_sidebar_w(f32::NAN) - SIDEBAR_DEFAULT_W).abs() < f32::EPSILON);
+    }
+
+    /// List clamp: 300–800 range and the editor floor (spec §2: when the
+    /// window shrinks, the list reaches its minimum first and the editor
+    /// keeps >= 640).
+    #[test]
+    fn list_width_clamps_and_keeps_editor_floor() {
+        let side = 240.0;
+        // Wide window: the nominal 800 max applies (1700 − 240 − 640 = 820
+        // > 800, so the nominal cap wins).
+        let w = clamp_list_w(1000.0, 1700.0, side);
+        assert!((w - LIST_MAX_W).abs() < f32::EPSILON);
+        // Editor floor: 1200 − 240 = 960 available; 800 is capped to the
+        // window cap 320 so the editor keeps 640.
+        let w = clamp_list_w(1000.0, 1200.0, side);
+        assert!((w - (1200.0 - side - EDITOR_MIN_W)).abs() < f32::EPSILON);
+        // Below the list minimum: the list stays at 300 (the responsive
+        // folds then take over), the editor keeps its floor.
+        let w = clamp_list_w(1000.0, 900.0, side);
+        assert!((w - LIST_MIN_W).abs() < f32::EPSILON);
+        // Non-finite falls back to the default.
+        assert!((clamp_list_w(f32::INFINITY, 1600.0, side) - LIST_DEFAULT_W).abs() < f32::EPSILON);
+    }
+
+    /// Effective sidebar width: collapsed = the 56px rail, expanded = the
+    /// clamped stored width.
+    #[test]
+    fn sidebar_effective_width_rail_and_expanded() {
+        assert!((sidebar_effective_w(true, 240.0) - SIDEBAR_RAIL_W).abs() < f32::EPSILON);
+        assert!((sidebar_effective_w(false, 240.0) - 240.0).abs() < f32::EPSILON);
+        assert!((sidebar_effective_w(false, 900.0) - SIDEBAR_MAX_W).abs() < f32::EPSILON);
+    }
+
+    /// Dragging the sidebar handle below the collapse point folds the pane
+    /// into the rail; dragging back out re-expands (state-level, spec §2).
+    #[test]
+    fn sidebar_drag_collapse_threshold() {
+        let mut s = State::demo_state();
+        s.settings.sidebar_collapsed = false;
+        s.settings.sidebar_width = 240.0;
+        s.drag_sidebar_width(100.0);
+        assert!(!s.settings.sidebar_collapsed);
+        assert!((s.settings.sidebar_width - 180.0).abs() < f32::EPSILON, "clamped to min");
+        s.drag_sidebar_width(60.0);
+        assert!(s.settings.sidebar_collapsed, "≤ collapse point folds to the rail");
+        s.drag_sidebar_width(300.0);
+        assert!(!s.settings.sidebar_collapsed, "dragging out re-expands");
+        assert!((s.settings.sidebar_width - 300.0).abs() < f32::EPSILON);
+    }
+
+    /// Persistence round-trip: the three new Settings fields survive a
+    /// serde JSON round-trip (desktop cfg), and missing fields fall back
+    /// to the defaults (old files stay compatible).
+    #[test]
+    #[cfg(desktop)]
+    fn settings_pane_geometry_roundtrip() {
+        let mut s = Settings::default();
+        s.sidebar_width = 317.0;
+        s.list_width = 505.0;
+        s.sidebar_collapsed = true;
+        let json = serde_json::to_string(&s).expect("serialize settings");
+        let back: Settings = serde_json::from_str(&json).expect("deserialize settings");
+        assert!((back.sidebar_width - 317.0).abs() < f32::EPSILON);
+        assert!((back.list_width - 505.0).abs() < f32::EPSILON);
+        assert!(back.sidebar_collapsed);
+        // Old file (fields absent): serde(default) fills the spec defaults.
+        let old: Settings = serde_json::from_str("{}").expect("empty legacy object");
+        assert!((old.sidebar_width - SIDEBAR_DEFAULT_W).abs() < f32::EPSILON);
+        assert!((old.list_width - LIST_DEFAULT_W).abs() < f32::EPSILON);
+        assert!(!old.sidebar_collapsed);
+    }
+
+    /// Toggle round-trip via the top-bar / rail affordances flips the
+    /// collapsed flag.
+    #[test]
+    fn sidebar_toggle_flips_collapsed() {
+        let mut s = State::demo_state();
+        s.settings.sidebar_collapsed = false;
+        s.toggle_sidebar_collapsed();
+        assert!(s.settings.sidebar_collapsed);
+        s.toggle_sidebar_collapsed();
+        assert!(!s.settings.sidebar_collapsed);
     }
 }
