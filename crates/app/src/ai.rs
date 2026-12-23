@@ -659,7 +659,7 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
         .child(text_input(&s.ai.input, type_::BODY).key("ai-input")
             .w_full().h(30.0).px(8.0).radius(radius::SM)
             .fill(tk.control_track).color(tk.text)
-            .placeholder(t.ai_placeholder, tk.text_secondary)
+            .placeholder(t.ai_hint, tk.text_secondary)
             .on_edit(|st: &mut State| &mut st.ai.input)
             .on_submit(|st: &mut State, _tx: &mut Tx| chat_send(st)))
         .child(text(t.send).key("ai-send").font(type_::LABEL)

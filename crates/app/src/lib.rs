@@ -27,7 +27,7 @@ use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_ta
 
 use rune::tok::{self, radius, type_};
 use rune::{
-    AppSpec, Color, Cx, El, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text,
+    AppSpec, Color, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text,
     text_input,
 };
 use crate::theme::TokenTable;
@@ -109,9 +109,7 @@ const SHORTCUTS: &[ShortcutDef] = &[
     ShortcutDef { label: "Ctrl+T", bound: true },
     ShortcutDef { label: "Ctrl+,", bound: true },
     ShortcutDef { label: "Ctrl+L", bound: true },
-    // Deferred on purpose: no search field exists yet to focus; the
-    // path-search panel it would open is planned for a later milestone.
-    ShortcutDef { label: "Ctrl+K", bound: false },
+    ShortcutDef { label: "Ctrl+K", bound: true },
 ];
 
 /// Capture-phase window shortcut dispatch. Returns true only for chords it
@@ -139,7 +137,40 @@ fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.is_command('l') {
         return s.toggle_task_at_caret();
     }
-    // Ctrl+K intentionally not bound yet (see SHORTCUTS).
+    if ev.is_command('k') {
+        // Toggle the path-search panel; a fresh open resets the query and
+        // the highlighted result.
+        s.search_open = !s.search_open;
+        if s.search_open {
+            s.search_edit = TextEdit::new(String::new());
+            s.search_sel = 0;
+        }
+        return true;
+    }
+    // While the search panel is open, its modal takes typing (autofocus
+    // field); the capture phase routes only the navigation keys here.
+    if s.search_open {
+        match ev.key {
+            Key::Escape => {
+                s.search_open = false;
+                return true;
+            }
+            Key::Enter => {
+                s.open_search_selection();
+                return true;
+            }
+            Key::Up => {
+                s.search_sel = s.search_sel.saturating_sub(1);
+                return true;
+            }
+            Key::Down => {
+                let last = s.search_matches().len().saturating_sub(1);
+                s.search_sel = (s.search_sel + 1).min(last);
+                return true;
+            }
+            _ => {}
+        }
+    }
     false
 }
 
@@ -337,6 +368,11 @@ struct State {
     sync_pass: TextEdit,
     /// Settings page visibility (fills the main area).
     settings_open: bool,
+    /// Ctrl+K path-search panel: visibility, query text and the highlighted
+    /// result index into [`State::search_matches`].
+    search_open: bool,
+    search_edit: TextEdit,
+    search_sel: usize,
     /// Desktop AI chat panel (M1: desktop only; wasm keeps the demo).
     #[cfg(desktop)]
     ai: crate::ai::AiPanel,
@@ -546,6 +582,10 @@ struct SyncHandles {
     /// Auto-sync gate (settings page "Auto sync" toggle): when false the SSE
     /// watcher stops triggering sync rounds (manual sync still works).
     auto_sync: Arc<AtomicBool>,
+    /// Periodic auto-sync interval in seconds (0 = off), mirrored live from
+    /// the settings page's interval picker by [`State::set_settings`]; the
+    /// interval thread triggers one round whenever it elapses.
+    interval_secs: Arc<AtomicU64>,
     /// Window waker (set once by the `AppSpec::setup` hook): the sync thread
     /// wakes the UI after a round so the poll hook applies pulled changes.
     waker: Mutex<Option<rune::Waker>>,
@@ -683,6 +723,48 @@ fn run_sync(h: &SyncHandles) {
             waker();
         }
     }
+}
+
+/// Sync interval picker value in seconds (0 = off).
+#[cfg(desktop)]
+fn interval_secs(v: u8) -> u64 {
+    match v {
+        1 => 30,
+        2 => 60,
+        3 => 300,
+        _ => 0,
+    }
+}
+
+/// Spawn the periodic auto-sync thread: fire one sync round every
+/// `interval_secs` seconds (0 = off, checked live each tick). The round
+/// itself no-ops while logged out or while another round runs, so this is
+/// safe to leave running for the app's lifetime. wasm has no sync stack:
+/// not wired there.
+#[cfg(desktop)]
+fn spawn_interval_sync(h: &Arc<SyncHandles>) {
+    let h = Arc::clone(h);
+    std::thread::spawn(move || {
+        let mut elapsed = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            // Best-effort shutdown: once the UI side dropped its handle
+            // (same convention as the lock-heartbeat thread), stop.
+            if Arc::strong_count(&h.core) <= 2 {
+                return;
+            }
+            let secs = h.interval_secs.load(Ordering::Relaxed);
+            if secs == 0 {
+                elapsed = 0;
+                continue;
+            }
+            elapsed += 1;
+            if elapsed >= secs {
+                elapsed = 0;
+                run_sync(&h);
+            }
+        }
+    });
 }
 
 /// Spawn the SSE watcher: connects to `/api/sync/sse` once a token exists,
@@ -955,7 +1037,7 @@ enum SyncPress {
 /// User preferences. Field values are small enums encoded as integers:
 /// theme 0/1/2 = follow system / light / dark; body & editor font 0/1/2 =
 /// small / medium / large; lang 0/1 = zh / en (UI copy via `crate::i18n`);
-/// tab_width 2/4/8.
+/// tab_width 2/4/8; sync_interval 0/1/2/3 = off / 30 s / 1 min / 5 min.
 #[derive(Clone)]
 #[cfg_attr(desktop, derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(desktop, serde(default))]
@@ -970,6 +1052,10 @@ struct Settings {
     /// Editor write-back debounce in ms (writer thread reads it live).
     autosave_ms: u64,
     tab_width: u8,
+    /// Periodic auto-sync interval: 0 = off, 1 = 30 s, 2 = 1 min,
+    /// 3 = 5 min (the desktop interval thread reads it via
+    /// [`SyncHandles::interval_secs`]; wasm has no sync stack).
+    sync_interval: u8,
     /// When false the SSE watcher stops triggering sync rounds.
     auto_sync: bool,
     /// Route C pseudo-WYSIWYG Markdown decorations in the editor.
@@ -997,6 +1083,7 @@ impl Default for Settings {
             editor_font: 1,
             autosave_ms: 800,
             tab_width: 4,
+            sync_interval: 3,
             auto_sync: true,
             wysiwyg: true,
             ai_provider: 0,
@@ -1128,10 +1215,12 @@ fn init_desktop() -> Option<State> {
         rt: sync_rt,
         root: noter_home(),
         auto_sync: Arc::new(AtomicBool::new(settings.auto_sync)),
+        interval_secs: Arc::new(AtomicU64::new(interval_secs(settings.sync_interval))),
         waker: Mutex::new(None),
         plugins: Arc::clone(&plugins),
     });
     spawn_sse_watcher(&handles);
+    spawn_interval_sync(&handles);
     spawn_lock_heartbeat(&handles);
 
     // Restore a previous sync session from the OS keyring, if one was
@@ -1177,6 +1266,9 @@ fn init_desktop() -> Option<State> {
         sync_email: TextEdit::new(String::new()),
         sync_pass: TextEdit::new(String::new()),
         settings_open: false,
+        search_open: false,
+        search_edit: TextEdit::new(String::new()),
+        search_sel: 0,
         ai_base_edit: TextEdit::new(settings.ai_base_url.clone()),
         ai_model_edit: TextEdit::new(settings.ai_model.clone()),
         ai_key_edit: TextEdit::new(String::new()),
@@ -1243,6 +1335,9 @@ impl State {
             #[cfg(not(desktop))]
             save: (),
             settings_open: false,
+            search_open: false,
+            search_edit: TextEdit::new(String::new()),
+            search_sel: 0,
             theme_packs: Vec::new(),
             settings: Settings::default(),
             wysiwyg_cache: std::cell::RefCell::new(wysiwyg::Cache::empty()),
@@ -1472,6 +1567,33 @@ impl State {
         self.mode = self.mode.next();
     }
 
+    // -- Ctrl+K path-search panel ------------------------------------------
+
+    /// Library paths matching the panel query (case-insensitive substring;
+    /// an empty query lists every note). Sources the tree's file rows so
+    /// paths pulled by sync but never opened still appear.
+    fn search_matches(&self) -> Vec<String> {
+        let q = self.search_edit.text.trim().to_lowercase();
+        self.tree
+            .iter()
+            .filter(|r| !r.dir && !r.trash)
+            .map(|r| r.key.clone())
+            .filter(|p| q.is_empty() || p.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    /// Enter / row press in the search panel: open the highlighted match
+    /// and close the panel. An empty result list keeps the panel open.
+    fn open_search_selection(&mut self) {
+        let matches = self.search_matches();
+        let Some(path) = matches.get(self.search_sel.min(matches.len().saturating_sub(1))).cloned()
+        else {
+            return;
+        };
+        self.search_open = false;
+        self.select_note(&path);
+    }
+
     /// Ctrl+S: flush the pending debounced write immediately, bypassing the
     /// debounce wait. The trailing edit is snapshotted first, then the
     /// pending write lands on a background thread (no file I/O on the UI
@@ -1548,6 +1670,7 @@ impl State {
             }
             if let Some(h) = &self.sync {
                 h.auto_sync.store(self.settings.auto_sync, Ordering::Relaxed);
+                h.interval_secs.store(interval_secs(self.settings.sync_interval), Ordering::Relaxed);
             }
             save_settings(&self.settings);
         }
@@ -2012,15 +2135,16 @@ fn render_blocks(
     body: rune::El,
     tk: TokenTable,
     blocks: &[Block],
+    tab_width: u8,
 ) -> rune::El {
     let mut body = body;
     for b in blocks {
-        body = render_block(body, tk, b);
+        body = render_block(body, tk, b, tab_width);
     }
     body
 }
 
-fn render_block(body: rune::El, tk: TokenTable, b: &Block) -> rune::El {
+fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> rune::El {
     match b {
         Block::Heading { level, inlines } => {
             let line = inline_text(inlines);
@@ -2035,6 +2159,11 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block) -> rune::El {
             text(inline_text(inlines)).font(type_::BODY).color(tk.text_secondary),
         ),
         Block::CodeBlock { language, code, .. } => {
+            // Code blocks render in the monospace family so the tab-width
+            // preference (`El::mono_tab_columns`, rune's `tab-size`
+            // equivalent) governs their tab stops.
+            let tab = std::num::NonZeroU8::new(tab_width.max(1))
+                .expect("tab width is clamped to >= 1");
             let mut col = col().gap(4.0)
                 .pl(12.0).pr(8.0).py(4.0)
                 .radius(radius::SM)
@@ -2043,7 +2172,8 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block) -> rune::El {
                 col = col.child(text(lang.clone()).font(type_::LABEL)
                     .color(tk.text_secondary));
             }
-            col = col.child(text(code.clone()).font(type_::BODY)
+            col = col.child(text(code.clone()).font(type_::BODY.mono())
+                .mono_tab_columns(tab)
                 .color(tk.text_secondary));
             body.child(col)
         }
@@ -2073,7 +2203,7 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block) -> rune::El {
         Block::BlockQuote { blocks } => {
             // Indented + secondary color to distinguish from body text.
             let mut inner = col().gap(6.0);
-            inner = render_blocks(inner, tk, blocks);
+            inner = render_blocks(inner, tk, blocks, tab_width);
             body.child(el().pl(12.0).pr(4.0).py(4.0)
                 .radius(radius::SM).fill(tk.control_track)
                 .child(inner))
@@ -2123,6 +2253,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             None
         })
         .children(plugins_overlay(s, tk))
+        .children(if s.search_open {
+            Some(search_overlay(s, tk))
+        } else {
+            None
+        })
         .children(remote_banners_overlay(s, tk))
         .children(lock_banner_overlay(s, tk))
         .children(if s.settings_open {
@@ -2519,7 +2654,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
         settings_note(t.note_theme_packs, tk),
     ], tk));
 
-    // 2. Editor: font size, autosave interval (written back to the SaveCore debounce, effective immediately), tab width placeholder.
+    // 2. Editor: font size, autosave interval (written back to the SaveCore debounce, effective immediately), tab width (code-block tab stops, see the note below).
     body = body.child(settings_section("set-editor", t.editor_sec, vec![
         settings_opt_row("set-editor-font", t.font_size,
             &[t.small, t.medium, t.large], g.editor_font as usize,
@@ -2538,15 +2673,23 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
         settings_note(t.note_editor, tk),
     ], tk));
 
-    // 3. Sync: server address, auto-sync toggle (SSE trigger gate), interval placeholder, data directory.
+    // 3. Sync: server address, auto-sync toggle (SSE trigger gate), periodic
+    // sync interval, data directory. The interval picker is live on desktop
+    // (the interval thread reads the shared counter every tick); wasm has no
+    // sync stack, so it stays an informational row.
     let mut sync_rows = vec![
         settings_info_row("set-sync-server", t.server_address, s.server_display(), tk),
         settings_opt_row("set-auto-sync", t.auto_sync,
             &[t.on, t.off], if g.auto_sync { 0 } else { 1 },
             |g, i| g.auto_sync = i == 0, tk),
-        settings_info_row("set-sync-interval", t.sync_interval,
-            t.sync_interval_value.to_string(), tk),
     ];
+    #[cfg(desktop)]
+    sync_rows.push(settings_opt_row("set-sync-interval", t.sync_interval,
+        &[t.off, "30 s", "1 min", "5 min"], g.sync_interval.min(3) as usize,
+        |g, i| g.sync_interval = i as u8, tk));
+    #[cfg(not(desktop))]
+    sync_rows.push(settings_info_row(
+        "set-sync-interval", t.sync_interval, String::from(t.desktop_only), tk));
     #[cfg(desktop)]
     sync_rows.push(settings_info_row(
         "set-sync-home", t.data_directory, noter_home().display().to_string(), tk));
@@ -2598,7 +2741,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
             .child(settings_note(t.note_ai, tk)),
     ], tk));
 
-    // 6. Plugins: discovered registry (desktop, wasmtime host); placeholder on wasm.
+    // 6. Plugins: discovered registry (desktop, wasmtime host); wasm shows an explanatory note only.
     #[cfg(desktop)]
     {
         let p = crate::plugins::lock_plugins(&s.plugins);
@@ -2651,7 +2794,6 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
         String::from(t.shortcuts_note_value), tk),
     ];
     for def in SHORTCUTS {
-        let status = if def.bound { t.bound } else { t.planned };
         let action = match def.label {
             "Ctrl+S" => t.key_save,
             "Ctrl+E" => t.key_cycle,
@@ -2663,7 +2805,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
         key_rows.push(settings_info_row(
             &format!("set-key-{}", def.label),
             def.label,
-            format!("{action} ({status})"),
+            format!("{action} ({})", t.bound),
             tk,
         ));
     }
@@ -2799,7 +2941,7 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
 /// Left pane: the note tree built from the loaded library; click opens a note.
 /// Desktop adds an inline per-note soft-delete button and an expandable
 /// `.trash` section (list + restore + whole-trash "Empty" with a two-step
-/// confirm). wasm keeps the folded placeholder (no disk backend).
+/// confirm). wasm keeps the trash section folded (no disk backend).
 fn sidebar(s: &State, tk: TokenTable) -> El {
     #[cfg_attr(not(desktop), allow(unused_variables))]
     let t = s.t();
@@ -2883,8 +3025,9 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         }
     }
     // Plugin panel slot (desktop): enabled Sidebar panels at the bottom of
-    // the sidebar column, each with title, placeholder content and permission
-    // badges, followed by the envelope round-trip log from event dispatches.
+    // the sidebar column, each with title, permission badges and the
+    // envelope round-trip log from event dispatches. (The plugin API's
+    // PanelDef declares id/title/slot only — panels carry no content body.)
     #[cfg(desktop)]
     {
         let p = crate::plugins::lock_plugins(&s.plugins);
@@ -2905,9 +3048,6 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                         .font(type_::LABEL).color(tk.text))
                     .child(text(format!("{plugin} · {perms}"))
                         .key(format!("plugin-panel-perms-{}", panel.id))
-                        .font(type_::LABEL).color(tk.text_secondary))
-                    .child(text(t.panel_placeholder)
-                        .key(format!("plugin-panel-body-{}", panel.id))
                         .font(type_::LABEL).color(tk.text_secondary)),
             );
         }
@@ -2967,8 +3107,17 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
         .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0).radius(radius::SM)
             .fill(tk.control_track)
             .child({
+                // Tab width: rune's tab-size equivalent (`El::mono_tab_columns`)
+                // applied to the editor's monospace runs — with the wysiwyg
+                // decorations on, every code fence is a mono span, so its tabs
+                // render at the configured width. Plain proportional text has
+                // no per-field tab-stop API in rune (Tab always inserts the
+                // literal `\t`), which the settings note states.
+                let tab = std::num::NonZeroU8::new(s.settings.tab_width.max(1))
+                    .expect("tab width is clamped to >= 1");
                 let input = text_input(edit, tok::type_::BODY)
                     .key("editor-input")
+                    .mono_tab_columns(tab)
                     .w_full().h_full().padding(8.0)
                     .color(tk.text)
                     .on_edit(|st: &mut State| {
@@ -2990,7 +3139,12 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
 fn preview_pane(s: &State, tk: TokenTable) -> El {
     let doc: Document = noter_markdown::parse_document_tree(&s.selected_edit().text);
     let empty = doc.blocks.is_empty();
-    let mut body = render_blocks(col().key("preview-body").w_full().gap(8.0), tk, &doc.blocks);
+    let mut body = render_blocks(
+        col().key("preview-body").w_full().gap(8.0),
+        tk,
+        &doc.blocks,
+        s.settings.tab_width,
+    );
     if empty {
         body = body.child(text(s.t().empty_document).key("preview-empty").font(type_::BODY)
             .color(tk.text_secondary));
@@ -3095,6 +3249,48 @@ fn plugins_overlay(s: &State, tk: TokenTable) -> Option<El> {
 #[cfg(not(desktop))]
 fn plugins_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
     None
+}
+
+/// Ctrl+K path-search panel: a modal card with an autofocus query field and
+/// the matching library paths. Up/Down move the highlight, Enter opens the
+/// selected note, Esc closes (all routed through `handle_shortcut`'s
+/// capture-phase branch); clicking a row opens it too. The `El::modal` host
+/// traps focus so typing always lands in the query field.
+fn search_overlay(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    let matches = s.search_matches();
+    let sel = s.search_sel.min(matches.len().saturating_sub(1));
+    let mut list = col().key("search-list").w_full().gap(2.0);
+    if matches.is_empty() {
+        list = list.child(text(t.search_empty).key("search-empty")
+            .font(type_::BODY).color(tk.text_secondary));
+    }
+    for (i, p) in matches.iter().enumerate() {
+        list = list.child(
+            text(p.clone()).key(format!("search-item-{p}")).w_full().px(8.0).py(4.0)
+                .radius(radius::SM).hover(tk.control_track)
+                .fill(if i == sel { tk.control_track } else { Color::TRANSPARENT })
+                .on_press(move |st: &mut State| {
+                    st.search_sel = i;
+                    st.open_search_selection();
+                }),
+        );
+    }
+    col().key("search-overlay").w_full()
+        .child(
+            el().key("search-card").w_full().max_h(420.0).padding(8.0).gap(8.0)
+                .radius(radius::MD).fill(tk.card)
+                .modal(false, |st: &mut State| st.search_open = false)
+                .child(text(t.search_title).key("search-title")
+                    .font(type_::SECTION).color(tk.text_secondary))
+                .child(text_input(&s.search_edit, type_::BODY)
+                    .key("search-input").autofocus()
+                    .w_full().h(30.0).px(8.0).radius(radius::SM)
+                    .fill(tk.control_track).color(tk.text)
+                    .on_edit(|st: &mut State| &mut st.search_edit))
+                .child(el().key("search-scroll").w_full().grow(1.0).min_h(0.0)
+                    .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))),
+        )
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
