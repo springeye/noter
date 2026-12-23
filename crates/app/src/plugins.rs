@@ -966,6 +966,7 @@ mod tests {
             client: crate::SyncClient::new(crate::DEFAULT_SERVER).unwrap(),
             base_url: String::new(),
             sync_busy: false,
+            session_id: String::from("test-session"),
             debounce: std::time::Duration::from_millis(800),
         }));
         let mut p = Plugins::load(&root, Some(Arc::clone(&save)));

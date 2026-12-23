@@ -32,7 +32,7 @@ use rune::{
 use crate::theme::TokenTable;
 
 #[cfg(desktop)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(desktop)]
 use std::sync::{Arc, Mutex};
 #[cfg(desktop)]
@@ -423,6 +423,10 @@ struct SaveCore {
     /// Debounce window for note write-backs (default [`DEBOUNCE`]; the
     /// settings page's autosave interval writes here live).
     debounce: Duration,
+    /// Edit-session id for the lock protocol: sent with acquire/heartbeat/
+    /// release and stamped onto push entries (the holder's push claims its
+    /// lock). Generated once per app run.
+    session_id: String,
 }
 
 #[cfg(desktop)]
@@ -528,6 +532,13 @@ struct SyncUi {
     pulled_paths: Vec<String>,
     /// Validation / transport message from the login attempt.
     login_error: Option<String>,
+    /// Path this client currently holds an edit-session lock for.
+    lock_held: Option<String>,
+    /// Path locked by someone else (a warning banner is shown; local edits
+    /// stay allowed, the server just rejects pushes for the path).
+    lock_blocked: Option<String>,
+    /// Holder email of the foreign lock on `lock_blocked`.
+    lock_holder_email: Option<String>,
 }
 
 /// Handles shared between the UI closures and the sync/SSE background
@@ -658,6 +669,8 @@ fn run_sync(h: &SyncHandles) {
                     crate::secure_store::clear_sync();
                     if let Ok(mut core) = h.core.lock() {
                         if let Ok(fresh) = SyncClient::new(&core.base_url) {
+                            let session = core.session_id.clone();
+                            fresh.set_lock_session(Some(&session));
                             core.client = fresh;
                         }
                     }
@@ -714,9 +727,18 @@ fn spawn_sse_watcher(h: &Arc<SyncHandles>) {
             // requires an Unpin receiver.
             let mut events = Box::pin(stream.events());
             while let Some(ev) = events.as_mut().next().await {
-                if ev.is_ok() {
-                    changed = true;
-                    break;
+                match ev {
+                    Ok(noter_sync_client::SyncEvent::Changed) => changed = true,
+                    Ok(noter_sync_client::SyncEvent::LockChanged { change, path, holder_email }) => {
+                        // Update the lock banner state right away; wake the
+                        // UI below when anything became visible.
+                        if let Ok(mut ui) = h.ui.lock() {
+                            if apply_lock_event_to_ui(&mut ui, &change, &path, &holder_email) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    Err(_) => {} // transport hiccup: the outer loop reconnects
                 }
             }
         });
@@ -724,6 +746,204 @@ fn spawn_sse_watcher(h: &Arc<SyncHandles>) {
             run_sync(&h);
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Edit-session locks (collab route D): acquire on open, heartbeat while the
+// note stays open, release on switch/close/logout. Every failure degrades
+// silently to lock-free mode (single-user setups are unaffected).
+// ---------------------------------------------------------------------------
+
+#[cfg(desktop)]
+const LOCK_HEARTBEAT_SECS: u64 = 20;
+
+#[cfg(desktop)]
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Pseudo-random edit-session id (time nanos XOR secs plus a per-run
+/// counter; uniqueness within one app run is all the protocol needs).
+#[cfg(desktop)]
+fn random_session_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() ^ d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let n = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("sess-{nanos:016x}{n:04x}")
+}
+
+/// Wake the UI thread so a poll hook applies the shared UI state this frame.
+#[cfg(desktop)]
+fn wake_ui(h: &SyncHandles) {
+    if let Ok(w) = h.waker.lock() {
+        if let Some(waker) = w.as_ref() {
+            waker();
+        }
+    }
+}
+
+/// Snapshot (client, session id) from the save core; `None` when not logged
+/// in or the core mutex is gone.
+#[cfg(desktop)]
+fn lock_context(h: &SyncHandles) -> Option<(noter_sync_client::SyncClient, String)> {
+    let core = h.core.lock().ok()?;
+    if core.client.token().is_none() {
+        return None;
+    }
+    Some((core.client.clone(), core.session_id.clone()))
+}
+
+/// Switch the edit-session lock in the background: release `old` (if held),
+/// then try to acquire `new`. A 409 (someone else holds it) surfaces as a
+/// warning banner (`lock_blocked` + holder email) while local editing stays
+/// allowed; every other failure degrades silently to lock-free mode.
+#[cfg(desktop)]
+fn lock_switch(h: &Arc<SyncHandles>, old: Option<String>, new: Option<String>) {
+    if old.is_none() && new.is_none() {
+        return;
+    }
+    let h = Arc::clone(h);
+    std::thread::spawn(move || {
+        let Some((client, session)) = lock_context(&h) else { return };
+        if let Some(old) = old {
+            let _ = h.rt.block_on(client.lock_release(&old, Some(&session)));
+            if let Ok(mut ui) = h.ui.lock() {
+                if ui.lock_held.as_deref() == Some(old.as_str()) {
+                    ui.lock_held = None;
+                }
+            }
+        }
+        let Some(new) = new else { return };
+        match h.rt.block_on(client.lock_acquire(&new, Some(&session))) {
+            Ok(_) => {
+                if let Ok(mut ui) = h.ui.lock() {
+                    ui.lock_held = Some(new.clone());
+                    if ui.lock_blocked.as_deref() == Some(new.as_str()) {
+                        ui.lock_blocked = None;
+                        ui.lock_holder_email = None;
+                    }
+                }
+            }
+            Err(e) if e.holder_email().is_some() => {
+                let email = e.holder_email().unwrap_or("unknown").to_string();
+                if let Ok(mut ui) = h.ui.lock() {
+                    ui.lock_blocked = Some(new.clone());
+                    ui.lock_holder_email = Some(email);
+                }
+            }
+            // Lock API unavailable / transport error: lock-free mode.
+            Err(_) => {}
+        }
+        wake_ui(&h);
+    });
+}
+
+/// Release whatever lock this session still holds (logout / shutdown paths).
+#[cfg(desktop)]
+fn lock_release_held(h: &Arc<SyncHandles>) {
+    let h = Arc::clone(h);
+    std::thread::spawn(move || {
+        let Some((client, session)) = lock_context(&h) else { return };
+        let held = match h.ui.lock() {
+            Ok(ui) => match ui.lock_held.clone() {
+                Some(p) => p,
+                None => return,
+            },
+            Err(_) => return,
+        };
+        let _ = h.rt.block_on(client.lock_release(&held, Some(&session)));
+        if let Ok(mut ui) = h.ui.lock() {
+            if ui.lock_held.as_deref() == Some(held.as_str()) {
+                ui.lock_held = None;
+            }
+        }
+    });
+}
+
+/// Heartbeat loop: refresh the held lock every [`LOCK_HEARTBEAT_SECS`]. A
+/// 409 (our lock expired and someone else took it) switches the UI to the
+/// blocked banner; any other failure is silently retried next cycle.
+/// Best-effort shutdown release: once the UI side dropped its handle (only
+/// this thread and the SSE watcher still hold `core`), release and stop.
+#[cfg(desktop)]
+fn spawn_lock_heartbeat(h: &Arc<SyncHandles>) {
+    let h = Arc::clone(h);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(LOCK_HEARTBEAT_SECS));
+        if Arc::strong_count(&h.core) <= 2 {
+            if let Some((client, session)) = lock_context(&h) {
+                if let Some(held) = h.ui.lock().ok().and_then(|ui| ui.lock_held.clone()) {
+                    let _ = h.rt.block_on(client.lock_release(&held, Some(&session)));
+                }
+            }
+            return;
+        }
+        let Some((client, session)) = lock_context(&h) else { continue };
+        let Some(path) = h.ui.lock().ok().and_then(|ui| ui.lock_held.clone()) else {
+            continue;
+        };
+        match h.rt.block_on(client.lock_heartbeat(&path, Some(&session))) {
+            Ok(_) => {}
+            Err(e) if e.holder_email().is_some() => {
+                // Our lock is gone and someone else holds the path.
+                if let Ok(mut ui) = h.ui.lock() {
+                    ui.lock_held = None;
+                    ui.lock_blocked = Some(path.clone());
+                    ui.lock_holder_email = Some(e.holder_email().unwrap_or("unknown").to_string());
+                }
+                wake_ui(&h);
+            }
+            Err(_) => {} // silent: retried on the next cycle
+        }
+    });
+}
+
+/// Apply one SSE `lock_changed` event to the shared UI state. Returns true
+/// when visible state changed (the caller then wakes the UI).
+///
+/// - Event on the path WE hold: the server released it (our push claimed it)
+///   or it expired and was taken: `released` clears the hold; anything else
+///   means a takeover and raises the blocked banner.
+/// - Event on another path: `released` clears a stale blocked banner;
+///   `acquired`/`expired` by a DIFFERENT account raises the banner (our own
+///   acquire broadcasts are recognized by the holder email matching the
+///   logged-in email and ignored — lock_switch tracks our own holds).
+#[cfg(desktop)]
+fn apply_lock_event_to_ui(ui: &mut SyncUi, change: &str, path: &str, holder_email: &str) -> bool {
+    if ui.lock_held.as_deref() == Some(path) {
+        ui.lock_held = None;
+        if change != "released" {
+            ui.lock_blocked = Some(path.to_string());
+            ui.lock_holder_email = Some(holder_email.to_string());
+        }
+        return true;
+    }
+    // Our own session's acquire broadcast: lock_switch owns the held state.
+    if change == "acquired" && ui.email.as_deref() == Some(holder_email) {
+        return false;
+    }
+    match change {
+        "released" => {
+            if ui.lock_blocked.as_deref() == Some(path) {
+                ui.lock_blocked = None;
+                ui.lock_holder_email = None;
+                return true;
+            }
+            false
+        }
+        _ => {
+            let already =
+                ui.lock_blocked.as_deref() == Some(path)
+                    && ui.lock_holder_email.as_deref() == Some(holder_email);
+            if already {
+                false
+            } else {
+                ui.lock_blocked = Some(path.to_string());
+                ui.lock_holder_email = Some(holder_email.to_string());
+                true
+            }
+        }
+    }
 }
 
 /// Which action a press on the sync area asks for.
@@ -875,6 +1095,7 @@ fn init_desktop() -> Option<State> {
         .first()
         .map(|n| n.text.content_revision())
         .unwrap_or(0);
+    let session_id = random_session_id();
     let save = Arc::new(Mutex::new(SaveCore {
         backend: Arc::new(backend),
         rt: Arc::clone(&rt),
@@ -884,7 +1105,11 @@ fn init_desktop() -> Option<State> {
         base_url: DEFAULT_SERVER.to_string(),
         sync_busy: false,
         debounce: DEBOUNCE,
+        session_id: session_id.clone(),
     }));
+    if let Ok(core) = save.lock() {
+        core.client.set_lock_session(Some(&session_id));
+    }
     spawn_writer(&save);
 
     // Sync side: dedicated runtime + shared UI state + SSE watcher thread.
@@ -915,6 +1140,7 @@ fn init_desktop() -> Option<State> {
         plugins: Arc::clone(&plugins),
     });
     spawn_sse_watcher(&handles);
+    spawn_lock_heartbeat(&handles);
 
     // Restore a previous sync session from the OS keyring, if one was
     // stored. Token validity is not probed here: the first API call made
@@ -924,6 +1150,7 @@ fn init_desktop() -> Option<State> {
     if let Some(creds) = crate::secure_store::load_sync() {
         if let (Ok(mut core), Ok(client)) = (save.lock(), SyncClient::new(&creds.base_url)) {
             client.set_token(&creds.token);
+            client.set_lock_session(Some(&core.session_id));
             core.client = client;
             core.base_url = String::from(&creds.base_url);
         }
@@ -1062,6 +1289,8 @@ impl State {
     /// the UI thread); falls back to a backend read for uncached paths.
     fn select_note(&mut self, path: &str) {
         #[cfg(desktop)]
+        let old = self.selected.clone();
+        #[cfg(desktop)]
         if !self.notes.iter().any(|n| n.path == path) {
             if let Some(save) = &self.save {
                 if let Ok(core) = save.lock() {
@@ -1086,6 +1315,18 @@ impl State {
                 }
             }
             self.selected = Some(path.to_string());
+        }
+        // Edit-session lock lifecycle: switching notes releases the previous
+        // hold and tries to acquire the new path (both in the background;
+        // failures degrade to lock-free mode with a banner on conflict).
+        #[cfg(desktop)]
+        {
+            let new = self.selected.clone();
+            if new != old {
+                if let Some(h) = &self.sync {
+                    lock_switch(h, old, new);
+                }
+            }
         }
     }
 
@@ -1422,6 +1663,12 @@ impl State {
             // Capture the token before the client moves into the core.
             // Some() is guaranteed after a successful login.
             let token = client.token().unwrap_or_default();
+            let session = h
+                .core
+                .lock()
+                .map(|core| core.session_id.clone())
+                .unwrap_or_default();
+            client.set_lock_session(Some(&session));
             {
                 let mut core = match h.core.lock() {
                     Ok(c) => c,
@@ -1454,11 +1701,16 @@ impl State {
         // Forget the stored session (best-effort).
         crate::secure_store::clear_sync();
         let Some(h) = self.sync.clone() else { return };
+        // Release any held edit-session lock before dropping the session
+        // (background thread; failure just lets the lock expire).
+        lock_release_held(&h);
         if let Ok(mut core) = h.core.lock() {
             // SyncClient::new only fails on a bad reqwest builder config,
             // which a previously working base_url rules out in practice; on
             // the (impossible) failure path we keep the old client.
             if let Ok(fresh) = SyncClient::new(&core.base_url) {
+                let session = core.session_id.clone();
+                fresh.set_lock_session(Some(&session));
                 core.client = fresh;
             }
         }
@@ -1871,6 +2123,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .children(plugins_overlay(s, tk))
         .children(remote_banners_overlay(s, tk))
+        .children(lock_banner_overlay(s, tk))
         .children(if s.settings_open {
             // settings page fills the main area (sidebar tree kept).
             Some(el().key("settings").grow(1.0).h_full()
@@ -2094,6 +2347,36 @@ fn remote_banners_overlay(s: &State, tk: TokenTable) -> Option<El> {
 
 #[cfg(not(desktop))]
 fn remote_banners_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
+    None
+}
+
+/// Warning banner when an edit-session lock on the open note is held by
+/// someone else: local editing stays allowed, the server just rejects
+/// pushes for the path (desktop only; wasm has no sync).
+#[cfg(desktop)]
+fn lock_banner_overlay(s: &State, tk: TokenTable) -> Option<El> {
+    let ui = s.sync_ui_snapshot()?;
+    let blocked = ui.lock_blocked.clone()?;
+    let holder = ui
+        .lock_holder_email
+        .clone()
+        .unwrap_or_else(|| String::from("another session"));
+    Some(
+        row().key("lock-banner").w_full().gap(8.0).center_y()
+            .padding(8.0).radius(radius::MD).fill(tk.card)
+            .child(
+                text(format!(
+                    "{blocked} is locked by {holder}; you can edit locally, but the server will reject your pushes until the lock is released."
+                ))
+                .key("lock-banner-msg")
+                .font(type_::LABEL)
+                .color(tk.danger),
+            ),
+    )
+}
+
+#[cfg(not(desktop))]
+fn lock_banner_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
     None
 }
 
@@ -2802,6 +3085,11 @@ pub fn start() {
                     *slot = Some(waker);
                 }
             }
+            // Startup note is selected in init_desktop: take its edit lock
+            // now that the waker is installed (silent on any failure).
+            if let (Some(h), Some(path)) = (&s.sync, s.selected.clone()) {
+                lock_switch(h, None, Some(path));
+            }
         });
         spec.poll = Some(|s: &mut State, _now: f64, tx: &mut rune::Tx| {
             let ai_changed = crate::ai::poll_ai(s, tx);
@@ -2869,5 +3157,51 @@ mod shortcut_tests {
             "no extension after the copy number"
         );
         assert_eq!(conflict_base("notes/plain.md"), None);
+    }
+
+    /// Edit-session lock state machine (SSE lock_changed + heartbeat 409).
+    #[cfg(desktop)]
+    #[test]
+    fn lock_events_drive_the_banner_state() {
+        let mut ui = SyncUi {
+            email: Some("me@v.w".to_string()),
+            ..SyncUi::default()
+        };
+        // Foreign acquire on another path: banner up.
+        assert!(apply_lock_event_to_ui(&mut ui, "acquired", "b.md", "other@v.w"));
+        assert_eq!(ui.lock_blocked.as_deref(), Some("b.md"));
+        assert_eq!(ui.lock_holder_email.as_deref(), Some("other@v.w"));
+        // Duplicate event: no visible change.
+        assert!(!apply_lock_event_to_ui(&mut ui, "acquired", "b.md", "other@v.w"));
+        // Foreign release on that path: banner cleared.
+        assert!(apply_lock_event_to_ui(&mut ui, "released", "b.md", "other@v.w"));
+        assert_eq!(ui.lock_blocked, None);
+
+        // Our own acquire broadcast (holder email = logged-in email) is
+        // ignored: lock_switch owns the held state.
+        assert!(!apply_lock_event_to_ui(&mut ui, "acquired", "a.md", "me@v.w"));
+
+        // We hold a.md; the server reports it released (our push claimed it).
+        ui.lock_held = Some("a.md".to_string());
+        assert!(apply_lock_event_to_ui(&mut ui, "released", "a.md", "me@v.w"));
+        assert_eq!(ui.lock_held, None);
+        assert_eq!(ui.lock_blocked, None);
+
+        // We hold a.md and it expired + was taken: banner with the taker.
+        ui.lock_held = Some("a.md".to_string());
+        assert!(apply_lock_event_to_ui(&mut ui, "expired", "a.md", "other@v.w"));
+        assert_eq!(ui.lock_held, None);
+        assert_eq!(ui.lock_blocked.as_deref(), Some("a.md"));
+        assert_eq!(ui.lock_holder_email.as_deref(), Some("other@v.w"));
+    }
+
+    /// The edit-session id generator yields distinct ids within a run.
+    #[cfg(desktop)]
+    #[test]
+    fn session_ids_are_distinct() {
+        let a = random_session_id();
+        let b = random_session_id();
+        assert_ne!(a, b);
+        assert!(a.starts_with("sess-"));
     }
 }

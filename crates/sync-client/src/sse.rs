@@ -16,6 +16,14 @@ use futures_util::StreamExt as _;
 pub enum SyncEvent {
     /// A push landed for this user; clients should run a pull diff.
     Changed,
+    /// An edit-session lock changed for `path` (`change` = "acquired" /
+    /// "released" / "expired"); `holder_email` names the (new or former)
+    /// holder.
+    LockChanged {
+        change: String,
+        path: String,
+        holder_email: String,
+    },
 }
 
 /// Incremental line-based SSE parser fed with decoded body chunks.
@@ -80,13 +88,27 @@ impl SseParser {
 
     fn take_event(&mut self) -> Option<SyncEvent> {
         let name = self.event.take();
-        let has_data = !self.data.is_empty();
-        self.data.clear();
-        match (name.as_deref(), has_data) {
-            (Some("changed"), true) => Some(SyncEvent::Changed),
+        let data = std::mem::take(&mut self.data);
+        match (name.as_deref(), data.is_empty()) {
+            (Some("changed"), false) => Some(SyncEvent::Changed),
+            (Some("lock_changed"), false) => parse_lock_changed(&data),
             _ => None,
         }
     }
+}
+
+/// Decode a `lock_changed` data payload:
+/// `{"change": "...", "path": "...", "holder_email": "..."}`.
+fn parse_lock_changed(data: &str) -> Option<SyncEvent> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let field = |key: &str| {
+        value.get(key).and_then(|v| v.as_str()).map(str::to_string)
+    };
+    Some(SyncEvent::LockChanged {
+        change: field("change")?,
+        path: field("path")?,
+        holder_email: field("holder_email")?,
+    })
 }
 
 /// Live SSE connection; iterate with [`SseStream::events`].
@@ -175,5 +197,26 @@ mod tests {
     fn empty_stream_yields_nothing() {
         assert!(parse_all(&[""]).is_empty());
         assert!(parse_all(&[": only comments\n\n"]).is_empty());
+    }
+
+    #[test]
+    fn parses_lock_changed_payload() {
+        let events = parse_all(&[
+            "event: lock_changed\ndata: {\"change\":\"released\",\"path\":\"a.md\",\"holder_email\":\"u@v.w\"}\n\n",
+        ]);
+        assert_eq!(
+            events,
+            vec![SyncEvent::LockChanged {
+                change: "released".into(),
+                path: "a.md".into(),
+                holder_email: "u@v.w".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn malformed_lock_changed_payload_is_dropped() {
+        assert!(parse_all(&["event: lock_changed\ndata: not-json\n\n"]).is_empty());
+        assert!(parse_all(&["event: lock_changed\ndata: {}\n\n"]).is_empty());
     }
 }
