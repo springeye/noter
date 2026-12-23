@@ -41,20 +41,43 @@ use rune::LoopSpec;
 use crate::theme::TokenTable;
 
 // ---------------------------------------------------------------------------
-// Motion: short shared curves for hover/press/presence effects (150–250 ms
-// window). Rune's motion pipeline applies Reduce Motion automatically (timed
-// curves are shortened/crossfaded at the token layer), so no app-side gate is
+// Motion constants (the EdgeEver `lib/motion.ts` table, spec §6). Every
+// hover/press/presence curve in the UI goes through these named values:
+// durations sit in the 150–200 ms window, exits use the soft out-curve.
+// Rune's motion pipeline applies Reduce Motion automatically (timed curves
+// are shortened/crossfaded at the token layer), so no app-side gate is
 // needed.
 // ---------------------------------------------------------------------------
 
-/// Hover-enter curve (fast ease-out).
-fn hover_in() -> Anim {
-    Curve::tween(0.15, Easing::EASE_OUT).into()
+/// The spec's shared out-curve: `cubic-bezier(0.22, 1, 0.36, 1)`
+/// (motion.ts `contentEnter` easing).
+const MOTION_EASE_OUT_SOFT: Easing = Easing::cubic(0.22, 1.0, 0.36, 1.0);
+
+/// Hover / arrow-rotation enter: 150 ms (motion.ts `contentEnter`).
+const MOTION_HOVER_ENTER_MS: u64 = 150;
+/// Pane / presence enter: 180 ms (motion.ts `paneEnter`).
+const MOTION_PANE_ENTER_MS: u64 = 180;
+/// Shared hover-exit / transition duration: 200 ms (Tailwind `duration-200`).
+const MOTION_TRANSITION_MS: u64 = 200;
+/// Presence exit: 150 ms.
+const MOTION_EXIT_MS: u64 = 150;
+/// Hover / drag auto-expand and long-press delay: 520 ms
+/// (EdgeEver `NOTEBOOK_DRAG_EXPAND_DELAY_MS`, spec §3/§6).
+const MOTION_HOVER_EXPAND_MS: u64 = 520;
+
+/// Milliseconds → tween seconds (`Curve::tween` takes seconds).
+const fn secs(ms: u64) -> f32 {
+    ms as f32 / 1000.0
 }
 
-/// Hover-exit curve (slightly slower, still crisp).
+/// Hover-enter curve (fast soft ease-out, motion.ts easing).
+fn hover_in() -> Anim {
+    Curve::tween(secs(MOTION_HOVER_ENTER_MS), MOTION_EASE_OUT_SOFT).into()
+}
+
+/// Hover-exit curve (the shared 200 ms transition, soft ease-out).
 fn hover_out() -> Anim {
-    Curve::tween(0.18, Easing::EASE_OUT).into()
+    Curve::tween(secs(MOTION_TRANSITION_MS), MOTION_EASE_OUT_SOFT).into()
 }
 
 /// Shared hover fill for row-like controls (tree rows, note cards, outline
@@ -67,14 +90,14 @@ fn row_hover(tk: TokenTable) -> Color {
     tk.hover
 }
 
-/// Presence enter curve (panel/menu appearance).
+/// Presence enter curve (panel/menu appearance, motion.ts `paneEnter`).
 fn enter_in() -> Anim {
-    Curve::tween(0.18, Easing::EASE_OUT).into()
+    Curve::tween(secs(MOTION_PANE_ENTER_MS), MOTION_EASE_OUT_SOFT).into()
 }
 
 /// Presence exit curve (panel/menu dismissal).
 fn exit_out() -> Anim {
-    Curve::tween(0.15, Easing::EASE_IN).into()
+    Curve::tween(secs(MOTION_EXIT_MS), Easing::EASE_IN).into()
 }
 
 #[cfg(desktop)]
@@ -148,26 +171,76 @@ struct ShortcutDef {
     bound: bool,
 }
 
+/// Wake key for the drag-hover auto-expand timer (spec §3: 520 ms). Armed
+/// on payload-hover enter, replaced on re-enter, cancelled on leave/drop;
+/// the poll hook performs the actual expansion (desktop — `spec.poll` is
+/// only wired there; web keeps the plain-hover expand, which is timer-free).
+const HOVER_EXPAND_WAKE: rune::WakeKey = rune::WakeKey::new(0x4E_07_1C);
+
 const SHORTCUTS: &[ShortcutDef] = &[
     ShortcutDef { label: "Ctrl+S", bound: true },
     ShortcutDef { label: "Ctrl+N", bound: true },
+    ShortcutDef { label: "Ctrl+Shift+N", bound: true },
+    ShortcutDef { label: "Ctrl+F", bound: true },
     ShortcutDef { label: "Ctrl+E", bound: true },
     ShortcutDef { label: "Ctrl+T", bound: true },
     ShortcutDef { label: "Ctrl+,", bound: true },
     ShortcutDef { label: "Ctrl+L", bound: true },
     ShortcutDef { label: "Ctrl+K", bound: true },
+    ShortcutDef { label: "Ctrl+B", bound: true },
+    ShortcutDef { label: "Ctrl+I", bound: true },
+    ShortcutDef { label: "Ctrl+\\", bound: true },
 ];
 
 /// Capture-phase window shortcut dispatch. Returns true only for chords it
 /// handled, leaving every other key (all typing, arrows, plain Enter, ...)
 /// to the focused control as if the handler were absent.
-fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn handle_shortcut(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('s') {
         s.flush_pending_save();
         return true;
     }
     if ev.is_command('n') {
-        s.create_note_in(s.current_dir());
+        if ev.mods.shift {
+            // Ctrl+Shift+N: new directory in the current scope (EdgeEver
+            // `createNotebook`).
+            s.begin_new_dir(s.current_dir().unwrap_or_default());
+        } else {
+            s.create_note_in(s.current_dir());
+        }
+        return true;
+    }
+    if ev.is_command('f') {
+        // Ctrl+F: focus the sidebar's notebook filter box (EdgeEver
+        // `focusSearch`). The input is keyed `search-tree-input`; focusing
+        // is deferred until the element is on screen, and is a no-op while
+        // the sidebar is collapsed to the rail.
+        tx.focus("search-tree-input", false);
+        return true;
+    }
+    if ev.is_command('b') {
+        // Ctrl+B: toggle the `**` bold wrapper on the selection (same path
+        // as the toolbar button; rune's TextEdit has no built-in Ctrl+B).
+        if s.selected.is_some() {
+            let ph = s.t().tb_text;
+            toggle_wrap_marker(s.editor_lens(), "**", ph);
+            return true;
+        }
+        return false;
+    }
+    if ev.is_command('i') {
+        // Ctrl+I: toggle the `*` italic wrapper (rune's TextEdit has no
+        // built-in Ctrl+I).
+        if s.selected.is_some() {
+            let ph = s.t().tb_text;
+            toggle_wrap_marker(s.editor_lens(), "*", ph);
+            return true;
+        }
+        return false;
+    }
+    if ev.is_command('\\') {
+        // Ctrl+\: collapse / expand the sidebar (EdgeEver `toggleSidebar`).
+        s.toggle_sidebar_collapsed();
         return true;
     }
     if ev.is_command('e') {
@@ -676,6 +749,10 @@ struct State {
     /// Tree row id currently hovered by an in-app directory drag (drives
     /// the drop-target ring; cleared on leave/drop).
     drag_over: Option<String>,
+    /// Monotonic clock (`Tx::clock`) when `drag_over` was armed; the poll
+    /// hook expands the row once `MOTION_HOVER_EXPAND_MS` (520 ms) elapsed.
+    /// Cleared together with `drag_over` on leave/drop.
+    drag_over_at: Option<f64>,
     /// Resolved dark-appearance flag, refreshed each frame from the same
     /// theme resolution the view uses. Drives native pop-up menu styling
     /// (menu requests can fire from event handlers where no `tk` is at hand).
@@ -1804,6 +1881,7 @@ fn init_desktop() -> Option<State> {
         dir_del_arm: false,
         card_del_arm: false,
         drag_over: None,
+        drag_over_at: None,
         dark: std::cell::Cell::new(false),
         filter: TaskFilter::All,
         trash_open: false,
@@ -1895,6 +1973,7 @@ impl State {
             dir_del_arm: false,
             card_del_arm: false,
             drag_over: None,
+            drag_over_at: None,
             dark: std::cell::Cell::new(false),
             filter: TaskFilter::All,
             trash_open: false,
@@ -2410,6 +2489,26 @@ impl State {
                 });
             }
         }
+    }
+
+    // -- sidebar hover / drag auto-expand (spec §3, EdgeEver 520 ms) ---------
+
+    /// Expand a tree directory row if it is currently collapsed
+    /// (`tree_expanded[id] == false`; a missing entry means expanded by
+    /// default). Shared by the plain-hover 520 ms delay and the drag-hover
+    /// poll path. Persistent, matching EdgeEver's `onOpenChange(id, true)`.
+    fn hover_expand_row(&mut self, id: &str) {
+        if self.tree_expanded.get(id) == Some(&false) {
+            self.tree_expanded.insert(String::from(id), true);
+            self.rebuild_tree();
+        }
+    }
+
+    /// Clear the drag-hover arm: both fields and the pending wake.
+    fn drag_hover_clear(&mut self, tx: &mut Tx) {
+        self.drag_over = None;
+        self.drag_over_at = None;
+        tx.cancel_wake(HOVER_EXPAND_WAKE);
     }
 
     /// Ctrl+L: toggle the checkbox on the caret's line, but only when that
@@ -4559,10 +4658,15 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
         let action = match def.label {
             "Ctrl+S" => t.key_save,
             "Ctrl+N" => t.key_new_note,
+            "Ctrl+Shift+N" => t.key_new_dir,
+            "Ctrl+F" => t.key_focus_search,
             "Ctrl+E" => t.key_cycle,
             "Ctrl+T" => t.key_tasks,
             "Ctrl+," => t.key_settings_page,
             "Ctrl+L" => t.key_toggle_task,
+            "Ctrl+B" => t.key_bold,
+            "Ctrl+I" => t.key_italic,
+            "Ctrl+\\" => t.key_sidebar,
             _ => t.key_search,
         };
         key_rows.push(settings_info_row(
@@ -4959,6 +5063,25 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         if st.drag_over.as_deref() == Some(r.id) {
             row = row.border(2.0, tk.live).fill(tk.hover);
         }
+        // Hover auto-expand (spec §3/§6, EdgeEver's 520 ms): a pointer rest
+        // of 520 ms on a collapsed directory row expands it (persistent,
+        // same `tree_expanded` map as a manual toggle). `El::hover_delays`
+        // defers `on_hover_change`'s `true` until the pointer has rested
+        // inside — the framework owns the timer, so no app-side clock and
+        // moving to another row simply fires the old row's `false` first.
+        if st.tree_model.has_children(r.id) {
+            let expand_id = String::from(r.id);
+            row = row
+                .hover_delays(
+                    std::time::Duration::from_millis(MOTION_HOVER_EXPAND_MS),
+                    std::time::Duration::ZERO,
+                )
+                .on_hover_change(move |st: &mut State, inside: bool, _tx: &mut Tx| {
+                    if inside {
+                        st.hover_expand_row(&expand_id);
+                    }
+                });
+        }
         // The row itself is the drop target: accept only directory drags that
         // are not the row's own subtree, highlight while hovered, and rewrite
         // the dragged prefix under this directory on drop.
@@ -4979,16 +5102,23 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             })
             .on_payload_hover({
                 let row_id = row_id.clone();
-                move |st: &mut State, hover: &rune::PayloadHover, _| {
+                move |st: &mut State, hover: &rune::PayloadHover, tx: &mut Tx| {
                     if hover.entered() {
                         st.drag_over = Some(row_id.clone());
+                        st.drag_over_at = Some(tx.clock());
+                        // Arm the 520 ms auto-expand (spec §3); re-entering
+                        // another row replaces this key's deadline.
+                        tx.wake_after_key(
+                            HOVER_EXPAND_WAKE,
+                            std::time::Duration::from_millis(MOTION_HOVER_EXPAND_MS),
+                        );
                     } else if hover.left() {
-                        st.drag_over = None;
+                        st.drag_hover_clear(tx);
                     }
                 }
             })
-            .on_payload_drop(move |st: &mut State, payload: &rune::DragPayload, _, _| {
-                st.drag_over = None;
+            .on_payload_drop(move |st: &mut State, payload: &rune::DragPayload, _, tx: &mut Tx| {
+                st.drag_hover_clear(tx);
                 if let Some(drag) = payload.downcast_ref::<TreeDrag>() {
                     let target = tree_ctx_target(st, &row_id).0;
                     let dst = match &target {
@@ -5195,7 +5325,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
     let in_trash_scope = s.list_dir.as_deref() == Some(".trash");
     if paths.is_empty() {
         // Empty state (spec §4): dashed-border card, bold title, muted
-        // description, centred.
+        // description, centred, with the solid "New note" CTA button.
         cards = cards.child(
             col().key("list-empty").w_full().px(16.0).py(36.0).gap(6.0)
                 .radius(radius::MD).fill(tk.card)
@@ -5204,7 +5334,17 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                 .child(text(t.list_empty_title).key("list-empty-title")
                     .font(TextStyle::new(14.0, 600.0)).color(tk.text))
                 .child(text(t.list_empty_desc).key("list-empty-desc")
-                    .font(type_::BODY).color(tk.text_secondary).max_w(260.0)),
+                    .font(type_::BODY).color(tk.text_secondary).max_w(260.0))
+                // The spec's solid "New note" CTA: the same brand-green
+                // single-use accent as the sidebar's primary button.
+                .child(text(t.new_note).key("list-empty-cta")
+                    .font(TextStyle::new(13.0, 600.0))
+                    .color(rune::hex("#052E1F").expect("valid hex"))
+                    .px(16.0).py(8.0).mt(8.0).radius(radius::MD)
+                    .fill(rune::hex("#12C578").expect("valid hex"))
+                    .hover_brightness(1.08).hover_motion(hover_in(), hover_out())
+                    .press_scale(0.97).press_motion(hover_in(), hover_out())
+                    .on_press(|st: &mut State| st.create_note_in(st.current_dir()))),
         );
     }
     for (i, p) in paths.iter().enumerate() {
@@ -6344,10 +6484,22 @@ pub fn start() {
                 lock_switch(h, None, Some(path));
             }
         });
-        spec.poll = Some(|s: &mut State, _now: f64, tx: &mut rune::Tx| {
+        spec.poll = Some(|s: &mut State, now: f64, tx: &mut rune::Tx| {
             let ai_changed = crate::ai::poll_ai(s, tx);
             let sync_changed = poll_remote_changes(s);
-            ai_changed || sync_changed
+            // Drag-hover auto-expand: the `HOVER_EXPAND_WAKE` fired (or an
+            // AI/sync wake landed after the deadline) while a directory drag
+            // still hovers a row → expand it. Before the deadline (an early
+            // unrelated wake) do nothing; the deadline wake re-runs poll.
+            let mut hover_changed = false;
+            if let (Some(id), Some(armed)) = (s.drag_over.clone(), s.drag_over_at) {
+                if now - armed >= f64::from(secs(MOTION_HOVER_EXPAND_MS)) {
+                    s.hover_expand_row(&id);
+                    s.drag_over_at = None;
+                    hover_changed = true;
+                }
+            }
+            ai_changed || sync_changed || hover_changed
         });
     }
     let app = rune::App::new(spec).on_key_capture(handle_shortcut);
