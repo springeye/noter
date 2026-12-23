@@ -24,8 +24,9 @@ for the design consensus and `docs/adr/` for architecture decisions.
 ## Features
 
 - **Nested folders** — multi-level directory tree with per-folder counts, search, and trash (restore / permanent delete).
-- **Markdown editing + preview** — split-pane editor with live-rendered preview (task-list checkboxes, tables, code blocks).
+- **Markdown editing + preview** — split-pane editor with live-rendered preview (task-list checkboxes, tables, code blocks) and a formatting toolbar (headings, bold/italic/strike, code, lists, links, tables).
 - **Todo aggregation** — every `- [ ]` task across all notes is collected into a single view, grouped by source file, with completion counts.
+- **Theming** — light/dark theme packs plus a user-selectable accent color (8 presets), applied app-wide.
 - **Accounts** — email + password registration and login (argon2 hashing, JWT sessions).
 - **Self-hosted sync API** — custom push/pull sync protocol over HTTP with **SSE** live-change notifications; run your own server, your data stays yours (plain files on server disk).
 - **Conflict safety** — conflicting edits are never merged or lost: both versions are kept side by side (`note.md` + `note.conflict.md`).

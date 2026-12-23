@@ -25,16 +25,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Open-source project files and enhanced README
 - English translations of project docs, mockups, AGENTS.md, ADR slugs, triage-labels and domain docs, code comments, and UI strings
 - `BACKLOG.md` documenting known gaps, UX polish, deferred APIs, M2 items, and ops notes
+- Markdown editor toolbar: 13 buttons between the editor head and the body — H1/H2, bold/italic/strike/inline-code toggles that wrap or unwrap the selection, fenced code block, quote, bullet/ordered/task list toggles, link insertion, and a GFM table template
+- Accent color picker in Settings (8 presets plus the built-in default, each with light/dark variants passing the 3:1 contrast gate); the chosen accent is applied app-wide on top of theme packs and persists across restarts
+- Anchored popup menus: context menus (tree directories, list cards, trash cards) and the New-note dropdown use rune's real anchored `popup_menu` API; a two-step delete confirm re-opens the menu at the same anchor. Wasm keeps the centered-card fallback (native popups are desktop-only in rune)
+- SVG toolbar icons: 11 toolbar buttons draw self-drawn 16×16 restricted-SVG icons, replacing the tofu-prone text glyphs (including the table button); H1/H2 stay ASCII wordmarks
+- Real checkbox widgets in the Tasks view (rune-kit `Checkbox` with accent-mapped colors), toggling the underlying `- [ ]`/`- [x]` markdown through the programmatic edit path
+- Themed popup menus: `PopupMenuStyle` is wired to the app's theme tokens
+- Live sidebar and list-pane search: the search fields are real text inputs with case-insensitive live filtering (tree rows by label, notes by title); the fake open-search buttons are gone and Ctrl+K keeps its overlay semantics
+- Notebook creation entry points: the All Notes root row gained a right-click "New notebook" menu item, and ghost directories gained the sub-notebook menu item
 
 ### Changed
 
 - Window-level keyboard shortcuts; todo row toggle restricted to the checkbox hit area
 - Binary target renamed to `noter` to avoid a `noter_app.pdb` collision
 - CI: strip the app member and the rune dependency in CI; app-check job switched to a depth-1 clone; workspace-resolution workarounds with blobless clone fixed the pinned rune checkout
+- Layout matched to the EdgeEver reference geometry: sidebar and list columns widened to 305 px (~1:1:3+ against the editor), tightened sidebar header spacing, 17 px/700 list titles with count subtitles, pill-shaped search fields, edge-to-edge cards with full-row selection bars
+- Unified row hover: rows share an accent-tinted hover (7%, the same hue family as the 14% selection tint) across tree rows, list cards, outline and todo rows
+- Motion polish: hover transitions on interactive chrome and a pulsing opacity loop on the syncing status dot (held at full opacity under Reduce Motion)
 
 ### Fixed
 
 - Sync client: push response deserialization aligned with the server wire contract
+- The All Notes tree root row rendered with an empty label (blank highlighted row with only the count badge); it now shows "All notes"
+- The sidebar search box was a fake button that opened the Ctrl+K panel instead of accepting text; it is now a real input
+- The new-notebook and rename overlays had zero layout height and were invisible/unclickable; they now use the fullscreen-backdrop + centered-card layout with autofocus, Enter and ESC
+- Creating a nested notebook left the parent chain collapsed, hiding the new node; the whole parent chain now expands
 
 ## [0.1.0] - 2026-12-22
 
