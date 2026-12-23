@@ -560,7 +560,7 @@ pub(crate) fn ai_entry(s: &State, tk: TokenTable) -> El {
         .on_press(|st: &mut State| toggle_ai(st))
 }
 
-/// The sidebar AI panel (fills the 260 pt sidebar slot while open).
+/// The AI chat panel (docks as a right-hand column beside the editor).
 pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
     let t = s.t();
     let mut body = col().key("ai-body").w_full().gap(6.0);

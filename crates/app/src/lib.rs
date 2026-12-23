@@ -2672,7 +2672,10 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
         }
         Block::Paragraph { inlines } => body.child(
             text(inline_text(inlines))
-                .font(TextStyle::new(14.0, 400.0).lh(1.5))
+                // `TextStyle::lh` is an absolute point height (see
+                // `TextStyle::line_px`), not a multiplier: 14 pt text at 1.5x
+                // needs 21 pt, not 1.5 pt (1.5 pt stacked every line).
+                .font(TextStyle::new(14.0, 400.0).lh(21.0))
                 .color(tk.text),
         ),
         Block::CodeBlock { language, code, .. } => {
@@ -2714,7 +2717,8 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
                 };
                 let line = format!("{prefix}{}", inline_text(&list_item_text(item)));
                 let mut entry = text(line.clone())
-                    .font(TextStyle::new(14.0, 400.0).lh(1.5));
+                    // Absolute line height again: 14 pt * 1.5 = 21 pt.
+                    .font(TextStyle::new(14.0, 400.0).lh(21.0));
                 match done {
                     // Checked tasks: muted + strikethrough (mockup `.task.done`).
                     Some(true) => entry = entry.color(tk.text_secondary)
@@ -2820,21 +2824,34 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // Todo aggregate view fills the main area (sidebar tree kept).
             Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, tk)))
         } else {
+            // Window-width driven collapse priority (small windows): the
+            // outline folds first, then the preview pane hides, then the note
+            // list narrows — the tree column is always present.
+            let (win_w, _) = cx.window_size();
+            let outline_open = win_w >= 1100.0 && s.outline_open;
+            let show_preview = win_w >= 940.0 && s.mode != Mode::Edit;
+            let list_w = if win_w >= 940.0 { 260.0 } else { 200.0 };
             Some(row().key("workspace").w_full().grow(1.0).min_h(0.0)
-                .child(el().key("sidebar").w(220.0).h_full().child(side_panel(s, tk)))
-                .child(el().key("note-list").w(260.0).h_full()
+                .child(el().key("sidebar").w(220.0).h_full()
+                    .child(sidebar(s, tk)))
+                .child(el().key("note-list").w(list_w).h_full()
                     .child(notes_list_pane(s, tk)))
                 .children(if s.mode != Mode::Preview {
-                    Some(el().key("editor").grow(1.0).h_full().child(editor_pane(s, tk)))
+                    Some(el().key("editor").grow(1.0).min_w(0.0).h_full()
+                        .child(editor_pane(s, tk)))
                 } else {
                     None
                 })
-                .children(if s.mode != Mode::Edit {
-                    Some(el().key("preview").grow(1.0).h_full().child(preview_pane(s, tk)))
+                .children(if show_preview {
+                    Some(el().key("preview").grow(1.0).min_w(0.0).h_full()
+                        .child(preview_pane(s, tk)))
                 } else {
                     None
                 })
-                .child(outline_rail(s, tk)))
+                // The AI chat panel docks as a right-hand column; it never
+                // replaces the tree column.
+                .children(ai_column(s, tk))
+                .child(outline_rail(s, tk, outline_open)))
         })
         .children(ctx_overlay(s, tk).map(|o| el().key("ctx-host").w_full().pb(6.0).child(o)))
         .children(rename_overlay(s, tk).map(|o| el().key("rename-host").w_full().pb(6.0).child(o)))
@@ -3392,7 +3409,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
         key_rows.push(settings_info_row(
             &format!("set-key-{}", def.label),
             def.label,
-            format!("{action} ({})", t.bound),
+            format!("{action} ({})", if def.bound { t.bound } else { t.unbound }),
             tk,
         ));
     }
@@ -3841,12 +3858,12 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
 /// (scroll_to exists only on the embed/headless host), so a click cannot
 /// scroll the editor/preview — the highlighted row marks the position
 /// instead (reported limitation). The rail collapses to a thin strip.
-fn outline_rail(s: &State, tk: TokenTable) -> El {
+fn outline_rail(s: &State, tk: TokenTable, allow_open: bool) -> El {
     let toggle = move |st: &mut State| {
         st.outline_open = !st.outline_open;
         st.outline_sel = None;
     };
-    if !s.outline_open {
+    if !allow_open || !s.outline_open {
         return el().key("outline-closed").w(28.0).h_full()
             .fill(tk.card).border_sides([1.0, 0.0, 0.0, 0.0], tk.border)
             .justify_center()
@@ -4063,7 +4080,10 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
                 // literal `\t`), which the settings note states.
                 let tab = std::num::NonZeroU8::new(s.settings.tab_width.max(1))
                     .expect("tab width is clamped to >= 1");
-                let input = text_input(edit, TextStyle::new(13.5, 400.0).mono().lh(1.7))
+                // Absolute line height (TextStyle::lh is points, not a
+                // multiplier): 13.5 pt * 1.7 ≈ 23 pt. Passing 1.7 directly
+                // stacked every editor line into one blob.
+                let input = text_input(edit, TextStyle::new(13.5, 400.0).mono().lh(23.0))
                     .key("editor-input")
                     .mono_tab_columns(tab)
                     .w_full().h_full().padding(16.0)
@@ -4114,20 +4134,19 @@ fn preview_pane(s: &State, tk: TokenTable) -> El {
             .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
-/// Sidebar slot: the note tree, or the AI chat panel while it is open.
+/// The AI chat column: desktop docks the panel beside the editor when open.
 #[cfg(desktop)]
-fn side_panel(s: &State, tk: TokenTable) -> El {
-    if s.ai.open {
-        crate::ai::ai_panel(s, tk)
-    } else {
-        sidebar(s, tk)
-    }
+fn ai_column(s: &State, tk: TokenTable) -> Option<El> {
+    s.ai.open.then(|| {
+        el().key("ai-column").w(320.0).shrink().min_w(240.0).h_full()
+            .child(crate::ai::ai_panel(s, tk))
+    })
 }
 
-/// wasm keeps the static demo path: no AI panel.
+/// wasm has no AI panel this milestone.
 #[cfg(not(desktop))]
-fn side_panel(s: &State, tk: TokenTable) -> El {
-    sidebar(s, tk)
+fn ai_column(_s: &State, _tk: TokenTable) -> Option<El> {
+    None
 }
 
 /// Top-bar AI entry: desktop delegates to the AI panel module; wasm omits it.
