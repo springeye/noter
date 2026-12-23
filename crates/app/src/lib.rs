@@ -27,8 +27,8 @@ use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_ta
 
 use rune::tok::{radius, type_, TextStyle};
 use rune::{
-    AppSpec, Color, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text,
-    text_input,
+    AppSpec, Color, Cx, El, Key, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, col, el, row,
+    text, text_input,
 };
 use crate::theme::TokenTable;
 
@@ -105,6 +105,7 @@ struct ShortcutDef {
 
 const SHORTCUTS: &[ShortcutDef] = &[
     ShortcutDef { label: "Ctrl+S", bound: true },
+    ShortcutDef { label: "Ctrl+N", bound: true },
     ShortcutDef { label: "Ctrl+E", bound: true },
     ShortcutDef { label: "Ctrl+T", bound: true },
     ShortcutDef { label: "Ctrl+,", bound: true },
@@ -118,6 +119,10 @@ const SHORTCUTS: &[ShortcutDef] = &[
 fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.is_command('s') {
         s.flush_pending_save();
+        return true;
+    }
+    if ev.is_command('n') {
+        s.create_note_in(s.current_dir());
         return true;
     }
     if ev.is_command('e') {
@@ -146,6 +151,21 @@ fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             s.search_sel = 0;
         }
         return true;
+    }
+    // While the rename overlay is open, its modal takes typing (autofocus
+    // field); the capture phase routes only Enter (confirm) and Esc (cancel).
+    if s.rename.is_some() {
+        match ev.key {
+            Key::Escape => {
+                s.rename = None;
+                return true;
+            }
+            Key::Enter => {
+                s.rename_confirm();
+                return true;
+            }
+            _ => {}
+        }
     }
     // While the search panel is open, its modal takes typing (autofocus
     // field); the capture phase routes only the navigation keys here.
@@ -221,6 +241,103 @@ fn build_tree(paths: &[String]) -> Vec<TreeRow> {
         trash: true,
     });
     rows
+}
+
+// ---------------------------------------------------------------------------
+// Note list column (EdgeEver-style middle pane): pure helpers.
+// ---------------------------------------------------------------------------
+
+/// Parent directory of a note path (`None` for top-level files).
+fn parent_dir(path: &str) -> Option<String> {
+    let cut = path.rfind('/')?;
+    Some(path[..cut].to_string())
+}
+
+/// Display title of a note: the first H1 heading's plain text, falling back
+/// to the file-name stem.
+fn note_title(path: &str, text: &str) -> String {
+    let doc = noter_markdown::parse_document_tree(text);
+    for b in &doc.blocks {
+        if let Block::Heading { level: 1, inlines } = b {
+            let t = inline_text(inlines);
+            if !t.trim().is_empty() {
+                return t;
+            }
+        }
+    }
+    let stem = path.rsplit('/').next().unwrap_or(path);
+    stem.strip_suffix(".md").unwrap_or(stem).to_string()
+}
+
+/// First non-empty, non-heading paragraph line, flattened to plain text
+/// (the card's one-line summary).
+fn note_summary(text: &str) -> String {
+    let doc = noter_markdown::parse_document_tree(text);
+    for b in &doc.blocks {
+        if let Block::Paragraph { inlines } = b {
+            let t = inline_text(inlines);
+            let t = t.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// H1-H3 headings of a document as (level, plain-text) pairs, in document
+/// order. Recurses into block quotes and list items so nested headings are
+/// not lost.
+fn headings_of(blocks: &[Block]) -> Vec<(u8, String)> {
+    let mut out = Vec::new();
+    fn walk(blocks: &[Block], out: &mut Vec<(u8, String)>) {
+        for b in blocks {
+            match b {
+                Block::Heading { level, inlines } => {
+                    if *level <= 3 {
+                        let t = inline_text(inlines);
+                        if !t.trim().is_empty() {
+                            out.push((*level, t));
+                        }
+                    }
+                }
+                Block::BlockQuote { blocks } => walk(blocks, out),
+                Block::List { items, .. } => {
+                    for item in items {
+                        walk(&item.blocks, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(blocks, &mut out);
+    out
+}
+
+/// Sort key of the note list column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListSort {
+    Title,
+    Updated,
+}
+
+/// A right-click menu target. `Dir`/`File` are tree rows, `Card` is a note
+/// list card, `TrashItem` a soft-deleted path.
+#[derive(Clone, PartialEq, Eq)]
+enum Ctx {
+    Dir(String),
+    File(String),
+    Card(String),
+    TrashItem(String),
+}
+
+/// The rename overlay: the path being renamed plus its input field. `is_dir`
+/// targets a directory prefix rename (tree folder rows).
+struct RenameData {
+    old: String,
+    edit: TextEdit,
+    is_dir: bool,
 }
 
 /// Filter applied to the aggregated todo view.
@@ -351,6 +468,24 @@ struct State {
     /// Two-step confirm state for "Empty trash": first press arms it.
     #[cfg_attr(not(desktop), allow(dead_code))]
     trash_confirm_empty: bool,
+    /// Note list column scope: `None` = all notes, `Some(dir)` = notes under
+    /// that directory, `Some(".trash")` = the trash listing (desktop).
+    list_dir: Option<String>,
+    /// Note list sort key + direction (the same pill flips the direction).
+    list_sort: ListSort,
+    list_sort_desc: bool,
+    /// Open right-click menu target, if any.
+    ctx: Option<Ctx>,
+    /// Open rename overlay (path + input), if any.
+    rename: Option<RenameData>,
+    /// Outline rail visible? (collapsible)
+    outline_open: bool,
+    /// Outline row the user last clicked (highlight only; see the outline
+    /// pane's notes on rune's lack of an app-level scroll-to API).
+    outline_sel: Option<usize>,
+    /// Cached file mtimes (unix secs) per note path, refreshed on library
+    /// changes; drives the "Updated" sort and the card timestamps.
+    mtimes: Vec<(String, u64)>,
     /// Desktop: shared debounced-save core (`None` on wasm / demo fallback).
     #[cfg(desktop)]
     save: Option<Arc<Mutex<SaveCore>>>,
@@ -598,6 +733,13 @@ struct SyncHandles {
 fn fmt_clock(unix: u64) -> String {
     let (h, m, s) = ((unix / 3600 + 8) % 24, (unix / 60) % 60, unix % 60);
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// wasm fallback: no system clock source wired for unix seconds this
+/// milestone, so note timestamps render as a dash.
+#[cfg(not(desktop))]
+fn fmt_clock(_unix: u64) -> String {
+    String::from("-")
 }
 
 #[cfg(desktop)]
@@ -1168,6 +1310,15 @@ fn init_desktop() -> Option<State> {
         return None;
     }
 
+    // Cache the file mtimes for the note list column ("Updated" sort and
+    // the card timestamps).
+    let mut mtimes = Vec::new();
+    for path in &md_paths {
+        if let Ok(st) = rt.block_on(backend.stat(path)) {
+            mtimes.push((path.clone(), st.mtime));
+        }
+    }
+
     let selected = notes.first().map(|n| n.path.clone());
     let tree = build_tree(&md_paths);
     let last_rev = notes
@@ -1275,6 +1426,14 @@ fn init_desktop() -> Option<State> {
         theme_packs: theme::load_theme_packs(&noter_home()),
         settings,
         wysiwyg_cache: std::cell::RefCell::new(wysiwyg::Cache::empty()),
+        list_dir: None,
+        list_sort: ListSort::Updated,
+        list_sort_desc: true,
+        ctx: None,
+        rename: None,
+        outline_open: true,
+        outline_sel: None,
+        mtimes,
     })
 }
 
@@ -1319,6 +1478,14 @@ impl State {
             trash_open: false,
             trash_items: Vec::new(),
             trash_confirm_empty: false,
+            list_dir: None,
+            list_sort: ListSort::Updated,
+            list_sort_desc: true,
+            ctx: None,
+            rename: None,
+            outline_open: true,
+            outline_sel: None,
+            mtimes: Vec::new(),
             #[cfg(desktop)]
             save: None,
             // Demo fallback on desktop: sync stack not wired (no disk home).
@@ -1385,15 +1552,22 @@ impl State {
         self.search_sel = 0;
     }
 
-    /// New note: create `Untitled.md` (numbered when taken), write the empty
-    /// document through the disk backend on desktop, add it to the cache and
-    /// open it. No-op failure never loses data.
-    fn create_note(&mut self) {
-        let mut path = String::from("Untitled.md");
-        let mut n = 2;
+    /// New note: create `Untitled.md` (numbered when taken) under `dir`
+    /// (`None` = library root), write it through the disk backend on
+    /// desktop, open it, then pop the rename overlay so the user can name
+    /// it right away. No-op failure never loses data.
+    fn create_note_in(&mut self, dir: Option<String>) {
+        let base = |n: u32, dir: &Option<String>| match dir {
+            Some(d) if n == 1 => format!("{d}/Untitled.md"),
+            Some(d) => format!("{d}/Untitled-{n}.md"),
+            None if n == 1 => String::from("Untitled.md"),
+            None => format!("Untitled-{n}.md"),
+        };
+        let mut n = 1;
+        let mut path = base(n, &dir);
         while self.notes.iter().any(|x| x.path == path) {
-            path = format!("Untitled-{n}.md");
             n += 1;
+            path = base(n, &dir);
         }
         #[cfg(desktop)]
         if let Some(save) = &self.save {
@@ -1413,7 +1587,91 @@ impl State {
         });
         let paths: Vec<String> = self.notes.iter().map(|n| n.path.clone()).collect();
         self.tree = build_tree(&paths);
+        self.reload_mtimes();
+        if dir.is_some() {
+            self.list_dir = dir;
+        }
         self.select_note(&path);
+        self.begin_rename(path);
+    }
+
+    /// Directory scope the next Ctrl+N / "New note" press targets: the
+    /// current note-list scope, unless that scope is the trash.
+    fn current_dir(&self) -> Option<String> {
+        match self.list_dir.as_deref() {
+            Some(d) if d != ".trash" => Some(d.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Cached mtime of a note path (0 = unknown, e.g. wasm demo notes).
+    fn mtime_of(&self, path: &str) -> u64 {
+        self.mtimes
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, m)| *m)
+            .unwrap_or(0)
+    }
+
+    /// Desktop: re-stat every cached note path so the list column's
+    /// "Updated" sort and timestamps stay truthful. Small libraries only;
+    /// called on library-changing events, never per frame.
+    #[cfg(desktop)]
+    fn reload_mtimes(&mut self) {
+        let Some(save) = &self.save else { return };
+        let Ok(core) = save.lock() else { return };
+        let mut out = Vec::new();
+        for path in &self.notes {
+            if let Ok(st) = core.rt.block_on(core.backend.stat(&path.path)) {
+                out.push((path.path.clone(), st.mtime));
+            }
+        }
+        self.mtimes = out;
+    }
+
+    /// wasm has no disk backend: timestamps stay unknown.
+    #[cfg(not(desktop))]
+    fn reload_mtimes(&mut self) {}
+
+    /// The note list column's rows: the paths in the current scope, sorted
+    /// by the active key + direction. The trash scope lists the soft-deleted
+    /// paths (desktop).
+    fn list_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = match self.list_dir.as_deref() {
+            Some(".trash") => self.trash_items.clone(),
+            Some(dir) => self
+                .notes
+                .iter()
+                .map(|n| n.path.clone())
+                .filter(|p| parent_dir(p).as_deref() == Some(dir))
+                .collect(),
+            None => self.notes.iter().map(|n| n.path.clone()).collect(),
+        };
+        let (key, desc) = (self.list_sort, self.list_sort_desc);
+        paths.sort_by(|a, b| {
+            let ord = match key {
+                ListSort::Title => {
+                    let ta = self
+                        .notes
+                        .iter()
+                        .find(|n| n.path == *a)
+                        .map(|n| note_title(&n.path, &n.text.text))
+                        .unwrap_or_else(|| a.clone())
+                        .to_string();
+                    let tb = self
+                        .notes
+                        .iter()
+                        .find(|n| n.path == *b)
+                        .map(|n| note_title(&n.path, &n.text.text))
+                        .unwrap_or_else(|| b.clone())
+                        .to_string();
+                    ta.to_lowercase().cmp(&tb.to_lowercase())
+                }
+                ListSort::Updated => self.mtime_of(a).cmp(&self.mtime_of(b)),
+            };
+            if desc { ord.reverse() } else { ord }
+        });
+        paths
     }
 
     /// Open a note from the tree. Prefers the in-memory cache (no file I/O on
@@ -1514,12 +1772,17 @@ impl State {
     }
 
     /// Toggle the `.trash` section; (re)load its contents when expanding.
+    /// Expanding also points the note list column at the trash scope so its
+    /// cards carry the Restore action.
     #[cfg(desktop)]
     fn trash_toggle(&mut self) {
         self.trash_open = !self.trash_open;
         self.trash_confirm_empty = false;
         if self.trash_open {
             self.trash_load();
+            self.list_dir = Some(String::from(".trash"));
+        } else if self.list_dir.as_deref() == Some(".trash") {
+            self.list_dir = None;
         }
     }
 
@@ -1538,6 +1801,7 @@ impl State {
             return;
         }
         self.notes.retain(|n| n.path != path);
+        self.mtimes.retain(|(p, _)| p != path);
         if let Ok(mut core) = save.lock() {
             if core.pending.as_ref().is_some_and(|p| p.path == path) {
                 core.pending = None;
@@ -1569,6 +1833,7 @@ impl State {
         }
         self.refresh_library();
         self.trash_load();
+        self.reload_mtimes();
         crate::plugins::lock_plugins(&self.plugins)
             .on_event(noter_plugin_api::EventSubscription::NoteChanged);
     }
@@ -1594,6 +1859,207 @@ impl State {
             return;
         }
         self.trash_load();
+    }
+
+    // -- context menu / rename / directory actions ---------------------------
+
+    /// Open the rename overlay pre-filled with the note's file name.
+    fn begin_rename(&mut self, path: String) {
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        self.rename = Some(RenameData {
+            old: path,
+            edit: TextEdit::new(name),
+            is_dir: false,
+        });
+    }
+
+    /// Open the rename overlay for a directory (edits its last segment).
+    fn begin_rename_dir(&mut self, dir: String) {
+        let name = dir.rsplit('/').next().unwrap_or(&dir).to_string();
+        self.rename = Some(RenameData {
+            old: dir,
+            edit: TextEdit::new(name),
+            is_dir: true,
+        });
+    }
+
+    /// Rename overlay Enter: compute the target path (directory kept) and
+    /// apply it. An empty or taken name silently cancels nothing — the
+    /// overlay already closed; the note keeps its old name.
+    fn rename_confirm(&mut self) {
+        let Some(r) = self.rename.take() else { return };
+        let name = r.edit.text.trim().trim_end_matches(".md").to_string();
+        if name.is_empty() {
+            return;
+        }
+        if r.is_dir {
+            self.rename_dir(&r.old, &name);
+            return;
+        }
+        let new_path = match parent_dir(&r.old) {
+            Some(d) => format!("{d}/{name}.md"),
+            None => format!("{name}.md"),
+        };
+        if new_path == r.old {
+            return;
+        }
+        if self.notes.iter().any(|n| n.path == new_path) {
+            return;
+        }
+        self.apply_rename(&r.old, &new_path);
+    }
+
+    /// Apply a single-note rename. Desktop: write the new path with the
+    /// cached content, then soft-delete the old one (the backend has no
+    /// rename primitive; the sync engine sees a create + tombstone, which
+    /// its three-way merge handles like any other pair of changes).
+    /// wasm/demo: in-memory only.
+    fn apply_rename(&mut self, old: &str, new: &str) {
+        let text = self
+            .notes
+            .iter()
+            .find(|n| n.path == old)
+            .map(|n| n.text.text.clone());
+        let Some(text) = text else { return };
+        #[cfg(not(desktop))]
+        {
+            // No disk backend: the rename is purely in-memory below.
+            let _ = text;
+        }
+        #[cfg(desktop)]
+        {
+            let mut ok = false;
+            if let Some(save) = &self.save {
+                if let Ok(core) = save.lock() {
+                    let w = core
+                        .rt
+                        .block_on(core.backend.write(new, text.as_bytes()))
+                        .is_ok();
+                    let d = core.rt.block_on(core.backend.delete(old)).is_ok();
+                    ok = w && d;
+                }
+            }
+            if !ok {
+                eprintln!("noter: rename {old} -> {new} failed");
+                return;
+            }
+        }
+        self.finish_rename(old, new);
+    }
+
+    /// In-memory side of a rename: cache path, selection, tree, pending
+    /// write, mtime cache and the edit-session lock.
+    fn finish_rename(&mut self, old: &str, new: &str) {
+        if let Some(n) = self.notes.iter_mut().find(|n| n.path == old) {
+            n.path = new.to_string();
+        }
+        #[cfg(desktop)]
+        if let Some(save) = &self.save {
+            if let Ok(mut core) = save.lock() {
+                if core.pending.as_ref().is_some_and(|p| p.path == old) {
+                    core.pending = None;
+                }
+                if self.selected.as_deref() == Some(old) {
+                    if let Some(n) = self.notes.iter().find(|n| n.path == new) {
+                        core.resync(&n.text);
+                    }
+                }
+            }
+        }
+        if self.selected.as_deref() == Some(old) {
+            self.selected = Some(new.to_string());
+        }
+        if self.list_dir.as_deref() == Some(old) {
+            self.list_dir = Some(new.to_string());
+        }
+        for e in self.mtimes.iter_mut() {
+            if e.0 == old {
+                e.0 = new.to_string();
+            }
+        }
+        let paths: Vec<String> = self.notes.iter().map(|n| n.path.clone()).collect();
+        self.tree = build_tree(&paths);
+        #[cfg(desktop)]
+        if self.selected.as_deref() == Some(new) {
+            if let Some(h) = &self.sync {
+                lock_switch(h, Some(old.to_string()), Some(new.to_string()));
+            }
+        }
+        self.reload_mtimes();
+    }
+
+    /// Rename a directory: rename every note under its prefix (directories
+    /// themselves are implicit in note paths).
+    fn rename_dir(&mut self, dir: &str, new_name: &str) {
+        let new_name = new_name.trim().to_string();
+        if new_name.is_empty() {
+            return;
+        }
+        let prefix = format!("{dir}/");
+        let under: Vec<String> = self
+            .notes
+            .iter()
+            .map(|n| n.path.clone())
+            .filter(|p| p.starts_with(&prefix))
+            .collect();
+        if under.is_empty() {
+            return;
+        }
+        let new_dir = match parent_dir(dir) {
+            Some(d) => format!("{d}/{new_name}"),
+            None => new_name.to_string(),
+        };
+        let new_prefix = format!("{new_dir}/");
+        // Refuse when any target path is already taken.
+        let targets: Vec<String> = under
+            .iter()
+            .map(|p| format!("{new_prefix}{}", &p[prefix.len()..]))
+            .collect();
+        if targets
+            .iter()
+            .any(|t| self.notes.iter().any(|n| &n.path == t))
+        {
+            return;
+        }
+        for (old, new) in under.iter().zip(targets.iter()) {
+            self.apply_rename(old, new);
+        }
+    }
+
+    /// Delete a directory: soft-delete every note under its prefix.
+    fn delete_dir(&mut self, dir: &str) {
+        #[cfg(desktop)]
+        {
+            let prefix = format!("{dir}/");
+            let under: Vec<String> = self
+                .notes
+                .iter()
+                .map(|n| n.path.clone())
+                .filter(|p| p.starts_with(&prefix))
+                .collect();
+            for p in under {
+                self.delete_note(&p);
+            }
+        }
+        #[cfg(not(desktop))]
+        {
+            let _ = dir;
+        }
+    }
+
+    /// Delete from a context menu (no-op on wasm, where the demo library has
+    /// no disk backend).
+    #[cfg_attr(not(desktop), allow(unused_variables))]
+    fn ctx_delete_note(&mut self, path: String) {
+        #[cfg(desktop)]
+        self.delete_note(&path);
+    }
+
+    /// Restore from a context menu / trash card (no-op on wasm).
+    #[cfg_attr(not(desktop), allow(unused_variables))]
+    fn ctx_restore_note(&mut self, path: String) {
+        #[cfg(desktop)]
+        self.restore_note(path);
     }
 
     // -- window shortcuts ------------------------------------------------------
@@ -1631,6 +2097,9 @@ impl State {
         };
         self.search_open = false;
         self.select_note(&path);
+        // Follow the EdgeEver convention: opening from search focuses the
+        // note's directory in the list column.
+        self.list_dir = parent_dir(&path);
     }
 
     /// Ctrl+S: flush the pending debounced write immediately, bypassing the
@@ -1652,6 +2121,11 @@ impl State {
         let Some(save) = &self.save else { return };
         let Ok(mut core) = save.lock() else { return };
         let Some(p) = core.pending.take() else { return };
+        // The manual flush lands on disk now: keep the list column's
+        // "Updated" sort truthful without a full re-stat.
+        if let Some(e) = self.mtimes.iter_mut().find(|(q, _)| *q == p.path) {
+            e.1 = unix_now();
+        }
         let backend = Arc::clone(&core.backend);
         let rt = Arc::clone(&core.rt);
         drop(core);
@@ -1920,6 +2394,7 @@ impl State {
             }
         }
         self.tree = build_tree(&md);
+        self.reload_mtimes();
         if added {
             crate::plugins::lock_plugins(&self.plugins)
                 .on_event(noter_plugin_api::EventSubscription::NoteChanged);
@@ -2346,7 +2821,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, tk)))
         } else {
             Some(row().key("workspace").w_full().grow(1.0).min_h(0.0)
-                .child(el().key("sidebar").w(260.0).h_full().child(side_panel(s, tk)))
+                .child(el().key("sidebar").w(220.0).h_full().child(side_panel(s, tk)))
+                .child(el().key("note-list").w(260.0).h_full()
+                    .child(notes_list_pane(s, tk)))
                 .children(if s.mode != Mode::Preview {
                     Some(el().key("editor").grow(1.0).h_full().child(editor_pane(s, tk)))
                 } else {
@@ -2356,8 +2833,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     Some(el().key("preview").grow(1.0).h_full().child(preview_pane(s, tk)))
                 } else {
                     None
-                }))
+                })
+                .child(outline_rail(s, tk)))
         })
+        .children(ctx_overlay(s, tk).map(|o| el().key("ctx-host").w_full().pb(6.0).child(o)))
+        .children(rename_overlay(s, tk).map(|o| el().key("rename-host").w_full().pb(6.0).child(o)))
 }
 
 /// Top bar: brand wordmark, mode switcher (segmented group), sync status
@@ -2902,6 +3382,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
     for def in SHORTCUTS {
         let action = match def.label {
             "Ctrl+S" => t.key_save,
+            "Ctrl+N" => t.key_new_note,
             "Ctrl+E" => t.key_cycle,
             "Ctrl+T" => t.key_tasks,
             "Ctrl+," => t.key_settings_page,
@@ -3105,7 +3586,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                 .px(12.0).py(7.0).radius(radius::MD)
                 .fill(tk.accent).color(tk.on_accent)
                 .hover(tk.accent)
-                .on_press(|st: &mut State| st.create_note()),
+                .on_press(|st: &mut State| st.create_note_in(st.current_dir())),
         );
     let mut list = col().key("tree").w_full().gap(2.0).padding(8.0);
     for item in &s.tree {
@@ -3119,6 +3600,8 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         let row_key = item.key.clone();
         let is_file = !item.dir && !item.trash;
         let is_trash = item.trash;
+        // Directory click scopes the note list column; the trash node both
+        // toggles its section and points the list column at the trash.
         let mut row = row().key(format!("tree-{}", item.key)).w_full().h(30.0)
             .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
             .radius(6.0)
@@ -3126,13 +3609,31 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| {
                 if is_file {
+                    st.list_dir = parent_dir(&row_key);
                     st.select_note(&row_key);
-                }
-                #[cfg(desktop)]
-                if is_trash {
+                    st.outline_sel = None;
+                } else if is_trash {
+                    #[cfg(desktop)]
                     st.trash_toggle();
+                    #[cfg(not(desktop))]
+                    {
+                        let _ = is_trash;
+                    }
+                } else {
+                    st.list_dir = Some(row_key.clone());
                 }
-            })
+            });
+        // Right-click menu target (desktop and wasm demo alike).
+        let ctx_key = item.key.clone();
+        row = row.on_secondary_press(move |st: &mut State, _p: PointerPress, _tx: &mut Tx| {
+            if is_file {
+                st.ctx = Some(Ctx::File(ctx_key.clone()));
+            } else if is_trash {
+                // No menu on the trash node.
+            } else {
+                st.ctx = Some(Ctx::Dir(ctx_key.clone()));
+            }
+        })
             .child(text(format!("{prefix}{}", item.label))
                 .font(if item.dir { TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }) }
                       else { TextStyle::new(13.0, if selected { 600.0 } else { 400.0 }) })
@@ -3232,6 +3733,277 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         .child(actions)
         .child(el().key("tree-scroll").w_full().grow(1.0).min_h(0.0)
             .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
+}
+
+/// Middle column (EdgeEver convention): the note cards of the current scope
+/// — title, first-paragraph summary and the file's last-modified time — with
+/// a sort toggle in the header. A press opens the note; a right press opens
+/// the card context menu. The `.trash` scope lists soft-deleted paths.
+fn notes_list_pane(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    let scope_label = match s.list_dir.as_deref() {
+        Some(".trash") => String::from(".trash"),
+        Some(d) => d.to_string(),
+        None => String::from(t.list_all_notes),
+    };
+    let mut header = row().key("list-head").w_full().px(12.0).py(8.0).gap(6.0).center_y()
+        .fill(tk.card)
+        .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+        .child(text(scope_label).key("list-scope").font(TextStyle::new(12.0, 600.0))
+            .color(tk.text_secondary));
+    header = header.child(el().key("list-head-spacer").grow(1.0));
+    for (key, sort, label) in [
+        ("list-sort-title", ListSort::Title, t.sort_title),
+        ("list-sort-updated", ListSort::Updated, t.sort_updated),
+    ] {
+        let active = s.list_sort == sort;
+        let arrow = if active && s.list_sort_desc { " ↓" } else if active { " ↑" } else { "" };
+        header = header.child(
+            text(format!("{label}{arrow}")).key(key).font(type_::LABEL)
+                .color(if active { tk.accent } else { tk.text_secondary })
+                .px(8.0).py(3.0).radius(radius::SM)
+                .fill(if active { tk.control_track } else { Color::TRANSPARENT })
+                .on_press(move |st: &mut State| {
+                    if st.list_sort == sort {
+                        st.list_sort_desc = !st.list_sort_desc;
+                    } else {
+                        st.list_sort = sort;
+                    }
+                }),
+        );
+    }
+    let mut cards = col().key("list-cards").w_full().gap(2.0).padding(6.0);
+    let in_trash_scope = s.list_dir.as_deref() == Some(".trash");
+    let paths = s.list_paths();
+    if paths.is_empty() {
+        cards = cards.child(text(t.list_empty).key("list-empty")
+            .font(type_::BODY).color(tk.text_secondary).padding(8.0));
+    }
+    for (i, p) in paths.iter().enumerate() {
+        let note = s.notes.iter().find(|n| n.path == *p);
+        let title = match note {
+            Some(n) => note_title(&n.path, &n.text.text),
+            None => p.clone(),
+        };
+        let summary = note.map(|n| note_summary(&n.text.text)).unwrap_or_default();
+        let time = s.mtime_of(p);
+        let time_str = if time > 0 { fmt_clock(time) } else { String::from("-") };
+        let selected = s.selected.as_deref() == Some(p.as_str());
+        let open_path = p.clone();
+        let ctx_path = p.clone();
+        let mut card = col().key(format!("card-{i}-{p}")).w_full().gap(3.0)
+            .px(10.0).py(8.0).radius(radius::SM)
+            .hover(tk.muted)
+            .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
+            .on_press(move |st: &mut State| {
+                st.select_note(&open_path);
+                st.outline_sel = None;
+            })
+            .child(
+                row().key(format!("card-head-{i}-{p}")).w_full().gap(6.0).center_y()
+                    .child(text(title).key(format!("card-title-{i}-{p}"))
+                        .font(TextStyle::new(13.0, 600.0)).color(tk.text)
+                        .min_w(0.0).grow(1.0))
+                    .child(text(time_str).key(format!("card-time-{i}-{p}"))
+                        .font(type_::SECTION).color(tk.text_secondary)),
+            );
+        if !summary.is_empty() {
+            card = card.child(text(summary).key(format!("card-summary-{i}-{p}"))
+                .font(type_::SECTION).color(tk.text_secondary).min_w(0.0));
+        }
+        if in_trash_scope {
+            // Trash cards carry an inline Restore affordance next to the
+            // context menu (per-item permanent delete is not offered —
+            // DiskBackend only exposes the whole-trash purge).
+            let restore_path = p.clone();
+            card = card.child(text(t.restore).key(format!("card-restore-{i}-{p}"))
+                .font(type_::LABEL).color(tk.accent)
+                .on_press(move |st: &mut State| st.ctx_restore_note(restore_path.clone())));
+        }
+        card = card.on_secondary_press(move |st: &mut State, _pp: PointerPress, _tx: &mut Tx| {
+            st.ctx = Some(if in_trash_scope {
+                Ctx::TrashItem(ctx_path.clone())
+            } else {
+                Ctx::Card(ctx_path.clone())
+            });
+        });
+        cards = cards.child(card);
+    }
+    col().key("note-list-pane").w_full().h_full().fill(tk.card)
+        .border_sides([0.0, 1.0, 0.0, 0.0], tk.border)
+        .child(header)
+        .child(el().key("list-scroll").w_full().grow(1.0).min_h(0.0)
+            .child(cards.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
+}
+
+/// Right-edge outline rail for the open note: H1-H3 headings in document
+/// order, click highlights the row. Rune's app-facing API has no scroll-to
+/// (scroll_to exists only on the embed/headless host), so a click cannot
+/// scroll the editor/preview — the highlighted row marks the position
+/// instead (reported limitation). The rail collapses to a thin strip.
+fn outline_rail(s: &State, tk: TokenTable) -> El {
+    let toggle = move |st: &mut State| {
+        st.outline_open = !st.outline_open;
+        st.outline_sel = None;
+    };
+    if !s.outline_open {
+        return el().key("outline-closed").w(28.0).h_full()
+            .fill(tk.card).border_sides([1.0, 0.0, 0.0, 0.0], tk.border)
+            .justify_center()
+            .child(text("☰").key("outline-open-btn").font(type_::LABEL)
+                .color(tk.text_secondary).px(4.0)
+                .on_press(toggle));
+    }
+    let doc: Document = noter_markdown::parse_document_tree(&s.selected_edit().text);
+    let headings = headings_of(&doc.blocks);
+    let mut rows = col().key("outline-rows").w_full().gap(2.0).padding(6.0);
+    if headings.is_empty() {
+        rows = rows.child(text(s.t().empty_document).key("outline-empty")
+            .font(type_::SECTION).color(tk.text_secondary));
+    }
+    for (i, (lvl, txt)) in headings.iter().enumerate() {
+        let selected = s.outline_sel == Some(i);
+        let mut r = row().key(format!("outline-{i}")).w_full()
+            .pl(4.0 + (*lvl as f32 - 1.0) * 12.0).pr(4.0).py(3.0)
+            .radius(radius::SM).hover(tk.muted)
+            .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
+            .on_press(move |st: &mut State| st.outline_sel = Some(i))
+            .child(text(txt.clone()).key(format!("outline-txt-{i}"))
+                .font(TextStyle::new(12.0, if selected { 600.0 } else { 400.0 }))
+                .color(if selected { tk.text } else { tk.text_secondary })
+                .min_w(0.0));
+        r = r.child(el().key(format!("outline-sp-{i}")).grow(1.0))
+            .child(text(format!("H{lvl}")).key(format!("outline-lvl-{i}"))
+                .font(type_::SECTION).color(tk.text_secondary));
+        rows = rows.child(r);
+    }
+    col().key("outline-pane").w(190.0).h_full().fill(tk.card)
+        .border_sides([1.0, 0.0, 0.0, 0.0], tk.border)
+        .child(
+            row().key("outline-head").w_full().px(12.0).py(8.0).gap(6.0).center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+                .child(text(s.t().outline).key("outline-title")
+                    .font(TextStyle::new(12.0, 600.0)).color(tk.text_secondary))
+                .child(el().key("outline-head-sp").grow(1.0))
+                .child(text("»").key("outline-close-btn").font(type_::LABEL)
+                    .color(tk.text_secondary).px(4.0)
+                    .on_press(toggle)),
+        )
+        .child(el().key("outline-scroll").w_full().grow(1.0).min_h(0.0)
+            .child(rows.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
+}
+
+/// Right-click menu for tree rows, note cards and trash items, rendered as a
+/// modal card under the top bar. Rune has no anchored/popover placement (no
+/// absolute positioning against the triggering element), so the menu appears
+/// centered under the top bar rather than at the cursor (reported
+/// limitation). A click outside dismisses it.
+fn ctx_item(
+    label: String,
+    key: &'static str,
+    tk: TokenTable,
+    act: impl Fn(&mut State) + 'static,
+) -> El {
+    text(label).key(key).w_full().px(8.0).py(5.0)
+        .radius(radius::SM).font(type_::BODY).color(tk.text)
+        .hover(tk.control_track)
+        .on_press(move |st: &mut State| {
+            st.ctx = None;
+            act(st);
+        })
+}
+
+fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
+    let t = s.t();
+    let target = s.ctx.clone()?;
+    let mut menu = col().key("ctx-menu").w(190.0).padding(6.0).gap(2.0)
+        .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+        .modal(false, |st: &mut State| st.ctx = None);
+    match &target {
+        Ctx::Dir(d) => {
+            menu = menu
+                .child(text(format!("{d}/")).key("ctx-target").font(type_::SECTION)
+                    .color(tk.text_secondary).px(8.0).py(3.0))
+                .child(ctx_item(String::from(t.ctx_new_note_here), "ctx-new", tk, {
+                    let d = d.clone();
+                    move |st: &mut State| st.create_note_in(Some(d.clone()))
+                }))
+                .child(ctx_item(String::from(t.ctx_rename), "ctx-rename", tk, {
+                    let d = d.clone();
+                    move |st: &mut State| st.begin_rename_dir(d.clone())
+                }))
+                .child(ctx_item(String::from(t.ctx_delete), "ctx-delete", tk, {
+                    let d = d.clone();
+                    move |st: &mut State| st.delete_dir(&d)
+                }));
+        }
+        Ctx::File(p) | Ctx::Card(p) => {
+            menu = menu
+                .child(ctx_item(String::from(t.ctx_open), "ctx-open", tk, {
+                    let p = p.clone();
+                    move |st: &mut State| {
+                        st.select_note(&p);
+                        st.outline_sel = None;
+                    }
+                }))
+                .child(ctx_item(String::from(t.ctx_rename), "ctx-rename", tk, {
+                    let p = p.clone();
+                    move |st: &mut State| st.begin_rename(p.clone())
+                }))
+                .child(ctx_item(String::from(t.ctx_delete), "ctx-delete", tk, {
+                    let p = p.clone();
+                    move |st: &mut State| st.ctx_delete_note(p.clone())
+                }));
+        }
+        Ctx::TrashItem(p) => {
+            menu = menu
+                .child(text(p.clone()).key("ctx-target").font(type_::SECTION)
+                    .color(tk.text_secondary).px(8.0).py(3.0))
+                .child(ctx_item(String::from(t.restore), "ctx-restore", tk, {
+                    let p = p.clone();
+                    move |st: &mut State| st.ctx_restore_note(p.clone())
+                }));
+        }
+    }
+    Some(
+        row().key("ctx-overlay").w_full().justify_center()
+            .child(el().key("ctx-card-host").w(190.0).child(menu)),
+    )
+}
+
+/// Rename overlay: a small modal card with the pre-filled name field. Enter
+/// confirms and Esc cancels — both routed through `handle_shortcut`'s
+/// capture-phase branch; a click outside just cancels.
+fn rename_overlay(s: &State, tk: TokenTable) -> Option<El> {
+    let r = s.rename.as_ref()?;
+    let t = s.t();
+    let target = if r.is_dir {
+        format!("{}/", r.old)
+    } else {
+        r.old.clone()
+    };
+    Some(
+        row().key("rename-overlay").w_full().justify_center()
+            .child(
+                el().key("rename-card").w_full().max_w(420.0).padding(16.0).gap(8.0)
+                    .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+                    .modal(false, |st: &mut State| st.rename = None)
+                    .child(text(t.rename_title).key("rename-title")
+                        .font(type_::SECTION).color(tk.text_secondary))
+                    .child(text_input(&r.edit, type_::BODY)
+                        .key("rename-input").autofocus()
+                        .w_full().h(32.0).px(10.0).radius(radius::SM)
+                        .fill(tk.control_track).color(tk.text)
+                        .on_edit(|st: &mut State| match st.rename.as_mut() {
+                            Some(r) => &mut r.edit,
+                            None => &mut st.scratch,
+                        }))
+                    .child(text(t.rename_hint).key("rename-hint")
+                        .font(type_::SECTION).color(tk.text_secondary))
+                    .child(text(target).key("rename-target")
+                        .font(type_::SECTION).color(tk.text_secondary)),
+            ),
+    )
 }
 
 /// Small FNV-1a hash of a string, used to fold the theme-pack name into the
@@ -3611,5 +4383,89 @@ mod shortcut_tests {
         let b = random_session_id();
         assert_ne!(a, b);
         assert!(a.starts_with("sess-"));
+    }
+}
+
+#[cfg(test)]
+mod list_helpers_tests {
+    use super::*;
+
+    /// parent_dir splits the last path segment; top-level files have none.
+    #[test]
+    fn parent_dir_splits_the_last_segment() {
+        assert_eq!(parent_dir("Work Notes/a.md").as_deref(), Some("Work Notes"));
+        assert_eq!(parent_dir("a/b/c.md").as_deref(), Some("a/b"));
+        assert_eq!(parent_dir("top.md"), None);
+    }
+
+    /// note_title prefers the first H1 and falls back to the file stem.
+    #[test]
+    fn note_title_uses_the_first_heading_else_the_stem() {
+        assert_eq!(note_title("d/x.md", "# Plan\n\ntext"), "Plan");
+        assert_eq!(note_title("d/x.md", "no heading here"), "x");
+        assert_eq!(note_title("solo.md", ""), "solo");
+    }
+
+    /// note_summary returns the first non-empty paragraph, flattened.
+    #[test]
+    fn note_summary_takes_the_first_paragraph() {
+        assert_eq!(
+            note_summary("# H\n\nfirst para\n\nsecond"),
+            "first para"
+        );
+        assert_eq!(note_summary("# only heading"), "");
+    }
+
+    /// headings_of collects H1-H3 (skipping deeper levels) in order,
+    /// recursing into quotes and lists.
+    #[test]
+    fn headings_of_collects_h1_to_h3_in_order() {
+        let doc = noter_markdown::parse_document_tree(
+            "# One\n\ntext\n\n## Two\n\n> ### Quoted\n\n#### Too deep\n",
+        );
+        assert_eq!(
+            headings_of(&doc.blocks),
+            vec![
+                (1u8, String::from("One")),
+                (2, String::from("Two")),
+                (3, String::from("Quoted")),
+            ],
+            "actual: {:?}",
+            headings_of(&doc.blocks)
+        );
+    }
+
+    /// list_paths scopes by directory and sorts by the active key.
+    #[test]
+    fn list_paths_scopes_and_sorts() {
+        let note = |p: &str| NoteDoc { path: String::from(p), text: TextEdit::new("# T\n") };
+        let mut s = State {
+            notes: vec![note("b/second.md"), note("a/first.md"), note("top.md")],
+            list_dir: Some(String::from("a")),
+            list_sort: ListSort::Title,
+            list_sort_desc: false,
+            mtimes: vec![
+                (String::from("b/second.md"), 10),
+                (String::from("a/first.md"), 99),
+                (String::from("top.md"), 5),
+            ],
+            ..State::init()
+        };
+        assert_eq!(s.list_paths(), vec!["a/first.md"]);
+        s.list_dir = None;
+        assert_eq!(
+            s.list_paths(),
+            vec!["b/second.md", "a/first.md", "top.md"],
+            "title sort ascending: all titles equal (T) -> stable order"
+        );
+        s.list_sort = ListSort::Updated;
+        s.list_sort_desc = true;
+        assert_eq!(
+            s.list_paths(),
+            vec!["a/first.md", "b/second.md", "top.md"],
+            "mtime sort descending"
+        );
+        s.list_sort_desc = false;
+        assert_eq!(s.list_paths().first().map(String::as_str), Some("top.md"));
     }
 }

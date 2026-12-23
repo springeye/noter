@@ -200,6 +200,23 @@ pub struct Tr {
     pub lock_b: &'static str,
     pub lock_c: &'static str,
     pub plugin_cmd_done_prefix: &'static str,
+    // -- note list column (EdgeEver-style three panes) ------------------------
+    pub list_all_notes: &'static str,
+    pub list_empty: &'static str,
+    pub sort_title: &'static str,
+    pub sort_updated: &'static str,
+    // -- context menus (right-click) ------------------------------------------
+    pub ctx_open: &'static str,
+    pub ctx_rename: &'static str,
+    pub ctx_delete: &'static str,
+    pub ctx_new_note_here: &'static str,
+    // -- rename overlay ---------------------------------------------------------
+    pub rename_title: &'static str,
+    pub rename_hint: &'static str,
+    // -- outline rail -------------------------------------------------------------
+    pub outline: &'static str,
+    // -- shortcuts ------------------------------------------------------------------
+    pub key_new_note: &'static str,
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -406,6 +423,18 @@ pub const EN: Tr = Tr {
     lock_b: " is locked by ",
     lock_c: "; you can edit locally, but the server will reject your pushes until the lock is released.",
     plugin_cmd_done_prefix: "plugin command executed: ",
+    list_all_notes: "All Notes",
+    list_empty: "No notes here yet",
+    sort_title: "Title",
+    sort_updated: "Updated",
+    ctx_open: "Open",
+    ctx_rename: "Rename",
+    ctx_delete: "Move to Trash",
+    ctx_new_note_here: "New note here",
+    rename_title: "Rename",
+    rename_hint: "Enter to confirm, Esc to cancel",
+    outline: "Outline",
+    key_new_note: "New note",
 };
 
 /// Chinese table (运行时 UI 语言数据).
@@ -559,6 +588,18 @@ pub const ZH: Tr = Tr {
     lock_b: " 正被 ",
     lock_c: " 锁定；你可以继续本地编辑，但在锁释放前服务器会拒绝你的推送。",
     plugin_cmd_done_prefix: "插件命令已执行：",
+    list_all_notes: "全部笔记",
+    list_empty: "这里还没有笔记",
+    sort_title: "标题",
+    sort_updated: "更新时间",
+    ctx_open: "打开",
+    ctx_rename: "重命名",
+    ctx_delete: "移入回收站",
+    ctx_new_note_here: "在此新建笔记",
+    rename_title: "重命名",
+    rename_hint: "回车确认，Esc 取消",
+    outline: "大纲",
+    key_new_note: "新建笔记",
 };
 
 /// Map `Settings.lang` (0 = zh, 1 = en) to its copy table. Any other value
