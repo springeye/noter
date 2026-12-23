@@ -4093,18 +4093,24 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
         .child(row().key("brand").gap(8.0).center_y()
             .child(book_mark)
             .child(text("noter").font(TextStyle::new(16.0, 700.0)).color(tk.text)))
-        .child(row().key("mode-group").gap(0.0)
+        // Workspace-exclusive controls: the mode segment and the
+        // Tasks/AI/Plugins entries only make sense over the workspace, so
+        // they unmount while the Settings page is the exclusive view
+        // (EdgeEver parity: its settings route shows no editor chrome).
+        // The sidebar toggle and brand stay (the tree column is kept), and
+        // the Settings pill doubles as the close/back control.
+        .children((!s.settings_open).then(|| row().key("mode-group").gap(0.0)
             .radius(radius::MD).border(1.0, tk.border)
-            .child(mode_button(Mode::Split, !s.todo_view && !s.settings_open && s.mode == Mode::Split))
-            .child(mode_button(Mode::Edit, !s.todo_view && !s.settings_open && s.mode == Mode::Edit))
-            .child(mode_button(Mode::Preview, !s.todo_view && !s.settings_open && s.mode == Mode::Preview)))
+            .child(mode_button(Mode::Split, !s.todo_view && s.mode == Mode::Split))
+            .child(mode_button(Mode::Edit, !s.todo_view && s.mode == Mode::Edit))
+            .child(mode_button(Mode::Preview, !s.todo_view && s.mode == Mode::Preview))))
         // (The sync status chip moved into the sidebar head per the
         // EdgeEver reference layout.)
         .child(el().key("spacer").grow(1.0))
-        .child(pill(t.tasks, "todos-entry", s.todo_view && !s.settings_open,
-            |st: &mut State| { st.todo_view = true; st.settings_open = false; }))
-        .child(ai_entry(s, tk))
-        .child(plugins_entry(s, tk))
+        .children((!s.settings_open).then(|| pill(t.tasks, "todos-entry", s.todo_view,
+            |st: &mut State| { st.todo_view = true; st.settings_open = false; })))
+        .children((!s.settings_open).then(|| ai_entry(s, tk)))
+        .children((!s.settings_open).then(|| plugins_entry(s, tk)))
         .child(pill(t.settings_btn, "settings-entry", s.settings_open,
             |st: &mut State| st.settings_open = !st.settings_open))
 }
