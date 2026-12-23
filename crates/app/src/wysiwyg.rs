@@ -26,7 +26,9 @@
 //! Not in this spike (Phase 2): in-place checkbox toggling. `text_input` exposes
 //! no per-range click handler (`El::on_link` needs `Link` spans, which the
 //! editable field does not take), so task lines are toggled with the Ctrl+L
-//! shortcut or through the Tasks view.
+//! shortcut or through the Tasks view. Task prefixes are styled away from the
+//! caret (dash concealed, `[ ]`/`[x]` reads as a checkbox); rune offers no
+//! strikethrough on editable-field spans, so done lines are muted instead.
 
 use rune::{Caret, Color, LineFill, Span};
 
@@ -223,14 +225,28 @@ fn decorate_line(
         return;
     }
 
-    // Task list item: `- [ ]` / `- [x]` prefix (bold; done items tinted).
-    // Markers stay visible so the checkbox remains editable in place.
+    // Task list item: `- [ ]` / `- [x]` prefix. Away from the caret the
+    // `- ` dash is concealed so the remaining `[ ]` / `[x]` reads as a
+    // checkbox glyph, tinted (open → accent, done → green); a done line's
+    // content is muted in place of a strikethrough (rune has no
+    // strikethrough decoration on `text_input` spans). On the caret's line
+    // the raw markers stay visible so the syntax remains editable.
     if lead + 5 <= len && matches!(t[0], b'-' | b'*' | b'+') && t[1] == b' '
         && t[2] == b'[' && matches!(t[3], b' ' | b'x' | b'X') && t[4] == b']'
     {
         let done = t[3] != b' ';
-        let color = if done { p.done } else { p.marker };
-        d.spans.push(Span::new(base + lead, base + lead + 5).bold().color(color));
+        let check_color = if done { p.done } else { p.heading };
+        if caret_line {
+            d.spans.push(Span::new(base + lead, base + lead + 5).bold().color(check_color));
+        } else {
+            // Conceal the `- ` dash (marker bytes only; offsets preserved).
+            d.conceal.push(base + lead..base + lead + 2);
+            d.spans.push(Span::new(base + lead + 2, base + lead + 5).bold().color(check_color));
+            if done {
+                // Done content muted (no strikethrough on editable fields).
+                d.spans.push(Span::new(base + lead + 5, base + len).color(p.marker));
+            }
+        }
         scan_inline(line, base, lead + 5, caret_line, p, d);
         return;
     }
@@ -403,7 +419,8 @@ See [docs](https://example.com) here.
         // Every conceal range must point at marker bytes only (never content).
         for r in &d.conceal {
             for c in DOC[r.start..r.end].bytes() {
-                assert!(matches!(c, b'#' | b'*' | b'`' | b'~' | b' '), "concealed content byte {c:?}");
+                assert!(matches!(c, b'#' | b'*' | b'`' | b'~' | b' ' | b'-' | b'+'),
+                    "concealed content byte {c:?}");
             }
         }
     }
@@ -458,7 +475,7 @@ See [docs](https://example.com) here.
         // Marker-only conceal invariant holds on generated content too.
         for r in &d.conceal {
             for c in text[r.start..r.end].bytes() {
-                assert!(matches!(c, b'#' | b'*' | b'`' | b'~' | b' '));
+                assert!(matches!(c, b'#' | b'*' | b'`' | b'~' | b' ' | b'-' | b'+'));
             }
         }
     }
@@ -480,6 +497,24 @@ See [docs](https://example.com) here.
         // Non-heading lines stay unsized (None = inherit editor font).
         let plain = deco("plain text\n", &[Caret::caret(0)]);
         assert!(plain.spans.iter().all(|sp| sp.size.is_none()));
+    }
+
+    /// Task lines: away from the caret the `- ` dash is concealed and the
+    /// `[ ]`/`[x]` checkbox gets the accent/done tint; a done line's content
+    /// is muted. The caret's line keeps the raw markers.
+    #[test]
+    fn task_prefix_conceals_the_dash_and_tints_the_checkbox() {
+        let text = "- [ ] open task\n- [x] done task\n";
+        let open_at = text.find("open").unwrap();
+        let done_at = text.find("done").unwrap();
+        // Caret on the second line: its markers stay raw, the first line's
+        // dash is concealed.
+        let d = deco(text, &[Caret::caret(done_at)]);
+        assert!(d.conceal.contains(&(0..2)), "dash of the first line concealed: {:?}", d.conceal);
+        assert!(d.conceal.iter().all(|r| r.end <= 15), "no conceal on the caret's line: {:?}", d.conceal);
+        // Caret on the first line: no conceal there either.
+        let caret_d = deco(text, &[Caret::caret(open_at)]);
+        assert!(caret_d.conceal.iter().all(|r| r.start >= 16), "{:?}", caret_d.conceal);
     }
 
     /// Incremental parsing: an unchanged (fingerprint, carets, theme) key is

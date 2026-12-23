@@ -569,14 +569,14 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
     let configured = ai_settings(s).is_ok();
     if !configured {
         body = body.child(text(t.ai_configure).key("ai-unconfigured")
-            .font(type_::LABEL).color(tk.danger).w_full());
+            .font(type_::LABEL).color(tk.danger).w_full().wrap());
     }
 
     // Conversation history (in-memory, newest at the bottom).
     let mut list = col().key("ai-history").w_full().gap(6.0);
     if s.ai.history.is_empty() && !s.ai.busy {
         list = list.child(text(t.ai_empty_hint).key("ai-empty")
-            .font(type_::BODY).color(tk.text_secondary).w_full());
+            .font(type_::BODY).color(tk.text_secondary).w_full().wrap());
     }
     for (i, msg) in s.ai.history.iter().enumerate() {
         let (who, color) = if msg.user {
@@ -589,7 +589,7 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
         card = card.child(text(who).key(format!("ai-msg-who-{i}"))
             .font(type_::LABEL).color(color));
         card = card.child(text(msg.content.clone()).key(format!("ai-msg-text-{i}"))
-            .font(type_::BODY).color(tk.text).w_full());
+            .font(type_::BODY).color(tk.text).w_full().wrap());
         // Result-handling buttons on the most recent assistant answer.
         if !msg.user && s.ai.last_result.as_deref() == Some(msg.content.as_str()) {
             let enabled = configured && !s.ai.busy;
@@ -616,13 +616,13 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
         } else {
             card = card.child(text(s.ai.streaming.clone())
                 .key("ai-streaming-text").font(type_::BODY).color(tk.text)
-                .w_full());
+                .w_full().wrap());
         }
         list = list.child(card);
     }
     if let Some(err) = &s.ai.error {
         list = list.child(text(err.clone()).key("ai-error").font(type_::LABEL)
-            .color(tk.danger).w_full());
+            .color(tk.danger).w_full().wrap());
     }
     body = body.child(el().key("ai-history-scroll").w_full().grow(1.0).min_h(0.0)
         .radius(radius::SM).fill(tk.control_track).padding(6.0)
@@ -642,15 +642,24 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
         actions_enabled, move |st: &mut State| run_action(st, translate)));
     body = body.child(actions);
 
-    // Options row: context toggle + translation target language.
-    body = body.child(row().key("ai-opts").w_full().gap(4.0).center_y()
-        .child(pill(if s.ai.include_note { t.include_on } else { t.include_off },
-            "ai-include", s.ai.include_note, tk, !s.ai.busy,
-            |st: &mut State| st.ai.include_note = !st.ai.include_note))
+    // Options: grouped label + controls rows (context toggle, translation
+    // target), then the slash-command hint on its own muted line.
+    body = body.child(row().key("ai-opt-include").w_full().gap(8.0).center_y()
+        .child(text(t.include_note_label).key("ai-opt-include-label")
+            .font(type_::LABEL).color(tk.text_secondary))
+        .child(pill(t.on, "ai-include-on", s.ai.include_note, tk, !s.ai.busy,
+            |st: &mut State| st.ai.include_note = true))
+        .child(pill(t.off, "ai-include-off", !s.ai.include_note, tk, !s.ai.busy,
+            |st: &mut State| st.ai.include_note = false)));
+    body = body.child(row().key("ai-opt-lang").w_full().gap(8.0).center_y()
+        .child(text(t.translate_target).key("ai-opt-lang-label")
+            .font(type_::LABEL).color(tk.text_secondary))
         .child(pill("EN", "ai-lang-en", s.ai.translate_lang == 0, tk, true,
             |st: &mut State| st.ai.translate_lang = 0))
         .child(pill("ZH", "ai-lang-zh", s.ai.translate_lang == 1, tk, true,
             |st: &mut State| st.ai.translate_lang = 1)));
+    body = body.child(text(t.ai_slash_hint).key("ai-slash-hint")
+        .font(type_::SECTION).color(tk.text_secondary).w_full());
 
     // Chat input + send (Enter submits; the button always works).
     let send = |s: &State| s.ai.busy || s.ai.input.text.trim().is_empty();

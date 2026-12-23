@@ -617,6 +617,10 @@ impl Plugins {
     }
 
     /// Panels of all enabled plugins docked in `slot`.
+    /// Enabled panels of one slot. The sidebar no longer renders panel
+    /// slots (they surfaced as foreign rows in the tree column); kept for
+    /// the plugin-API surface and tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn enabled_panels(&self, slot: PanelSlot) -> Vec<(String, PanelDef)> {
         let mut out = Vec::new();
         for e in &self.entries {

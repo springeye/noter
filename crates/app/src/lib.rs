@@ -152,29 +152,61 @@ fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // Layered Escape: close the topmost open surface first — rename overlay
+    // → Ctrl+K panel → context menu → plugins menu → connection panel → AI
+    // panel → Tasks view → Settings page. Everything below the closed layer
+    // stays open for the next press.
+    if ev.key == Key::Escape {
+        if s.rename.is_some() {
+            s.rename = None;
+            return true;
+        }
+        if s.search_open {
+            s.search_open = false;
+            return true;
+        }
+        if s.ctx.is_some() {
+            s.ctx = None;
+            return true;
+        }
+        #[cfg(desktop)]
+        {
+            if s.plugins_menu_open {
+                s.plugins_menu_open = false;
+                return true;
+            }
+            if s.sync_panel {
+                s.sync_panel = false;
+                return true;
+            }
+            if s.ai.open {
+                crate::ai::close_ai(s);
+                return true;
+            }
+        }
+        if s.settings_open {
+            s.settings_open = false;
+            return true;
+        }
+        if s.todo_view {
+            s.todo_view = false;
+            return true;
+        }
+        return false;
+    }
     // While the rename overlay is open, its modal takes typing (autofocus
-    // field); the capture phase routes only Enter (confirm) and Esc (cancel).
+    // field); the capture phase routes only Enter (confirm) — Esc is
+    // handled by the ladder above.
     if s.rename.is_some() {
-        match ev.key {
-            Key::Escape => {
-                s.rename = None;
-                return true;
-            }
-            Key::Enter => {
-                s.rename_confirm();
-                return true;
-            }
-            _ => {}
+        if ev.key == Key::Enter {
+            s.rename_confirm();
+            return true;
         }
     }
     // While the search panel is open, its modal takes typing (autofocus
     // field); the capture phase routes only the navigation keys here.
     if s.search_open {
         match ev.key {
-            Key::Escape => {
-                s.search_open = false;
-                return true;
-            }
             Key::Enter => {
                 s.open_search_selection();
                 return true;
@@ -671,6 +703,7 @@ fn spawn_writer(core: &Arc<Mutex<SaveCore>>) {
 /// Rendered state machine (see [`sync_chip`]):
 /// - `syncing`            → "Syncing…"
 /// - `error.is_some()`    → "Sync failed (click to retry)"
+/// - `sse_live`           → "SSE live" (click to sync now)
 /// - report present       → counts + completion time
 /// - logged in, no report → "email (click to sync)"
 /// - otherwise            → "Sync" (opens the connection panel)
@@ -681,6 +714,8 @@ struct SyncUi {
     email: Option<String>,
     /// A sync round is currently running (manual or SSE-triggered).
     syncing: bool,
+    /// The SSE watcher is connected (live remote-change sync active).
+    sse_live: bool,
     /// Last sync failure message; sticky until the next successful round.
     error: Option<String>,
     /// Report of the last successful round.
@@ -932,9 +967,19 @@ fn spawn_sse_watcher(h: &Arc<SyncHandles>) {
             continue;
         }
         let stream = match h.rt.block_on(client.sse()) {
-            Ok(s) => s,
+            Ok(s) => {
+                if let Ok(mut ui) = h.ui.lock() {
+                    ui.sse_live = true;
+                }
+                s
+            }
             // No token (logged out) / transport error: retry after the pause.
-            Err(_) => continue,
+            Err(_) => {
+                if let Ok(mut ui) = h.ui.lock() {
+                    ui.sse_live = false;
+                }
+                continue;
+            }
         };
         let mut changed = false;
         h.rt.block_on(async {
@@ -2668,7 +2713,7 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
                 2 => TextStyle::new(20.0, 600.0),
                 _ => TextStyle::new(16.0, 600.0),
             };
-            body.child(text(line).font(style).color(tk.text))
+            body.child(text(line).font(style).color(tk.text).wrap())
         }
         Block::Paragraph { inlines } => body.child(
             text(inline_text(inlines))
@@ -2676,7 +2721,8 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
                 // `TextStyle::line_px`), not a multiplier: 14 pt text at 1.5x
                 // needs 21 pt, not 1.5 pt (1.5 pt stacked every line).
                 .font(TextStyle::new(14.0, 400.0).lh(21.0))
-                .color(tk.text),
+                .color(tk.text)
+                .wrap(),
         ),
         Block::CodeBlock { language, code, .. } => {
             // Code blocks render in the monospace family so the tab-width
@@ -2695,7 +2741,8 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
             }
             col = col.child(text(code.clone()).font(TextStyle::new(13.0, 400.0).mono())
                 .mono_tab_columns(tab)
-                .color(tk.text));
+                .color(tk.text)
+                .wrap());
             body.child(col)
         }
         Block::List { ordered, start, items } => {
@@ -2718,7 +2765,8 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
                 let line = format!("{prefix}{}", inline_text(&list_item_text(item)));
                 let mut entry = text(line.clone())
                     // Absolute line height again: 14 pt * 1.5 = 21 pt.
-                    .font(TextStyle::new(14.0, 400.0).lh(21.0));
+                    .font(TextStyle::new(14.0, 400.0).lh(21.0))
+                    .wrap();
                 match done {
                     // Checked tasks: muted + strikethrough (mockup `.task.done`).
                     Some(true) => entry = entry.color(tk.text_secondary)
@@ -2760,7 +2808,8 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
                             .child(text(inline_text(&cell.inlines))
                                 .font(TextStyle::new(13.5,
                                     if row_data.header { 600.0 } else { 400.0 }))
-                                .color(tk.text)),
+                                .color(tk.text)
+                                .wrap()),
                     );
                 }
                 if ri != last {
@@ -2811,9 +2860,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .children(sync_panel_open(s)
             .then(|| el().key("sync-panel-host").w_full().pb(6.0).child(sync_panel(s, tk))))
         .children(plugins_overlay(s, tk).map(|o| el().key("plugins-host").w_full().pb(6.0).child(o)))
-        .children(s.search_open.then(|| {
-            el().key("search-host").w_full().pb(6.0).child(search_overlay(s, tk))
-        }))
+        .children(s.search_open.then(|| search_overlay(s, tk)))
         .children(remote_banners_overlay(s, tk).map(|o| el().key("banners-host").w_full().pb(6.0).child(o)))
         .children(lock_banner_overlay(s, tk).map(|o| el().key("lock-host").w_full().pb(6.0).child(o)))
         .children(if s.settings_open {
@@ -2924,7 +2971,7 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
             .fill(tk.muted).border(1.0, tk.border)
             .on_press(move |st: &mut State| st.sync_press(act))
             .child(el().key("sync-dot").w(8.0).h(8.0).radius(4.0).fill(dot))
-            .child(text(label).font(type_::LABEL).color(tk.text_secondary))
+            .child(text(label).font(type_::LABEL).color(tk.text_secondary).truncate())
     };
     let Some(ui) = s.sync_ui_snapshot() else {
         return chip(t.local_library.to_string(), tk.text_secondary, SyncPress::TogglePanel);
@@ -2933,6 +2980,10 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
         chip(String::from(t.syncing), tk.accent, SyncPress::TogglePanel)
     } else if ui.error.is_some() {
         chip(String::from(t.sync_failed_retry), tk.danger, SyncPress::Retry)
+    } else if ui.sse_live {
+        // Live remote-change sync connected (design's "SSE live" state);
+        // press for a manual round.
+        chip(String::from(t.sse_live), tk.sync_ok, SyncPress::SyncNow)
     } else if let (Some(rep), Some(at)) = (&ui.report, ui.at_unix) {
         let removed = rep.deleted_local + rep.deleted_remote;
         chip(
@@ -3073,7 +3124,7 @@ fn remote_banners_overlay(s: &State, tk: TokenTable) -> Option<El> {
             row().key(format!("remote-banner-{i}")).w_full().gap(8.0).center_y()
                 .padding(8.0).radius(radius::MD).fill(tk.card)
                 .child(text(msg).key(format!("remote-banner-msg-{i}"))
-                    .font(type_::LABEL).color(tk.text))
+                    .font(type_::LABEL).color(tk.text).wrap())
                 .child(el().key(format!("remote-banner-spacer-{i}")).grow(1.0))
                 .child(text(t.reload).key(format!("remote-banner-reload-{i}"))
                     .font(type_::LABEL).color(tk.accent).px(10.0).py(4.0)
@@ -3111,7 +3162,8 @@ fn lock_banner_overlay(s: &State, tk: TokenTable) -> Option<El> {
                 text(t.lock_banner(&blocked, &holder))
                 .key("lock-banner-msg")
                 .font(type_::LABEL)
-                .color(tk.danger),
+                .color(tk.danger)
+                .wrap(),
             ),
     )
 }
@@ -3123,7 +3175,7 @@ fn lock_banner_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
 
 /// Static muted note line under a settings section.
 fn settings_note(txt: &str, tk: TokenTable) -> El {
-    text(txt.to_string()).font(type_::LABEL).color(tk.text_secondary)
+    text(txt.to_string()).font(type_::LABEL).color(tk.text_secondary).wrap()
 }
 
 /// One labeled option-pill row; `pick` writes the chosen index into the
@@ -3160,7 +3212,7 @@ fn settings_info_row(key: &str, label: &str, value: String, tk: TokenTable) -> E
         .child(text(label.to_string()).key(format!("{key}-label"))
             .font(type_::LABEL).color(tk.text_secondary).w(120.0))
         .child(text(value).key(format!("{key}-value"))
-            .font(type_::BODY).color(tk.text))
+            .font(type_::BODY).color(tk.text).wrap())
 }
 
 /// One labeled text input row (same pattern as the connection panel).
@@ -3525,12 +3577,13 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
                 .child(text(row_text.clone()).key(format!("task-text-{path}-{line}"))
                     .font(type_::BODY)
                     .color(if task.checked { tk.text_secondary } else { tk.text })
+                    .wrap()
                     .strike(0, if task.checked { row_text.len() } else { 0 }, None));
             if !task.tags.is_empty() {
                 task_row = task_row.child(text(task.tags.iter()
                         .map(|tag| format!("#{tag}")).collect::<Vec<_>>().join(" "))
                     .key(format!("task-tags-{path}-{line}"))
-                    .font(type_::SECTION).color(tk.text_secondary));
+                    .font(type_::SECTION).color(tk.text_secondary).wrap());
             }
             // Source line number, right-aligned (mockup `.todo-src`).
             task_row = task_row.child(el().key(format!("task-spacer-{path}-{line}")).grow(1.0))
@@ -3652,6 +3705,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             }
         })
             .child(text(format!("{prefix}{}", item.label))
+                .truncate()
                 .font(if item.dir { TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }) }
                       else { TextStyle::new(13.0, if selected { 600.0 } else { 400.0 }) })
                 .color(if selected { tk.text } else { label_color }));
@@ -3706,44 +3760,10 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             );
         }
     }
-    // Plugin panel slot (desktop): enabled Sidebar panels at the bottom of
-    // the sidebar column, each with title, permission badges and the
-    // envelope round-trip log from event dispatches. (The plugin API's
-    // PanelDef declares id/title/slot only — panels carry no content body.)
-    #[cfg(desktop)]
-    {
-        let p = crate::plugins::lock_plugins(&s.plugins);
-        for (plugin, panel) in p.enabled_panels(noter_plugin_api::PanelSlot::Sidebar) {
-            let perms = p
-                .entries
-                .iter()
-                .find(|e| e.manifest.name == plugin)
-                .map(|e| e.permission_labels().iter()
-                    .map(|l| if l == "none" { String::from(t.perm_none) } else { l.clone() })
-                    .collect::<Vec<_>>()
-                    .join(", "))
-                .unwrap_or_default();
-            list = list.child(
-                col().key(format!("plugin-panel-{}", panel.id)).w_full().gap(4.0)
-                    .padding(8.0).radius(radius::SM).fill(tk.control_track)
-                    .child(text(panel.title.clone()).key(format!("plugin-panel-title-{}", panel.id))
-                        .font(type_::LABEL).color(tk.text))
-                    .child(text(format!("{plugin} · {perms}"))
-                        .key(format!("plugin-panel-perms-{}", panel.id))
-                        .font(type_::LABEL).color(tk.text_secondary)),
-            );
-        }
-        if !p.event_log.is_empty() {
-            let mut log = col().key("plugin-events").w_full().gap(2.0)
-                .child(text(t.plugin_events).key("plugin-events-title")
-                    .font(type_::LABEL).color(tk.text_secondary));
-            for (i, line) in p.event_log.iter().enumerate() {
-                log = log.child(text(line.clone()).key(format!("plugin-event-{i}"))
-                    .font(type_::LABEL).color(tk.text_secondary));
-            }
-            list = list.child(log);
-        }
-    }
+    // (Plugin panels deliberately do not render in the tree column: the
+    // demo plugin's "Outline" sidebar panel and its envelope log used to
+    // appear as foreign rows under the tree. Plugin info lives in the
+    // settings page's Plugins section instead.)
     col().key("sidebar").w_full().h_full().fill(tk.card)
         .border_sides([0.0, 1.0, 0.0, 0.0], tk.border)
         .child(search_box)
@@ -3820,13 +3840,13 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                 row().key(format!("card-head-{i}-{p}")).w_full().gap(6.0).center_y()
                     .child(text(title).key(format!("card-title-{i}-{p}"))
                         .font(TextStyle::new(13.0, 600.0)).color(tk.text)
-                        .min_w(0.0).grow(1.0))
+                        .truncate().min_w(0.0).grow(1.0))
                     .child(text(time_str).key(format!("card-time-{i}-{p}"))
                         .font(type_::SECTION).color(tk.text_secondary)),
             );
         if !summary.is_empty() {
             card = card.child(text(summary).key(format!("card-summary-{i}-{p}"))
-                .font(type_::SECTION).color(tk.text_secondary).min_w(0.0));
+                .font(type_::SECTION).color(tk.text_secondary).min_w(0.0).truncate());
         }
         if in_trash_scope {
             // Trash cards carry an inline Restore affordance next to the
@@ -3888,7 +3908,7 @@ fn outline_rail(s: &State, tk: TokenTable, allow_open: bool) -> El {
             .child(text(txt.clone()).key(format!("outline-txt-{i}"))
                 .font(TextStyle::new(12.0, if selected { 600.0 } else { 400.0 }))
                 .color(if selected { tk.text } else { tk.text_secondary })
-                .min_w(0.0));
+                .min_w(0.0).truncate());
         r = r.child(el().key(format!("outline-sp-{i}")).grow(1.0))
             .child(text(format!("H{lvl}")).key(format!("outline-lvl-{i}"))
                 .font(type_::SECTION).color(tk.text_secondary));
@@ -4067,7 +4087,7 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
                     .color(tk.text_secondary))
                 .child(el().key("editor-head-spacer").grow(1.0))
                 .child(text(title.clone()).key("editor-path")
-                    .font(type_::LABEL).color(tk.text_secondary)),
+                    .font(type_::LABEL).color(tk.text_secondary).truncate()),
         )
         .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0)
             .fill(tk.card)
@@ -4226,11 +4246,12 @@ fn plugins_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
     None
 }
 
-/// Ctrl+K path-search panel: a modal card with an autofocus query field and
-/// the matching library paths. Up/Down move the highlight, Enter opens the
-/// selected note, Esc closes (all routed through `handle_shortcut`'s
-/// capture-phase branch); clicking a row opens it too. The `El::modal` host
-/// traps focus so typing always lands in the query field.
+/// Ctrl+K path-search modal: a full-window dim backdrop with a centered
+/// dialog card (autofocus query field + matching library paths). Up/Down
+/// move the highlight, Enter opens the selected note, Esc and outside
+/// clicks close (Esc through `handle_shortcut`'s capture ladder, outside
+/// clicks through the card's `modal(true, ..)` light dismiss); clicking a
+/// row opens it too.
 fn search_overlay(s: &State, tk: TokenTable) -> El {
     let t = s.t();
     let matches = s.search_matches();
@@ -4244,6 +4265,7 @@ fn search_overlay(s: &State, tk: TokenTable) -> El {
         list = list.child(
             text(p.clone()).key(format!("search-item-{p}")).w_full().px(8.0).py(4.0)
                 .radius(radius::SM).hover(tk.control_track)
+                .truncate()
                 .fill(if i == sel { tk.control_track } else { Color::TRANSPARENT })
                 .on_press(move |st: &mut State| {
                     st.search_sel = i;
@@ -4251,21 +4273,24 @@ fn search_overlay(s: &State, tk: TokenTable) -> El {
                 }),
         );
     }
-    col().key("search-overlay").w_full()
-        .child(
-            el().key("search-card").w_full().max_h(420.0).padding(8.0).gap(8.0)
-                .radius(radius::MD).fill(tk.card)
-                .modal(false, |st: &mut State| st.search_open = false)
-                .child(text(t.search_title).key("search-title")
-                    .font(type_::SECTION).color(tk.text_secondary))
-                .child(text_input(&s.search_edit, type_::BODY)
-                    .key("search-input").autofocus()
-                    .w_full().h(30.0).px(8.0).radius(radius::SM)
-                    .fill(tk.control_track).color(tk.text)
-                    .on_edit(|st: &mut State| &mut st.search_edit))
-                .child(el().key("search-scroll").w_full().grow(1.0).min_h(0.0)
-                    .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))),
-        )
+    let card = col().key("search-card").role("dialog").label(t.search_title)
+        .w(520.0).max_w_full().h(420.0).padding(12.0).gap(8.0)
+        .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+        .shadow(4.0, 24.0, Color::BLACK.alpha(0.35))
+        .modal(true, |st: &mut State| st.search_open = false)
+        .child(text(t.search_title).key("search-title")
+            .font(type_::SECTION).color(tk.text_secondary))
+        .child(text_input(&s.search_edit, type_::BODY)
+            .key("search-input").autofocus()
+            .w_full().h(30.0).px(8.0).radius(radius::SM)
+            .fill(tk.control_track).color(tk.text)
+            .on_edit(|st: &mut State| &mut st.search_edit))
+        .child(el().key("search-scroll").w_full().grow(1.0).min_h(0.0)
+            .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)));
+    el().key("search-backdrop").absolute(0.0, 0.0).w_full().h_full()
+        .fill(Color::BLACK.alpha(0.35))
+        .center()
+        .child(card)
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
