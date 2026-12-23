@@ -12,3 +12,5 @@ target-sycncli/
 .env
 
 data/
+
+.verify-edgeever/
