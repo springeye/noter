@@ -3238,11 +3238,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // outline folds first, then the preview pane hides, then the note
             // list narrows — the tree column is always present.
             let (win_w, _) = cx.window_size();
-            let outline_open = win_w >= 1100.0 && s.outline_open;
-            let show_preview = win_w >= 940.0 && s.mode != Mode::Edit;
-            let list_w = if win_w >= 940.0 { 260.0 } else { 200.0 };
+            // EdgeEver column geometry: sidebar and list are both ~305 pt
+            // (1:1), the editor takes the rest (>=3x). The collapse
+            // thresholds shift accordingly so the panes keep readable
+            // minimums on small windows.
+            let outline_open = win_w >= 1200.0 && s.outline_open;
+            let show_preview = win_w >= 1040.0 && s.mode != Mode::Edit;
+            let list_w = if win_w >= 1040.0 { 305.0 } else { 240.0 };
             Some(row().key("workspace").w_full().grow(1.0).min_h(0.0)
-                .child(el().key("sidebar").w(220.0).h_full()
+                .child(el().key("sidebar").w(305.0).h_full()
                     .child(sidebar(s, tk)))
                 .child(el().key("note-list").w(list_w).h_full()
                     .child(notes_list_pane(s, tk)))
@@ -4013,7 +4017,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     let t = s.t();
     // Sync status row: the same dot + label chip the top bar used, driven by
     // the same SyncUi state machine (moved here per the EdgeEver layout).
-    let sync_row = row().key("sidebar-sync").w_full().px(16.0).py(10.0)
+    let sync_row = row().key("sidebar-sync").w_full().px(16.0).py(8.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
         .child(sync_area(s, tk));
     // Full-width accent "New note" primary with a caret zone; pressing it
@@ -4064,7 +4068,9 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             .color(tk.text_secondary));
     let head = col().key("sidebar-head").w_full().gap(0.0)
         .child(sync_row)
-        .child(col().key("sidebar-actions").w_full().padding(16.0).gap(10.0)
+        // EdgeEver: compact head — the search box sits right under the
+        // "New note" button (px 16, py 12, gap 8).
+        .child(col().key("sidebar-actions").w_full().px(16.0).py(12.0).gap(8.0)
             .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
             .child(new_btn)
             .child(search_box));
@@ -4273,11 +4279,12 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         None => String::from(t.list_all_notes),
     };
     let paths = s.list_paths();
-    // Header, per the EdgeEver reference: row 1 — column title + the search
-    // box (opens the Ctrl+K panel; rune text fields cannot filter live);
-    // row 2 — muted "N notes" count + the sort pills on the right.
+    // Header, per the EdgeEver reference: a large column title with the
+    // pill search box beside it, and a muted "N notes" count line under it
+    // with the sort pills on the right. (The pill radius is a literal —
+    // rune's `radius` tokens top out at LG 12 and have no full-pill value.)
     let search_box = row().key("list-search").h(28.0).px(10.0).gap(4.0).center_y()
-        .radius(radius::MD).fill(tk.muted).border(1.0, tk.border)
+        .radius(14.0).fill(tk.muted).border(1.0, tk.border)
         .hover_border(tk.text_secondary)
         .hover_motion(hover_in(), hover_out())
         .on_press(|st: &mut State| st.open_search())
@@ -4285,13 +4292,13 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
             .color(tk.text_secondary))
         .child(text(t.search_placeholder).font(TextStyle::new(12.0, 400.0))
             .color(tk.text_secondary));
-    let mut header = col().key("list-head").w_full().px(12.0).py(8.0).gap(6.0)
+    let mut header = col().key("list-head").w_full().px(12.0).py(10.0).gap(4.0)
         .fill(tk.card)
         .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
         .child(
             row().key("list-head-title").w_full().gap(6.0).center_y()
                 .child(text(scope_label).key("list-scope")
-                    .font(TextStyle::new(13.0, 600.0)).color(tk.text)
+                    .font(TextStyle::new(17.0, 700.0)).color(tk.text)
                     .truncate().min_w(0.0).grow(1.0))
                 .child(search_box),
         );
@@ -4322,7 +4329,9 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         );
     }
     header = header.child(second);
-    let mut cards = col().key("list-cards").w_full().gap(2.0).padding(6.0);
+    // EdgeEver cards run edge-to-edge: no inter-card gap, a thin column
+    // gutter only; the selected card is a full-width bar highlight.
+    let mut cards = col().key("list-cards").w_full().gap(0.0).padding(4.0);
     let in_trash_scope = s.list_dir.as_deref() == Some(".trash");
     if paths.is_empty() {
         cards = cards.child(text(t.list_empty).key("list-empty")
@@ -4341,8 +4350,8 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         let selected = s.selected.as_deref() == Some(p.as_str());
         let open_path = p.clone();
         let ctx_path = p.clone();
-        let mut card = col().key(format!("card-{i}-{p}")).w_full().gap(3.0)
-            .px(10.0).py(8.0).radius(radius::SM)
+        let mut card = col().key(format!("card-{i}-{p}")).w_full().gap(2.0)
+            .px(10.0).py(7.0).radius(radius::SM)
             .hover(row_hover(tk))
             .hover_motion(hover_in(), hover_out())
             .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
@@ -4839,6 +4848,11 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
                             .font(type_::LABEL).color(tk.text_secondary)),
                 ),
         )
+        .child(el().key("toolbar-reserve").w_full().h(44.0)
+            // EdgeEver rhythm: a 44 pt toolbar band sits between the title
+            // head and the body; the buttons themselves land here later —
+            // only the spacing structure is reserved now.
+            .fill(tk.card))
         .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0)
             .fill(tk.card)
             .child({
@@ -4853,10 +4867,13 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
                 // Absolute line height (TextStyle::lh is points, not a
                 // multiplier): 13.5 pt * 1.7 ≈ 23 pt. Passing 1.7 directly
                 // stacked every editor line into one blob.
+                // EdgeEver reading rhythm: wider side gutters than the
+                // panes' 16 pt chrome padding, balanced left/right.
                 let input = text_input(edit, TextStyle::new(13.5, 400.0).mono().lh(23.0))
                     .key("editor-input")
                     .mono_tab_columns(tab)
-                    .w_full().h_full().padding(16.0)
+                    .w_full().h_full()
+                    .pt(12.0).pb(16.0).pl(24.0).pr(24.0)
                     .color(tk.text)
                     .on_edit(|st: &mut State| {
                         // Snapshot now too: this runs before the runtime applies
