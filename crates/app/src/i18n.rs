@@ -234,6 +234,10 @@ pub struct Tr {
     pub ctx_delete: &'static str,
     pub ctx_new_note_here: &'static str,
     pub ctx_new_subdir: &'static str,
+    /// Copies the notebook's path (the noter analog of EdgeEver's Copy ID).
+    pub ctx_copy_id: &'static str,
+    /// The tree row's hover-revealed "more actions" (⋯) button tooltip.
+    pub tree_row_more: &'static str,
     pub new_dir_title: &'static str,
     pub dir_empty: &'static str,
     // -- rename overlay ---------------------------------------------------------
@@ -492,6 +496,8 @@ pub const EN: Tr = Tr {
     ctx_delete: "Move to Trash",
     ctx_new_note_here: "New note here",
     ctx_new_subdir: "New sub-notebook",
+    ctx_copy_id: "Copy path",
+    tree_row_more: "More actions",
     new_dir_title: "New notebook",
     dir_empty: "empty",
     rename_title: "Rename",
@@ -682,6 +688,8 @@ pub const ZH: Tr = Tr {
     ctx_delete: "移入回收站",
     ctx_new_note_here: "在此新建笔记",
     ctx_new_subdir: "新建子笔记本",
+    ctx_copy_id: "复制路径",
+    tree_row_more: "更多操作",
     new_dir_title: "新建笔记本",
     dir_empty: "空",
     rename_title: "重命名",

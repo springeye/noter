@@ -489,6 +489,27 @@ enum Ctx {
     TrashItem(String),
 }
 
+/// In-app tree drag payload: the directory being dragged (EdgeEver
+/// notebook-move analog; a drop rewrites the note-path prefix).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeDrag {
+    path: String,
+}
+
+/// The context-menu target of a tree row id (shared by the right press,
+/// the hover ⋯ button and the drag/drop predicates; free function so the
+/// state-borrowing tree builder closures can call it).
+fn tree_ctx_target(s: &State, id: &str) -> (Ctx, String) {
+    let target = if id == ALL_KEY {
+        Ctx::Root
+    } else if s.pending_dirs.iter().any(|d| d == id) {
+        Ctx::GhostDir(id.to_string())
+    } else {
+        Ctx::Dir(id.to_string())
+    };
+    (target, id.to_string())
+}
+
 /// The rename overlay: the path being renamed plus its input field. `is_dir`
 /// targets a directory prefix rename (tree folder rows).
 struct RenameData {
@@ -650,6 +671,9 @@ struct State {
     mkdir: Option<(String, TextEdit)>,
     /// Right-press "delete directory" two-step confirm armed?
     dir_del_arm: bool,
+    /// Tree row id currently hovered by an in-app directory drag (drives
+    /// the drop-target ring; cleared on leave/drop).
+    drag_over: Option<String>,
     /// Resolved dark-appearance flag, refreshed each frame from the same
     /// theme resolution the view uses. Drives native pop-up menu styling
     /// (menu requests can fire from event handlers where no `tk` is at hand).
@@ -1771,6 +1795,7 @@ fn init_desktop() -> Option<State> {
         pending_dirs: settings.pending_dirs.clone(),
         mkdir: None,
         dir_del_arm: false,
+        drag_over: None,
         dark: std::cell::Cell::new(false),
         filter: TaskFilter::All,
         trash_open: false,
@@ -1860,6 +1885,7 @@ impl State {
             pending_dirs: Vec::new(),
             mkdir: None,
             dir_del_arm: false,
+            drag_over: None,
             dark: std::cell::Cell::new(false),
             filter: TaskFilter::All,
             trash_open: false,
@@ -2575,10 +2601,13 @@ impl State {
                     ok = w && d;
                 }
             }
-            if !ok {
+            if !ok && self.save.is_some() {
+                // A real backend refused the write; keep the cache honest.
                 eprintln!("noter: rename {old} -> {new} failed");
                 return;
             }
+            // No backend (in-memory state, tests): the rename is purely
+            // in-memory below, same as the wasm path.
         }
         self.finish_rename(old, new);
     }
@@ -2670,6 +2699,78 @@ impl State {
         if !moved.is_empty() {
             for (old_p, new_p) in moved {
                 if let Some(d) = self.pending_dirs.iter_mut().find(|d| **d == old_p) {
+                    *d = new_p;
+                }
+            }
+            self.pending_dirs.sort();
+            self.settings.pending_dirs = self.pending_dirs.clone();
+            #[cfg(desktop)]
+            save_settings(&self.settings);
+        }
+    }
+
+    /// Move a directory (with all notes and ghost children under its
+    /// prefix) into `dst` — the tree drag & drop (EdgeEver notebook move).
+    /// `dst` is "" for the "All notes" root (moves to the top level).
+    /// No-op when the target name is already taken.
+    fn move_dir_into(&mut self, src: &str, dst: &str) {
+        if src.is_empty() || src == dst {
+            return;
+        }
+        // Never move a directory into its own descendant (a cycle).
+        if dst == src || dst.starts_with(&format!("{src}/")) {
+            return;
+        }
+        let leaf = src.rsplit_once('/').map(|(_, l)| l).unwrap_or(src);
+        let new_dir = if dst.is_empty() {
+            String::from(leaf)
+        } else {
+            format!("{dst}/{leaf}")
+        };
+        if new_dir == src {
+            return;
+        }
+        let prefix = format!("{src}/");
+        let has_real = self.notes.iter().any(|n| n.path.starts_with(&prefix));
+        let has_ghost = self.pending_dirs.iter().any(|d| d.starts_with(&prefix) || d.as_str() == src);
+        if !has_real && !has_ghost {
+            return;
+        }
+        let new_prefix = format!("{new_dir}/");
+        // Refuse when any target path is already taken.
+        let under: Vec<String> = self
+            .notes
+            .iter()
+            .map(|n| n.path.clone())
+            .filter(|p| p.starts_with(&prefix))
+            .collect();
+        let targets: Vec<String> = under
+            .iter()
+            .map(|p| format!("{new_prefix}{}", &p[prefix.len()..]))
+            .collect();
+        if targets
+            .iter()
+            .any(|t| self.notes.iter().any(|n| &n.path == t))
+        {
+            return;
+        }
+        for (old, new) in under.iter().zip(targets.iter()) {
+            self.apply_rename(old, new);
+        }
+        // Move ghost children along (a ghost for `src` itself becomes the
+        // ghost of the moved location).
+        let moved: Vec<(String, String)> = self
+            .pending_dirs
+            .iter()
+            .filter(|d| **d == src || d.starts_with(&prefix))
+            .map(|d| {
+                let rest = if d.as_str() == src { String::new() } else { String::from(&d[prefix.len()..]) };
+                (d.clone(), format!("{new_prefix}{rest}"))
+            })
+            .collect();
+        if !moved.is_empty() {
+            for (old_p, new_p) in moved {
+                if let Some(d) = self.pending_dirs.iter_mut().find(|d| d.as_str() == old_p.as_str()) {
                     *d = new_p;
                 }
             }
@@ -2783,18 +2884,13 @@ impl State {
     /// notebook; directory rows carry the full menu. Desktop opens the
     /// native pop-up menu anchored at the cursor; wasm keeps the centered
     /// modal fallback.
+
     fn tree_row_menu(&mut self, id: &str, p: PointerPress, tx: &mut Tx) {
         if id == ".trash" {
             return;
         }
         self.dir_del_arm = false;
-        let target = if id == ALL_KEY {
-            Ctx::Root
-        } else if self.pending_dirs.iter().any(|d| d == id) {
-            Ctx::GhostDir(id.to_string())
-        } else {
-            Ctx::Dir(id.to_string())
-        };
+        let (target, _) = tree_ctx_target(self, id);
         #[cfg(desktop)]
         {
             let menu = ctx_popup_menu(self, &target);
@@ -4730,29 +4826,44 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                         &rune_kit::glyphs::FOLDER_OPEN
                     } else {
                         &rune_kit::glyphs::FOLDER
-                    })
-                    .badge(format!("{count}", count = d.count));
+                    });
                 if d.ghost {
                     item = item.label_color(tk.text_secondary);
                 }
             }
         }
+        if d.count > 0 && !d.ghost {
+            // Spec 3: the note count sits at the row's end as muted small
+            // numerals; on a selected row it darkens to the base text colour.
+            // Drawn as trailing content (not the kit badge) so the selected
+            // colour change is possible: the kit badge colour is fixed.
+            item = item.trailing(
+                text(format!("{count}", count = d.count))
+                    .key("count")
+                    .font(type_::LABEL)
+                    .color(if r.selected { tk.text } else { tk.text_secondary })
+                    .a11y_hidden(),
+            );
+        }
         item
     })
     // State-dependent row suffixes (the `row` closure cannot read state):
-    // the ghost "empty" hint and the trash two-step "Empty trash" action.
-    .row_el(move |st: &State, d: &TreeData, _r: &rune_kit::TreeRow, row: El| {
-        let t = st.t();
+    // the ghost "empty" hint and the trash two-step "Empty trash" action,
+    // plus the hover-revealed row menu button and drop-target decorations.
+    .row_el(move |st: &State, d: &TreeData, r: &rune_kit::TreeRow, row: El| {
+        let mut row = row;
         if d.ghost {
-            row.child(text(t.dir_empty).key("ghost-empty")
-                .font(type_::LABEL).color(tk.text_secondary).ml(6.0))
-        } else if d.trash {
+            row = row.child(text(st.t().dir_empty).key("ghost-empty")
+                .font(type_::LABEL).color(tk.text_secondary).ml(6.0));
+            return row;
+        }
+        if d.trash {
             #[cfg(desktop)]
             if st.trash_open {
                 let (label, color) = if st.trash_confirm_empty {
-                    (t.confirm_q, tk.danger)
+                    (st.t().confirm_q, tk.danger)
                 } else {
-                    (t.empty_trash_btn, tk.text_secondary)
+                    (st.t().empty_trash_btn, tk.text_secondary)
                 };
                 return row.child(text(label).key("trash-empty").font(type_::LABEL)
                     .color(color).px(6.0)
@@ -4762,10 +4873,91 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             {
                 let _ = t;
             }
-            row
-        } else {
-            row
+            return row;
         }
+        // Drop-target decoration (spec 3: ring + wash while a drag hovers
+        // the row; noter keeps name sorting, so the before/after indicator
+        // line has no semantics — "move into" is the only drop mode).
+        if st.drag_over.as_deref() == Some(r.id) {
+            row = row.border(2.0, tk.live).fill(tk.hover);
+        }
+        // The row itself is the drop target: accept only directory drags that
+        // are not the row's own subtree, highlight while hovered, and rewrite
+        // the dragged prefix under this directory on drop.
+        let row_id = String::from(r.id);
+        row = row
+            .accepts_payload({
+                let row_id = row_id.clone();
+                move |st: &State, payload: &rune::DragPayload| {
+                    let Some(drag) = payload.downcast_ref::<TreeDrag>() else { return false };
+                    let target = tree_ctx_target(st, &row_id).0;
+                    match target {
+                        Ctx::Dir(d) => d != drag.path
+                            && !drag.path.starts_with(&format!("{}/", d)),
+                        Ctx::Root => drag.path.contains('/'),
+                        _ => false,
+                    }
+                }
+            })
+            .on_payload_hover({
+                let row_id = row_id.clone();
+                move |st: &mut State, hover: &rune::PayloadHover, _| {
+                    if hover.entered() {
+                        st.drag_over = Some(row_id.clone());
+                    } else if hover.left() {
+                        st.drag_over = None;
+                    }
+                }
+            })
+            .on_payload_drop(move |st: &mut State, payload: &rune::DragPayload, _, _| {
+                st.drag_over = None;
+                if let Some(drag) = payload.downcast_ref::<TreeDrag>() {
+                    let target = tree_ctx_target(st, &row_id).0;
+                    let dst = match &target {
+                        Ctx::Root => String::new(),
+                        Ctx::Dir(d) => d.clone(),
+                        _ => return,
+                    };
+                    st.move_dir_into(&drag.path, &dst);
+                }
+            });
+        // Hover-revealed ⋯ button (spec 3, EdgeEver `hidden group-hover:flex`):
+        // the row is a hover group; the button sits at full opacity only while
+        // the pointer is anywhere on the row. Pressing it opens the same menu
+        // as the right press — anchored to the button element on desktop and
+        // the shared modal fallback on wasm. Presses stay on the button and
+        // never select or toggle the row.
+        let (target, id) = tree_ctx_target(st, r.id);
+        let more = text("\u{22EF}").key(format!("row-more-{}", r.id))
+            .font(TextStyle::new(14.0, 600.0)).color(tk.text_secondary)
+            .px(6.0).radius(radius::SM)
+            .help(st.t().tree_row_more)
+            .group_opacity(0.0, 1.0)
+            .hover(tk.control_track).hover_motion(hover_in(), hover_out())
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.dir_del_arm = false;
+                let target = target.clone();
+                #[cfg(not(desktop))]
+                let _ = id;
+                #[cfg(desktop)]
+                {
+                    let key = format!("row-more-{id}");
+                    let menu = ctx_popup_menu(st, &target);
+                    tx.popup_menu(
+                        menu,
+                        key,
+                        move |st: &mut State, picked, tx: &mut Tx| {
+                            run_ctx_pick(st, target, picked, tx, (0.0, 0.0));
+                        },
+                    );
+                }
+                #[cfg(not(desktop))]
+                {
+                    let _ = tx;
+                    st.ctx = Some(target);
+                }
+            });
+        row.child(more)
     })
     // Selection = the list column scope (the model's own selection is kept
     // in sync by the widget; `list_dir` is the app's source of truth).
@@ -4774,12 +4966,22 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     })
     // Expansion persistence: `tree_expanded` (missing entry = open).
     .on_toggle(|st: &mut State, id: &str, open: bool, _tx: &mut Tx| {
-        st.tree_expanded.insert(id.to_string(), open);
+        st.tree_expanded.insert(String::from(id), open);
     })
     // Right-press context menu, same targets as before (the root only
     // offers creating a root-level notebook).
     .on_menu(|st: &mut State, id: &str, p: PointerPress, tx: &mut Tx| {
         st.tree_row_menu(id, p, tx);
+    })
+    // Tree drag & drop (spec 3, EdgeEver notebook move): directories drag
+    // onto other directories (or the "All notes" root) and the drop rewrites
+    // every note path under the dragged prefix. Ghost rows are inert.
+    .on_drag_payload(|st: &State, id: &str| {
+        let target = tree_ctx_target(st, id).0;
+        match target {
+            Ctx::Dir(d) => Some(rune::DragPayload::new(TreeDrag { path: d })),
+            _ => None,
+        }
     });
     // Muted group title above the directory rows (EdgeEver spec), with a
     // small "+" affordance on the right for creating a root directory —
@@ -5022,39 +5224,58 @@ fn outline_rail(s: &State, tk: TokenTable, allow_open: bool) -> El {
 #[cfg(desktop)]
 fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
     let t = s.t();
+    // EdgeEver order (spec §3): create → rename → copy id → … → delete, with
+    // delete below a separator and marked destructive. EdgeEver's Import
+    // Markdown / Appearance / Hide-from-All-notes / Share entries have no
+    // noter semantics (a plain Markdown file tree has no per-notebook
+    // appearance, sharing or visibility) and are left out rather than
+    // stubbed.
     let mut menu = PopupMenu::new();
     match target {
         Ctx::Root => {
             menu = menu.item(PopupItem::new("ctx-newdir", t.new_dir_title));
         }
-        Ctx::Dir(_) => {
+        Ctx::Dir(d) => {
             menu = menu
                 .item(PopupItem::new("ctx-new", t.ctx_new_note_here))
                 .item(PopupItem::new("ctx-newdir", t.ctx_new_subdir))
                 .item(PopupItem::new("ctx-rename", t.ctx_rename))
-                .item(PopupItem::new(
-                    "ctx-delete",
-                    if s.dir_del_arm { t.confirm_q } else { t.ctx_delete },
-                ));
+                .item(PopupItem::new("ctx-copyid", format!("{}/", d)))
+                .separator()
+                .item(PopupItem::new("ctx-delete", delete_label(s))
+                    .destructive(true));
         }
         Ctx::GhostDir(_) => {
             menu = menu
                 .item(PopupItem::new("ctx-new", t.ctx_new_note_here))
                 .item(PopupItem::new("ctx-newdir", t.ctx_new_subdir))
                 .item(PopupItem::new("ctx-rename", t.ctx_rename))
-                .item(PopupItem::new("ctx-delete", t.ctx_delete));
+                .separator()
+                .item(PopupItem::new("ctx-delete", t.ctx_delete).destructive(true));
         }
         Ctx::Card(_) => {
             menu = menu
                 .item(PopupItem::new("ctx-open", t.ctx_open))
                 .item(PopupItem::new("ctx-rename", t.ctx_rename))
-                .item(PopupItem::new("ctx-delete", t.ctx_delete));
+                .separator()
+                .item(PopupItem::new("ctx-delete", t.ctx_delete).destructive(true));
         }
         Ctx::TrashItem(_) => {
             menu = menu.item(PopupItem::new("ctx-restore", t.restore));
         }
     }
     crate::theme_styled(menu, s.dark.get())
+}
+
+/// The directory delete entry's title: the armed two-step confirmation
+/// repeats the question (noter semantics kept from before the batch).
+#[cfg(desktop)]
+fn delete_label(s: &State) -> String {
+    if s.dir_del_arm {
+        String::from(s.t().confirm_q)
+    } else {
+        String::from(s.t().ctx_delete)
+    }
 }
 
 /// Popup-menu style wired to the app's theme tokens, so a rune presenter that
@@ -5087,6 +5308,7 @@ fn run_ctx_pick(st: &mut State, target: Ctx, picked: Option<&str>, tx: &mut Tx, 
         (Ctx::Dir(d), "ctx-new") => st.create_note_in(Some(d.clone())),
         (Ctx::Dir(d), "ctx-newdir") => st.begin_new_dir(d.clone()),
         (Ctx::Dir(d), "ctx-rename") => st.begin_rename_dir(d.clone()),
+        (Ctx::Dir(d), "ctx-copyid") => tx.copy(format!("{d}/")),
         (Ctx::Dir(d), "ctx-delete") => {
             if st.dir_del_arm {
                 st.dir_del_arm = false;
@@ -5123,15 +5345,15 @@ fn ctx_item(
     label: String,
     key: &'static str,
     tk: TokenTable,
-    act: impl Fn(&mut State) + 'static,
+    act: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     text(label).key(key).w_full().px(8.0).py(5.0)
         .radius(radius::SM).font(type_::BODY).color(tk.text)
         .hover(tk.control_track)
         .hover_motion(hover_in(), hover_out())
-        .on_press(move |st: &mut State| {
+        .on_press(move |st: &mut State, tx: &mut Tx| {
             st.ctx = None;
-            act(st);
+            act(st, tx);
         })
 }
 
@@ -5148,24 +5370,30 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
             menu = menu.child(text(t.list_all_notes).key("ctx-target")
                     .font(type_::SECTION).color(tk.text_secondary).px(8.0).py(3.0))
                 .child(ctx_item(String::from(t.new_dir_title), "ctx-newdir", tk, {
-                    move |st: &mut State| st.begin_new_dir(String::new())
+                    move |st: &mut State, _| st.begin_new_dir(String::new())
                 }));
         }
         Ctx::Dir(d) => {
+            // Same order as the desktop popup (spec 3: create > rename >
+            // copy path > ... > delete).
             menu = menu
                 .child(text(format!("{d}/")).key("ctx-target").font(type_::SECTION)
                     .color(tk.text_secondary).px(8.0).py(3.0))
                 .child(ctx_item(String::from(t.ctx_new_note_here), "ctx-new", tk, {
                     let d = d.clone();
-                    move |st: &mut State| st.create_note_in(Some(d.clone()))
+                    move |st: &mut State, _| st.create_note_in(Some(d.clone()))
                 }))
                 .child(ctx_item(String::from(t.ctx_new_subdir), "ctx-newdir", tk, {
                     let d = d.clone();
-                    move |st: &mut State| st.begin_new_dir(d.clone())
+                    move |st: &mut State, _| st.begin_new_dir(d.clone())
                 }))
                 .child(ctx_item(String::from(t.ctx_rename), "ctx-rename", tk, {
                     let d = d.clone();
-                    move |st: &mut State| st.begin_rename_dir(d.clone())
+                    move |st: &mut State, _| st.begin_rename_dir(d.clone())
+                }))
+                .child(ctx_item(String::from(t.ctx_copy_id), "ctx-copyid", tk, {
+                    let d = d.clone();
+                    move |_, tx: &mut Tx| tx.copy(format!("{d}/"))
                 }))
                 .child(ctx_item(
                     if s.dir_del_arm {
@@ -5177,7 +5405,7 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
                     tk,
                     {
                         let d = d.clone();
-                        move |st: &mut State| {
+                        move |st: &mut State, _| {
                             if st.dir_del_arm {
                                 // Confirmed: every note under the prefix goes
                                 // to the trash; pending ghost children drop.
@@ -5201,37 +5429,37 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
                     .color(tk.text_secondary).px(8.0).py(3.0))
                 .child(ctx_item(String::from(t.ctx_new_note_here), "ctx-new", tk, {
                     let d = d.clone();
-                    move |st: &mut State| st.create_note_in(Some(d.clone()))
+                    move |st: &mut State, _| st.create_note_in(Some(d.clone()))
                 }))
                 .child(ctx_item(String::from(t.ctx_new_subdir), "ctx-newdir", tk, {
                     let d = d.clone();
-                    move |st: &mut State| st.begin_new_dir(d.clone())
+                    move |st: &mut State, _| st.begin_new_dir(d.clone())
                 }))
                 .child(ctx_item(String::from(t.ctx_rename), "ctx-rename", tk, {
                     let d = d.clone();
-                    move |st: &mut State| st.begin_rename_dir(d.clone())
+                    move |st: &mut State, _| st.begin_rename_dir(d.clone())
                 }))
                 .child(ctx_item(String::from(t.ctx_delete), "ctx-delete", tk, {
                     let d = d.clone();
-                    move |st: &mut State| st.delete_pending_dir(&d)
+                    move |st: &mut State, _| st.delete_pending_dir(&d)
                 }));
         }
         Ctx::Card(p) => {
             menu = menu
                 .child(ctx_item(String::from(t.ctx_open), "ctx-open", tk, {
                     let p = p.clone();
-                    move |st: &mut State| {
+                    move |st: &mut State, _| {
                         st.select_note(&p);
                         st.outline_sel = None;
                     }
                 }))
                 .child(ctx_item(String::from(t.ctx_rename), "ctx-rename", tk, {
                     let p = p.clone();
-                    move |st: &mut State| st.begin_rename(p.clone())
+                    move |st: &mut State, _| st.begin_rename(p.clone())
                 }))
                 .child(ctx_item(String::from(t.ctx_delete), "ctx-delete", tk, {
                     let p = p.clone();
-                    move |st: &mut State| st.ctx_delete_note(p.clone())
+                    move |st: &mut State, _| st.ctx_delete_note(p.clone())
                 }));
         }
         Ctx::TrashItem(p) => {
@@ -5240,7 +5468,7 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
                     .color(tk.text_secondary).px(8.0).py(3.0))
                 .child(ctx_item(String::from(t.restore), "ctx-restore", tk, {
                     let p = p.clone();
-                    move |st: &mut State| st.ctx_restore_note(p.clone())
+                    move |st: &mut State, _| st.ctx_restore_note(p.clone())
                 }));
         }
     }
@@ -6227,6 +6455,112 @@ mod list_helpers_tests {
         s.delete_pending_dir("zzq/docs");
         assert!(s.pending_dirs.is_empty());
         assert!(!s.tree.iter().any(|r| r.key == "zzq/docs"));
+    }
+}
+
+#[cfg(test)]
+mod sidebar_batch_c_tests {
+    use super::*;
+
+    /// The tree row's context target: the virtual root, pending ghost
+    /// directories and real directories map to their `Ctx` variants.
+    #[test]
+    fn tree_ctx_target_maps_row_ids() {
+        let mut s = State::demo_state();
+        s.pending_dirs = vec![String::from("a/b/c")];
+        assert!(matches!(tree_ctx_target(&s, ALL_KEY).0, Ctx::Root));
+        assert!(matches!(tree_ctx_target(&s, "a/b/c").0, Ctx::GhostDir(_)));
+        assert!(matches!(tree_ctx_target(&s, "Work").0, Ctx::Dir(_)));
+    }
+
+    /// The desktop popup menu for a directory follows the EdgeEver order
+    /// (spec 3): create note, create sub-notebook, rename, copy path,
+    /// separator, destructive delete. EdgeEver-only semantics (import,
+    /// appearance, hide, share) are absent.
+    #[cfg(desktop)]
+    #[test]
+    fn ctx_menu_dir_follows_edgever_order() {
+        let s = State::demo_state();
+        let menu = ctx_popup_menu(&s, &Ctx::Dir(String::from("Work")));
+        let ids: Vec<String> = menu
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                rune::PopupEntry::Item(i) => Some(String::from(i.id())),
+                rune::PopupEntry::Separator => Some(String::from("---")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            ["ctx-new", "ctx-newdir", "ctx-rename", "ctx-copyid", "---", "ctx-delete"]
+        );
+        let del = menu.entries.iter().find_map(|e| match e {
+            rune::PopupEntry::Item(i) if i.id() == "ctx-delete" => Some(i),
+            _ => None,
+        });
+        assert!(del.is_some_and(|i| i.is_destructive()), "delete is destructive");
+    }
+
+    /// Drop move: dragging a directory into another rewrites every note
+    /// path (and ghost children) under the dragged prefix.
+    #[test]
+    fn move_dir_into_rewrites_paths() {
+        let mut s = State::demo_state();
+        s.notes = vec![
+            NoteDoc { path: String::from("src/a.md"), text: TextEdit::new("# A\n") },
+            NoteDoc { path: String::from("src/deep/b.md"), text: TextEdit::new("# B\n") },
+            NoteDoc { path: String::from("dst/c.md"), text: TextEdit::new("# C\n") },
+        ];
+        s.pending_dirs = vec![String::from("src/ghost")];
+        s.rebuild_tree();
+        s.move_dir_into("src", "dst");
+        let paths: Vec<String> = s.notes.iter().map(|n| n.path.clone()).collect();
+        assert!(paths.contains(&String::from("dst/src/a.md")));
+        assert!(paths.contains(&String::from("dst/src/deep/b.md")));
+        assert!(paths.contains(&String::from("dst/c.md")), "unrelated notes stay put");
+        assert_eq!(s.pending_dirs, vec![String::from("dst/src/ghost")]);
+    }
+
+    /// Drop move to the "All notes" root moves the directory to the top
+    /// level.
+    #[test]
+    fn move_dir_into_root_unnest() {
+        let mut s = State::demo_state();
+        s.notes = vec![NoteDoc {
+            path: String::from("a/b/deep.md"),
+            text: TextEdit::new("# D\n"),
+        }];
+        s.rebuild_tree();
+        s.move_dir_into("a/b", "");
+        assert_eq!(s.notes[0].path, "b/deep.md");
+    }
+
+    /// A drop that would collide with an existing target path is refused.
+    #[test]
+    fn move_dir_into_refuses_collisions() {
+        let mut s = State::demo_state();
+        s.notes = vec![
+            NoteDoc { path: String::from("src/a.md"), text: TextEdit::new("# A\n") },
+            NoteDoc { path: String::from("dst/src/a.md"), text: TextEdit::new("# X\n") },
+        ];
+        s.rebuild_tree();
+        s.move_dir_into("src", "dst");
+        assert_eq!(s.notes[0].path, "src/a.md", "collision refused, no move");
+    }
+
+    /// Moving a directory into its own descendant is refused by the
+    /// accept predicate (and the move would be a no-op loop).
+    #[test]
+    fn move_dir_into_own_descendant_is_noop() {
+        let mut s = State::demo_state();
+        s.notes = vec![NoteDoc {
+            path: String::from("src/inner/a.md"),
+            text: TextEdit::new("# A\n"),
+        }];
+        s.rebuild_tree();
+        s.move_dir_into("src", "src/inner");
+        assert_eq!(s.notes[0].path, "src/inner/a.md", "unchanged");
     }
 }
 
