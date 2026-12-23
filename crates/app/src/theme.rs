@@ -19,7 +19,8 @@ use rune::{Color, oklch};
 /// Semantic color tokens consumed by every view. Mirrors the rune `tok`
 /// theme fields plus noter's own accent / status colors (MASTER.md token
 /// list: accent, text, text_secondary, card, background, control_track and
-/// the status colors sync_ok / danger).
+/// the status colors sync_ok / danger), extended with the design-mockup
+/// `--color-*` set: muted, border, primary/on-primary and the SSE-live blue.
 #[derive(Clone, Copy)]
 pub(crate) struct TokenTable {
     pub background: Color,
@@ -27,33 +28,65 @@ pub(crate) struct TokenTable {
     pub text: Color,
     pub text_secondary: Color,
     pub control_track: Color,
+    /// Secondary surface (`--color-muted`): inputs, chips, group headers.
+    pub muted: Color,
+    /// Hairline separator (`--color-border`).
+    pub border: Color,
+    /// Stone switch color (`--color-primary`) for active segmented buttons.
+    pub primary: Color,
+    /// Text drawn over [`TokenTable::primary`].
+    pub on_primary: Color,
     pub accent: Color,
+    /// Text drawn over [`TokenTable::accent`] (primary action buttons).
+    pub on_accent: Color,
     /// Success green for the sync status chip.
     pub sync_ok: Color,
+    /// SSE-live blue for the sync status chip.
+    pub live: Color,
     /// Destructive / error red for sync failures, login errors, trash confirm.
     pub danger: Color,
 }
 
-/// Accent from the design mockup (`--color-accent`), light / dark. The light
-/// accent was darkened from oklch(0.666, ...) (2.82:1) to meet the 3:1
-/// WCAG minimum against the light background (contrast gate, this repo).
-fn accent(dark: bool) -> Color {
-    if dark { oklch(0.802, 0.161, 86.0) } else { oklch(0.62, 0.157, 58.0) }
-}
-
-/// Built-in Light / Dark theme expressed as a token table (values unchanged
-/// from the previous inline constants).
+/// Built-in Light / Dark theme expressed as a token table. Values are the
+/// design-mockup `--color-*` set (warm cream background, stone primary,
+/// amber accent; dark variant is the #1C1917 stone scale). The light accent
+/// #D97706 measures 3.07:1 against #FFFBEB, inside the 3:1 WCAG minimum the
+/// contrast gate enforces; the dark accent #F59E0B measures 8.1:1.
 pub(crate) fn builtin_tokens(dark: bool) -> TokenTable {
-    let t = rune::tok::theme(dark);
-    TokenTable {
-        background: t.bg,
-        card: t.card,
-        text: t.text,
-        text_secondary: t.text_secondary,
-        control_track: t.control_track,
-        accent: accent(dark),
-        sync_ok: oklch(0.72, 0.17, 150.0),
-        danger: oklch(0.62, 0.19, 25.0),
+    if dark {
+        TokenTable {
+            background: rune::hex("#1C1917").expect("valid hex"),
+            card: rune::hex("#292524").expect("valid hex"),
+            text: rune::hex("#F5F5F4").expect("valid hex"),
+            text_secondary: rune::hex("#A8A29E").expect("valid hex"),
+            control_track: rune::hex("#292524").expect("valid hex"),
+            muted: rune::hex("#292524").expect("valid hex"),
+            border: rune::hex("#44403C").expect("valid hex"),
+            primary: rune::hex("#A8A29E").expect("valid hex"),
+            on_primary: rune::hex("#0F172A").expect("valid hex"),
+            accent: rune::hex("#F59E0B").expect("valid hex"),
+            on_accent: rune::hex("#0F172A").expect("valid hex"),
+            sync_ok: rune::hex("#16A34A").expect("valid hex"),
+            live: rune::hex("#2563EB").expect("valid hex"),
+            danger: rune::hex("#DC2626").expect("valid hex"),
+        }
+    } else {
+        TokenTable {
+            background: rune::hex("#FFFBEB").expect("valid hex"),
+            card: rune::hex("#FFFFFF").expect("valid hex"),
+            text: rune::hex("#0F172A").expect("valid hex"),
+            text_secondary: rune::hex("#475569").expect("valid hex"),
+            control_track: rune::hex("#F6F6F6").expect("valid hex"),
+            muted: rune::hex("#F6F6F6").expect("valid hex"),
+            border: rune::hex("#EEEDED").expect("valid hex"),
+            primary: rune::hex("#78716C").expect("valid hex"),
+            on_primary: rune::hex("#FFFFFF").expect("valid hex"),
+            accent: rune::hex("#D97706").expect("valid hex"),
+            on_accent: rune::hex("#000000").expect("valid hex"),
+            sync_ok: rune::hex("#16A34A").expect("valid hex"),
+            live: rune::hex("#2563EB").expect("valid hex"),
+            danger: rune::hex("#DC2626").expect("valid hex"),
+        }
     }
 }
 
@@ -65,8 +98,14 @@ pub(crate) struct TokenOverrides {
     pub text: Option<Color>,
     pub text_secondary: Option<Color>,
     pub control_track: Option<Color>,
+    pub muted: Option<Color>,
+    pub border: Option<Color>,
+    pub primary: Option<Color>,
+    pub on_primary: Option<Color>,
     pub accent: Option<Color>,
+    pub on_accent: Option<Color>,
     pub sync_ok: Option<Color>,
+    pub live: Option<Color>,
     pub danger: Option<Color>,
 }
 
@@ -78,8 +117,14 @@ impl TokenOverrides {
         if let Some(v) = self.text { base.text = v; }
         if let Some(v) = self.text_secondary { base.text_secondary = v; }
         if let Some(v) = self.control_track { base.control_track = v; }
+        if let Some(v) = self.muted { base.muted = v; }
+        if let Some(v) = self.border { base.border = v; }
+        if let Some(v) = self.primary { base.primary = v; }
+        if let Some(v) = self.on_primary { base.on_primary = v; }
         if let Some(v) = self.accent { base.accent = v; }
+        if let Some(v) = self.on_accent { base.on_accent = v; }
         if let Some(v) = self.sync_ok { base.sync_ok = v; }
+        if let Some(v) = self.live { base.live = v; }
         if let Some(v) = self.danger { base.danger = v; }
     }
 
@@ -93,8 +138,14 @@ impl TokenOverrides {
             "text" => &mut self.text,
             "text_secondary" => &mut self.text_secondary,
             "control_track" => &mut self.control_track,
+            "muted" => &mut self.muted,
+            "border" => &mut self.border,
+            "primary" => &mut self.primary,
+            "on_primary" => &mut self.on_primary,
             "accent" => &mut self.accent,
+            "on_accent" => &mut self.on_accent,
             "sync_ok" => &mut self.sync_ok,
+            "live" => &mut self.live,
             "danger" => &mut self.danger,
             _ => return None,
         })

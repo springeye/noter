@@ -25,7 +25,7 @@ mod wysiwyg;
 
 use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_task_at_line};
 
-use rune::tok::{self, radius, type_};
+use rune::tok::{radius, type_, TextStyle};
 use rune::{
     AppSpec, Color, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text,
     text_input,
@@ -1377,6 +1377,45 @@ impl State {
         }
     }
 
+    /// Enter / row press in the sidebar search box: open the Ctrl+K panel
+    /// with a fresh query (same reset the shortcut does).
+    fn open_search(&mut self) {
+        self.search_open = true;
+        self.search_edit = TextEdit::new(String::new());
+        self.search_sel = 0;
+    }
+
+    /// New note: create `Untitled.md` (numbered when taken), write the empty
+    /// document through the disk backend on desktop, add it to the cache and
+    /// open it. No-op failure never loses data.
+    fn create_note(&mut self) {
+        let mut path = String::from("Untitled.md");
+        let mut n = 2;
+        while self.notes.iter().any(|x| x.path == path) {
+            path = format!("Untitled-{n}.md");
+            n += 1;
+        }
+        #[cfg(desktop)]
+        if let Some(save) = &self.save {
+            if let Ok(core) = save.lock() {
+                if core
+                    .rt
+                    .block_on(core.backend.write(&path, "# Untitled\n".as_bytes()))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+        self.notes.push(NoteDoc {
+            path: path.clone(),
+            text: TextEdit::new(String::from("# Untitled\n")),
+        });
+        let paths: Vec<String> = self.notes.iter().map(|n| n.path.clone()).collect();
+        self.tree = build_tree(&paths);
+        self.select_note(&path);
+    }
+
     /// Open a note from the tree. Prefers the in-memory cache (no file I/O on
     /// the UI thread); falls back to a backend read for uncached paths.
     fn select_note(&mut self, path: &str) {
@@ -2148,67 +2187,111 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
     match b {
         Block::Heading { level, inlines } => {
             let line = inline_text(inlines);
-            let (size, weight) = match level {
-                1 => (18.0, 700.0),
-                2 => (15.0, 600.0),
-                _ => (14.0, 600.0),
+            // Mockup `.preview-area` headings: 26 / 20 / 16 pt.
+            let style = match level {
+                1 => TextStyle::new(26.0, 700.0),
+                2 => TextStyle::new(20.0, 600.0),
+                _ => TextStyle::new(16.0, 600.0),
             };
-            body.child(text(line).font(tok::TextStyle::new(size, weight)).color(tk.text))
+            body.child(text(line).font(style).color(tk.text))
         }
         Block::Paragraph { inlines } => body.child(
-            text(inline_text(inlines)).font(type_::BODY).color(tk.text_secondary),
+            text(inline_text(inlines))
+                .font(TextStyle::new(14.0, 400.0).lh(1.5))
+                .color(tk.text),
         ),
         Block::CodeBlock { language, code, .. } => {
             // Code blocks render in the monospace family so the tab-width
             // preference (`El::mono_tab_columns`, rune's `tab-size`
-            // equivalent) governs their tab stops.
+            // equivalent) governs their tab stops. Muted surface + hairline
+            // border + rounded corners (mockup inline-`code` styling).
             let tab = std::num::NonZeroU8::new(tab_width.max(1))
                 .expect("tab width is clamped to >= 1");
             let mut col = col().gap(4.0)
                 .pl(12.0).pr(8.0).py(4.0)
                 .radius(radius::SM)
-                .fill(tk.control_track);
+                .fill(tk.muted).border(1.0, tk.border);
             if let Some(lang) = language {
                 col = col.child(text(lang.clone()).font(type_::LABEL)
                     .color(tk.text_secondary));
             }
-            col = col.child(text(code.clone()).font(type_::BODY.mono())
+            col = col.child(text(code.clone()).font(TextStyle::new(13.0, 400.0).mono())
                 .mono_tab_columns(tab)
-                .color(tk.text_secondary));
+                .color(tk.text));
             body.child(col)
         }
         Block::List { ordered, start, items } => {
-            let mut list = col().gap(4.0).pl(12.0);
+            let mut list = col().gap(6.0).pl(24.0);
             for (i, item) in items.iter().enumerate() {
-                let (prefix, color, line) = match item.task {
+                let (prefix, done) = match item.task {
                     Some(done) => {
-                        let mark = if done { "☑" } else { "☐" };
-                        (format!("{mark} "), if done { tk.text_secondary } else { tk.text },
-                         inline_text(&list_item_text(item)))
+                        let mark = if done { "☑ " } else { "☐ " };
+                        (String::from(mark), Some(done))
                     }
                     None => {
                         let mark = if *ordered {
                             format!("{}. ", *start + i as u64)
                         } else {
-                            "• ".to_string()
+                            String::from("• ")
                         };
-                        (mark, tk.text_secondary, inline_text(&list_item_text(item)))
+                        (mark, None)
                     }
                 };
-                list = list.child(text(format!("{prefix}{line}"))
-                    .font(type_::BODY).color(color));
+                let line = format!("{prefix}{}", inline_text(&list_item_text(item)));
+                let mut entry = text(line.clone())
+                    .font(TextStyle::new(14.0, 400.0).lh(1.5));
+                match done {
+                    // Checked tasks: muted + strikethrough (mockup `.task.done`).
+                    Some(true) => entry = entry.color(tk.text_secondary)
+                        .strike(prefix.len(), line.len(), None),
+                    Some(false) => entry = entry.color(tk.text),
+                    None => entry = entry.color(tk.text_secondary),
+                }
+                list = list.child(entry);
             }
             body.child(list)
         }
         Block::BlockQuote { blocks } => {
-            // Indented + secondary color to distinguish from body text.
+            // Mockup blockquote: accent left bar, muted surface, rounded
+            // right corners, muted-foreground text.
             let mut inner = col().gap(6.0);
             inner = render_blocks(inner, tk, blocks, tab_width);
-            body.child(el().pl(12.0).pr(4.0).py(4.0)
-                .radius(radius::SM).fill(tk.control_track)
+            body.child(el().pl(16.0).pr(16.0).py(8.0)
+                .corners([0.0, 8.0, 8.0, 0.0])
+                .border_sides([0.0, 0.0, 0.0, 3.0], tk.accent)
+                .fill(tk.muted)
                 .child(inner))
         }
-        Block::Table { .. } | Block::ThematicBreak => body,
+        Block::Table { rows, .. } => {
+            // Mockup table: hairline outer border, muted header row with
+            // bold text, hairline row separators. Cell alignment is ignored
+            // (rune has no per-cell column alignment layout).
+            let mut tbl = col().key("table").w_full().radius(radius::SM)
+                .border(1.0, tk.border);
+            let last = rows.len().saturating_sub(1);
+            for (ri, row_data) in rows.iter().enumerate() {
+                let mut r = row().key(format!("trow-{ri}")).w_full();
+                if row_data.header {
+                    r = r.fill(tk.muted);
+                }
+                for (ci, cell) in row_data.cells.iter().enumerate() {
+                    r = r.child(
+                        el().key(format!("tcell-{ri}-{ci}")).grow(1.0).min_w(0.0)
+                            .px(12.0).py(6.0)
+                            .child(text(inline_text(&cell.inlines))
+                                .font(TextStyle::new(13.5,
+                                    if row_data.header { 600.0 } else { 400.0 }))
+                                .color(tk.text)),
+                    );
+                }
+                if ri != last {
+                    r = r.border_sides([0.0, 0.0, 1.0, 0.0], tk.border);
+                }
+                tbl = tbl.child(r);
+            }
+            body.child(tbl)
+        }
+        Block::ThematicBreak => body,
     }
 }
 
@@ -2244,22 +2327,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let [top, right, bottom, left] = cx.safe_area();
 
     col().w_full().h_full().fill(tk.background)
-        .pt(8.0 + top).pr(8.0 + right).pb(8.0 + bottom).pl(8.0 + left)
-        .gap(8.0)
+        .pt(top).pr(right).pb(bottom).pl(left)
         .child(top_bar(s, tk))
-        .children(if sync_panel_open(s) {
-            Some(el().key("sync-panel-host").w_full().child(sync_panel(s, tk)))
-        } else {
-            None
-        })
-        .children(plugins_overlay(s, tk))
-        .children(if s.search_open {
-            Some(search_overlay(s, tk))
-        } else {
-            None
-        })
-        .children(remote_banners_overlay(s, tk))
-        .children(lock_banner_overlay(s, tk))
+        .children(sync_panel_open(s)
+            .then(|| el().key("sync-panel-host").w_full().pb(6.0).child(sync_panel(s, tk))))
+        .children(plugins_overlay(s, tk).map(|o| el().key("plugins-host").w_full().pb(6.0).child(o)))
+        .children(s.search_open.then(|| {
+            el().key("search-host").w_full().pb(6.0).child(search_overlay(s, tk))
+        }))
+        .children(remote_banners_overlay(s, tk).map(|o| el().key("banners-host").w_full().pb(6.0).child(o)))
+        .children(lock_banner_overlay(s, tk).map(|o| el().key("lock-host").w_full().pb(6.0).child(o)))
         .children(if s.settings_open {
             // settings page fills the main area (sidebar tree kept).
             Some(el().key("settings").grow(1.0).h_full()
@@ -2268,7 +2345,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // Todo aggregate view fills the main area (sidebar tree kept).
             Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, tk)))
         } else {
-            Some(row().key("workspace").w_full().grow(1.0).min_h(0.0).gap(8.0)
+            Some(row().key("workspace").w_full().grow(1.0).min_h(0.0)
                 .child(el().key("sidebar").w(260.0).h_full().child(side_panel(s, tk)))
                 .children(if s.mode != Mode::Preview {
                     Some(el().key("editor").grow(1.0).h_full().child(editor_pane(s, tk)))
@@ -2283,70 +2360,80 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
 }
 
-/// Top bar: app title, mode switcher, todo entry, static sync status.
+/// Top bar: brand wordmark, mode switcher (segmented group), sync status
+/// capsule, entry pills on the right — per design mockups/workspace.html.
 fn top_bar(s: &State, tk: TokenTable) -> El {
     let t = s.t();
+    // Brand: a small accent "book" mark + the bold wordmark. Rune has no SVG
+    // icon set; the mark approximates the mockup's book glyph.
+    let book_mark = el().key("brand-mark").w(15.0).h(12.0)
+        .corners([3.0, 6.0, 6.0, 3.0]).border(1.5, tk.accent);
     let mode_label = |mode: Mode| match mode {
         Mode::Edit => t.edit,
         Mode::Split => t.split,
         Mode::Preview => t.preview_mode,
     };
-    let button = |mode: Mode, active: bool| {
+    let mode_button = |mode: Mode, active: bool| {
         text(mode_label(mode)).key(mode_label(mode)).font(type_::LABEL)
-            .color(if active { tk.accent } else { tk.text_secondary })
-            .px(10.0).py(4.0).radius(radius::SM)
-            .fill(if active { tk.card } else { Color::TRANSPARENT })
+            .color(if active { tk.on_primary } else { tk.text_secondary })
+            .px(12.0).py(5.0)
+            .fill(if active { tk.primary } else { Color::TRANSPARENT })
+            .hover(if active { tk.primary } else { tk.muted })
             .on_press(move |st: &mut State| {
                 st.mode = mode;
                 st.todo_view = false;
                 st.settings_open = false;
             })
     };
-    let open_count = |notes: &[NoteDoc], done: bool| {
-        notes.iter().map(|n| extract_tasks(&n.text.text)).flatten()
-            .filter(|task| task.checked == done).count()
+    // Bordered pill entries (the mockup's `.topbar-link`): Todo, Settings.
+    let pill = |label: &'static str, key: &'static str, active: bool, press: fn(&mut State)| {
+        text(label).key(key).font(type_::LABEL)
+            .color(if active { tk.accent } else { tk.text_secondary })
+            .px(12.0).py(5.0).radius(radius::MD)
+            .border(1.0, if active { tk.accent } else { tk.border })
+            .on_press(press)
     };
-    let todo_total = open_count(&s.notes, true) + open_count(&s.notes, false);
-    let todo_done = open_count(&s.notes, true);
-    row().key("topbar").w_full().h(44.0).px(12.0).gap(8.0).center_y()
-        .radius(radius::MD).fill(tk.card)
-        .child(text("noter").key("brand").font(type_::TITLE).color(tk.accent))
-        .child(button(Mode::Edit, !s.todo_view && s.mode == Mode::Edit))
-        .child(button(Mode::Split, !s.todo_view && s.mode == Mode::Split))
-        .child(button(Mode::Preview, !s.todo_view && s.mode == Mode::Preview))
-        .child(text(t.tasks).key("todos-entry").font(type_::LABEL)
-            .color(if s.todo_view { tk.accent } else { tk.text_secondary })
-            .px(10.0).py(4.0).radius(radius::SM)
-            .fill(if s.todo_view { tk.card } else { Color::TRANSPARENT })
-            .on_press(|st: &mut State| { st.todo_view = true; st.settings_open = false; }))
-        .child(text(format!("{todo_done}/{todo_total}")).key("todos-badge")
-            .font(type_::SECTION).color(tk.text_secondary))
+    row().key("topbar").w_full().h(52.0).px(16.0).gap(16.0).center_y()
+        .fill(tk.card)
+        .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+        .child(row().key("brand").gap(8.0).center_y()
+            .child(book_mark)
+            .child(text("noter").font(TextStyle::new(16.0, 700.0)).color(tk.text)))
+        .child(row().key("mode-group").gap(0.0)
+            .radius(radius::MD).border(1.0, tk.border)
+            .child(mode_button(Mode::Split, !s.todo_view && !s.settings_open && s.mode == Mode::Split))
+            .child(mode_button(Mode::Edit, !s.todo_view && !s.settings_open && s.mode == Mode::Edit))
+            .child(mode_button(Mode::Preview, !s.todo_view && !s.settings_open && s.mode == Mode::Preview)))
+        .child(sync_area(s, tk))
         .child(el().key("spacer").grow(1.0))
+        .child(pill(t.tasks, "todos-entry", s.todo_view && !s.settings_open,
+            |st: &mut State| { st.todo_view = true; st.settings_open = false; }))
         .child(ai_entry(s, tk))
         .child(plugins_entry(s, tk))
-        .child(text(t.settings_btn).key("settings-entry").font(type_::LABEL)
-            .color(if s.settings_open { tk.accent } else { tk.text_secondary })
-            .px(10.0).py(4.0).radius(radius::SM)
-            .fill(if s.settings_open { tk.card } else { Color::TRANSPARENT })
-            .on_press(|st: &mut State| st.settings_open = !st.settings_open))
-        .child(sync_area(s, tk))
+        .child(pill(t.settings_btn, "settings-entry", s.settings_open,
+            |st: &mut State| st.settings_open = !st.settings_open))
 }
 
 /// Right end of the top bar: live sync status on desktop, static marker on
-/// wasm. Desktop chip actions: open the panel / retry / manual sync / refresh.
+/// wasm. Design mockup's `.sync-status` capsule: a colored dot + label on the
+/// muted surface. Desktop chip actions: open the panel / retry / manual sync
+/// / refresh. Rune cannot animate the syncing dot (`pulse`): it stays solid.
 #[cfg(desktop)]
 fn sync_area(s: &State, tk: TokenTable) -> El {
     let t = s.t();
-    let Some(ui) = s.sync_ui_snapshot() else {
-        return text(t.local_library).key("sync").font(type_::LABEL).color(tk.text_secondary);
-    };
-    let chip = |label: String, color: Color, act: SyncPress| {
-        text(label).key("sync").font(type_::LABEL).color(color)
-            .px(10.0).py(4.0).radius(radius::SM)
+    let chip = |label: String, dot: Color, act: SyncPress| {
+        row().key("sync").center_y().gap(6.0)
+            .px(12.0).py(5.0).radius(radius::MD)
+            .fill(tk.muted).border(1.0, tk.border)
             .on_press(move |st: &mut State| st.sync_press(act))
+            .child(el().key("sync-dot").w(8.0).h(8.0).radius(4.0).fill(dot))
+            .child(text(label).font(type_::LABEL).color(tk.text_secondary))
+    };
+    let Some(ui) = s.sync_ui_snapshot() else {
+        return chip(t.local_library.to_string(), tk.text_secondary, SyncPress::TogglePanel);
     };
     if ui.syncing {
-        chip(String::from(t.syncing), tk.text_secondary, SyncPress::TogglePanel)
+        chip(String::from(t.syncing), tk.accent, SyncPress::TogglePanel)
     } else if ui.error.is_some() {
         chip(String::from(t.sync_failed_retry), tk.danger, SyncPress::Retry)
     } else if let (Some(rep), Some(at)) = (&ui.report, ui.at_unix) {
@@ -2363,10 +2450,14 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
     }
 }
 
-/// wasm keeps the old static status marker.
+/// wasm keeps the static status marker (green = synced).
 #[cfg(not(desktop))]
 fn sync_area(s: &State, tk: TokenTable) -> El {
-    text(s.t().synced).key("sync").font(type_::LABEL).color(tk.sync_ok)
+    row().key("sync").center_y().gap(6.0)
+        .px(12.0).py(5.0).radius(radius::MD)
+        .fill(tk.muted).border(1.0, tk.border)
+        .child(el().key("sync-dot").w(8.0).h(8.0).radius(4.0).fill(tk.sync_ok))
+        .child(text(s.t().synced).font(type_::LABEL).color(tk.text_secondary))
 }
 
 /// Connection panel visibility (desktop only).
@@ -2380,41 +2471,54 @@ fn sync_panel_open(_s: &State) -> bool {
     false
 }
 
-/// Connection panel: server / email / password fields, login (and logout)
-/// actions, the login error line and the conflict file list from the last
-/// sync. Rendered as a card row under the top bar (rune has no modal layer).
+/// Connection panel per design mockups/login.html: a centered card (max
+/// 420 px) with brand + tagline, labeled fields and a full-width accent
+/// sign-in button; the server field sits in a muted box. Rune has no dashed
+/// borders (solid hairline instead) and no modal layer, so the card renders
+/// as a row under the top bar.
 #[cfg(desktop)]
 fn sync_panel(s: &State, tk: TokenTable) -> El {
     let t = s.t();
     let ui = s.sync_ui_snapshot().unwrap_or_default();
-    let field = |key: &'static str, label: &'static str, edit: &TextEdit,
-                 lens: fn(&mut State) -> &mut TextEdit| {
-        row().key(key).w_full().gap(8.0).center_y()
+    let labeled_field = |key: &'static str, label: &'static str, edit: &TextEdit,
+                         lens: fn(&mut State) -> &mut TextEdit| {
+        col().key(key).w_full().gap(6.0)
             .child(text(label).key(format!("{key}-label"))
-                .font(type_::LABEL).color(tk.text_secondary).w(56.0))
+                .font(TextStyle::new(13.0, 600.0)).color(tk.text))
             .child(text_input(edit, type_::BODY).key(format!("{key}-input"))
-                .w_full().h(30.0).px(8.0).radius(radius::SM)
-                .fill(tk.control_track).color(tk.text)
+                .w_full().h(36.0).px(12.0).radius(radius::MD)
+                .fill(tk.card).border(1.0, tk.border).color(tk.text)
                 .on_edit(lens))
     };
-    let mut body = col().key("sync-panel").w_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(tk.card)
-        .child(row().key("sync-panel-head").w_full().center_y().gap(8.0)
-            .child(text(t.connect_server).key("sync-panel-title")
-                .font(type_::SECTION).color(tk.text_secondary))
-            .child(el().key("sync-panel-spacer").grow(1.0))
-            .child(text(t.collapse).key("sync-panel-close").font(type_::LABEL)
-                .color(tk.text_secondary).px(10.0).py(4.0)
-                .on_press(|st: &mut State| st.sync_panel = false)));
-    body = body
-        .child(field("sync-f-server", t.server, &s.sync_server, |st| &mut st.sync_server))
-        .child(field("sync-f-email", t.email, &s.sync_email, |st| &mut st.sync_email))
-        .child(field("sync-f-pass", t.password, &s.sync_pass, |st| &mut st.sync_pass))
-        .child(row().key("sync-panel-actions").w_full().gap(8.0).center_y()
+    let mut card = col().key("sync-card").w_full().padding(24.0).gap(16.0)
+        .radius(16.0).fill(tk.card).border(1.0, tk.border)
+        .child(row().key("sync-brand").w_full().gap(8.0).justify_center().center_y()
+            .child(el().key("sync-brand-mark").w(20.0).h(16.0)
+                .corners([4.0, 8.0, 8.0, 4.0]).border(2.0, tk.accent))
+            .child(text("noter").font(TextStyle::new(20.0, 700.0)).color(tk.text)))
+        .child(col().key("sync-tagline-row").w_full().center_y()
+            .child(text(t.login_tagline).font(type_::LABEL).color(tk.text_secondary)))
+        .child(labeled_field("sync-f-email", t.email, &s.sync_email, |st| &mut st.sync_email))
+        .child(labeled_field("sync-f-pass", t.password, &s.sync_pass, |st| &mut st.sync_pass))
+        // Server field in its muted box (mockup `.server-field`).
+        .child(col().key("sync-server-box").w_full().padding(16.0).gap(8.0)
+            .radius(radius::LG).fill(tk.muted).border(1.0, tk.border)
+            .child(text(t.server).key("sync-server-label")
+                .font(TextStyle::new(13.0, 600.0)).color(tk.text))
+            .child(text_input(&s.sync_server, type_::BODY).key("sync-f-server-input")
+                .w_full().h(36.0).px(12.0).radius(radius::MD)
+                .fill(tk.card).border(1.0, tk.border).color(tk.text)
+                .on_edit(|st: &mut State| &mut st.sync_server))
+            .child(text(t.server_hint).key("sync-server-hint")
+                .font(TextStyle::new(12.0, 400.0)).color(tk.text_secondary)))
+        // Full-width accent primary button (mockup `.btn-primary`).
+        .child(el().key("sync-login").w_full().py(10.0)
+            .radius(radius::MD).fill(tk.accent)
+            .justify_center().center_y()
+            .on_press(|st: &mut State| st.desktop_login())
             .child(text(if ui.email.is_some() { t.signed_in_switch } else { t.sign_in })
-                .key("sync-login").font(type_::LABEL).color(tk.accent)
-                .px(10.0).py(4.0).radius(radius::SM).fill(tk.control_track)
-                .on_press(|st: &mut State| st.desktop_login()))
+                .font(TextStyle::new(15.0, 600.0)).color(tk.on_accent)))
+        .child(row().key("sync-panel-actions").w_full().justify_center()
             .children(if ui.email.is_some() {
                 Some(text(t.sign_out).key("sync-logout").font(type_::LABEL)
                     .color(tk.text_secondary).px(10.0).py(4.0)
@@ -2423,11 +2527,11 @@ fn sync_panel(s: &State, tk: TokenTable) -> El {
                 None
             }));
     if let Some(err) = &ui.login_error {
-        body = body.child(text(err.clone()).key("sync-login-error")
+        card = card.child(text(err.clone()).key("sync-login-error")
             .font(type_::LABEL).color(tk.danger));
     }
     if let Some(err) = &ui.error {
-        body = body.child(text(t.last_sync_failed(err)).key("sync-error")
+        card = card.child(text(t.last_sync_failed(err)).key("sync-error")
             .font(type_::LABEL).color(tk.danger));
     }
     if !ui.conflict_paths.is_empty() {
@@ -2438,9 +2542,11 @@ fn sync_panel(s: &State, tk: TokenTable) -> El {
             list = list.child(text(p.clone()).key(format!("sync-conflict-{i}"))
                 .font(type_::BODY).color(tk.danger));
         }
-        body = body.child(list);
+        card = card.child(list);
     }
-    body
+    // Centered column (mockup centers the card on the page).
+    row().key("sync-panel").w_full().justify_center().center_y()
+        .child(el().key("sync-card-host").w(420.0).max_w_full().child(card))
 }
 
 #[cfg(not(desktop))]
@@ -2834,11 +2940,11 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
             .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
-/// Aggregated todo view: tasks from every note, grouped by source file.
+/// Aggregated todo view (mockup todos.html): page header + segmented filter
+/// group + per-file group cards with muted headers, hover rows and striken
+/// done items, each row carrying its source line number.
 fn todo_pane(s: &State, tk: TokenTable) -> El {
     let t = s.t();
-    // One toggle closes a task; the count from the top bar is mirrored here
-    // via a per-filter tally shown in the filter row.
     let count_done = |notes: &[NoteDoc]| {
         notes.iter().map(|n| extract_tasks(&n.text.text)).flatten()
             .filter(|task| task.checked).count()
@@ -2848,20 +2954,26 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
     };
     let (done_total, all_total) = (count_done(&s.notes), count_all(&s.notes));
 
-    let filter_button = |f: TaskFilter, active: bool| {
-        let label = match f {
-            TaskFilter::All => t.filter_all,
-            TaskFilter::Open => t.filter_open,
-            TaskFilter::Done => t.filter_done,
-        };
-        text(label).key(label).font(type_::LABEL)
-            .color(if active { tk.accent } else { tk.text_secondary })
-            .px(10.0).py(4.0).radius(radius::SM)
-            .fill(if active { tk.control_track } else { Color::TRANSPARENT })
-            .on_press(move |st: &mut State| st.filter = f)
-    };
+    // Segmented filter group: stone fill on the active segment.
+    let mut filter_group = row().key("filter-group").gap(0.0)
+        .radius(radius::MD).border(1.0, tk.border);
+    for (f, label) in [
+        (TaskFilter::All, t.filter_all),
+        (TaskFilter::Open, t.filter_open),
+        (TaskFilter::Done, t.filter_done),
+    ] {
+        let active = s.filter == f;
+        filter_group = filter_group.child(
+            text(label).key(label).font(type_::LABEL)
+                .color(if active { tk.on_primary } else { tk.text_secondary })
+                .px(16.0).py(8.0)
+                .fill(if active { tk.primary } else { Color::TRANSPARENT })
+                .hover(if active { tk.primary } else { tk.muted })
+                .on_press(move |st: &mut State| st.filter = f),
+        );
+    }
 
-    let mut body = col().key("todo-body").w_full().gap(8.0);
+    let mut body = col().key("todo-body").w_full().gap(16.0);
     let mut shown = 0usize;
     for note in &s.notes {
         let tasks = extract_tasks(&note.text.text);
@@ -2878,41 +2990,59 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
         shown += visible.len();
         let done_in_note = tasks.iter().filter(|task| task.checked).count();
         let path = note.path.clone();
-        let mut group = col().key(format!("group-{path}")).w_full().gap(4.0);
-        group = group.child(row().key(format!("group-head-{path}")).w_full().gap(8.0).center_y()
-            .child(text(note.path.clone()).key(format!("group-title-{path}"))
-                .font(type_::SECTION).color(tk.text))
-            .child(text(format!("{done_in_note}/{}", tasks.len()))
-                .key(format!("group-badge-{path}")).font(type_::SECTION)
-                .color(tk.text_secondary)));
-        for task in visible {
+        // Group card: muted header (mono path + open/total pill), then rows.
+        let mut group = col().key(format!("group-{path}")).w_full();
+        group = group.child(
+            row().key(format!("group-head-{path}")).w_full().px(16.0).py(8.0)
+                .gap(8.0).center_y()
+                .fill(tk.muted)
+                .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+                .child(text(note.path.clone()).key(format!("group-title-{path}"))
+                    .font(TextStyle::new(13.0, 400.0).mono())
+                    .color(tk.text_secondary))
+                .child(el().key(format!("group-spacer-{path}")).grow(1.0))
+                .child(text(format!("{done_in_note} / {}", tasks.len()))
+                    .key(format!("group-badge-{path}"))
+                    .font(type_::LABEL).color(tk.text_secondary)
+                    .px(10.0).py(2.0)
+                    .radius(999.0).fill(tk.card).border(1.0, tk.border)),
+        );
+        let last_row = visible.len().saturating_sub(1);
+        for (ri, task) in visible.iter().enumerate() {
             let line = task.line;
-            let mark = if task.checked { "☑" } else { "☐" };
-            let mark_color = if task.checked { tk.sync_ok } else { tk.accent };
+            let mark = if task.checked { "☑ " } else { "☐ " };
             let task_path = path.clone();
+            let row_text = task.text.clone();
             // Only the checkbox glyph toggles the task; the rest of the row
             // takes no press (no accidental toggles while selecting text).
             let mut task_row = row().key(format!("task-{path}-{line}")).w_full()
-                .px(8.0).py(4.0).gap(8.0).center_y().radius(radius::SM)
-                .fill(Color::TRANSPARENT)
+                .px(16.0).py(10.0).gap(8.0)
+                .hover(tk.muted)
+                .border_sides(if ri == last_row { [0.0; 4] } else { [0.0, 0.0, 1.0, 0.0] },
+                    tk.border)
                 .child(el().key(format!("task-mark-{path}-{line}"))
-                    .px(4.0).py(2.0).radius(radius::SM)
-                    .hover(tk.control_track)
                     .on_press(move |st: &mut State| st.toggle_task(task_path.clone(), line))
-                    .child(text(mark).font(type_::BODY).color(mark_color)))
-                .child(text(task.text.clone()).key(format!("task-text-{path}-{line}"))
+                    .child(text(mark).font(type_::BODY)
+                        .color(if task.checked { tk.sync_ok } else { tk.accent })))
+                .child(text(row_text.clone()).key(format!("task-text-{path}-{line}"))
                     .font(type_::BODY)
-                    .color(if task.checked { tk.text_secondary } else { tk.text }));
+                    .color(if task.checked { tk.text_secondary } else { tk.text })
+                    .strike(0, if task.checked { row_text.len() } else { 0 }, None));
             if !task.tags.is_empty() {
                 task_row = task_row.child(text(task.tags.iter()
                         .map(|tag| format!("#{tag}")).collect::<Vec<_>>().join(" "))
                     .key(format!("task-tags-{path}-{line}"))
                     .font(type_::SECTION).color(tk.text_secondary));
             }
+            // Source line number, right-aligned (mockup `.todo-src`).
+            task_row = task_row.child(el().key(format!("task-spacer-{path}-{line}")).grow(1.0))
+                .child(text(format!("L{line}")).key(format!("task-src-{path}-{line}"))
+                    .font(type_::SECTION).color(tk.text_secondary));
             group = group.child(task_row);
         }
         body = body.child(el().key(format!("group-card-{path}")).w_full()
-            .padding(8.0).radius(radius::MD).fill(tk.card).child(group));
+            .radius(radius::LG).fill(tk.card).border(1.0, tk.border)
+            .child(group));
     }
 
     if shown == 0 {
@@ -2923,29 +3053,61 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
         }).key("todo-empty").font(type_::BODY).color(tk.text_secondary));
     }
 
-    col().key("todo-pane").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(tk.card)
-        .child(row().key("todo-head").w_full().gap(8.0).center_y()
-            .child(text(t.tasks).key("todo-title").font(type_::SECTION)
-                .color(tk.text_secondary))
-            .child(text(format!("{done_total}/{all_total}")).key("todo-total-badge")
-                .font(type_::SECTION).color(tk.text_secondary))
-            .child(filter_button(TaskFilter::All, s.filter == TaskFilter::All))
-            .child(filter_button(TaskFilter::Open, s.filter == TaskFilter::Open))
-            .child(filter_button(TaskFilter::Done, s.filter == TaskFilter::Done)))
-        .child(el().key("todo-scroll").w_full().grow(1.0).min_h(0.0)
-            .radius(radius::SM).fill(tk.control_track).padding(8.0)
-            .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
+    col().key("todo-pane").w_full().h_full().fill(tk.background)
+        .child(col().key("todo-page").w_full().grow(1.0).min_h(0.0)
+            .max_w(860.0)
+            .padding(24.0).gap(16.0)
+            .child(col().key("todo-head").w_full().gap(4.0)
+                .child(text(t.tasks).key("todo-title")
+                    .font(TextStyle::new(22.0, 700.0)).color(tk.text))
+                .child(text(t.todo_subtitle).key("todo-subtitle")
+                    .font(type_::LABEL).color(tk.text_secondary)))
+            .child(row().key("filter-bar").w_full().gap(8.0).center_y()
+                .child(filter_group)
+                .child(text(format!("{done_total}/{all_total}"))
+                    .key("todo-total-badge").font(type_::LABEL)
+                    .color(tk.text_secondary)))
+            .child(el().key("todo-scroll").w_full().grow(1.0).min_h(0.0)
+                .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))))
 }
 
 /// Left pane: the note tree built from the loaded library; click opens a note.
-/// Desktop adds an inline per-note soft-delete button and an expandable
-/// `.trash` section (list + restore + whole-trash "Empty" with a two-step
-/// confirm). wasm keeps the trash section folded (no disk backend).
+/// Top: search box (opens the Ctrl+K panel) + "New note" primary action, per
+/// design mockups/workspace.html. Desktop adds an inline per-note soft-delete
+/// button and an expandable `.trash` section (list + restore + whole-trash
+/// "Empty" with a two-step confirm). wasm keeps the trash section folded (no
+/// disk backend).
 fn sidebar(s: &State, tk: TokenTable) -> El {
     #[cfg_attr(not(desktop), allow(unused_variables))]
     let t = s.t();
-    let mut list = col().key("tree").w_full().gap(2.0);
+    // Search box: a button styled as the mockup's muted rounded input; press
+    // opens the Ctrl+K panel (rune text fields cannot filter the tree live).
+    let search_box = col().key("search-section").w_full().padding(16.0).gap(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+        .child(
+            row().key("search-box").w_full().h(32.0).px(12.0).center_y()
+                .radius(radius::MD).fill(tk.muted).border(1.0, tk.border)
+                .on_press(|st: &mut State| st.open_search())
+                .child(text("⌕").key("search-glyph").font(type_::BODY)
+                    .color(tk.text_secondary))
+                .child(text(t.search_placeholder).font(type_::BODY)
+                    .color(tk.text_secondary)),
+        )
+        .child(text(t.search_hint).font(TextStyle::new(12.0, 400.0))
+            .color(tk.text_secondary));
+    // Actions: "New note" as the accent primary button. The mockup's ghost
+    // "Folder" button has no backing feature (folders derive from note
+    // paths), so it is not rendered.
+    let actions = row().key("sidebar-actions").w_full().padding(16.0).gap(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+        .child(
+            text(t.new_note).key("new-note").font(TextStyle::new(13.0, 600.0))
+                .px(12.0).py(7.0).radius(radius::MD)
+                .fill(tk.accent).color(tk.on_accent)
+                .hover(tk.accent)
+                .on_press(|st: &mut State| st.create_note()),
+        );
+    let mut list = col().key("tree").w_full().gap(2.0).padding(8.0);
     for item in &s.tree {
         let selected = s.selected.as_deref() == Some(item.key.as_str());
         let label_color = if item.trash { tk.text_secondary } else { tk.text };
@@ -2957,10 +3119,11 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         let row_key = item.key.clone();
         let is_file = !item.dir && !item.trash;
         let is_trash = item.trash;
-        let mut row = row().key(format!("tree-{}", item.key)).w_full().h(32.0)
+        let mut row = row().key(format!("tree-{}", item.key)).w_full().h(30.0)
             .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
-            .radius(radius::SM)
-            .fill(if selected { tk.control_track } else { Color::TRANSPARENT })
+            .radius(6.0)
+            .hover(tk.muted)
+            .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| {
                 if is_file {
                     st.select_note(&row_key);
@@ -2971,8 +3134,9 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                 }
             })
             .child(text(format!("{prefix}{}", item.label))
-                .font(if item.dir { type_::LABEL } else { type_::BODY })
-                .color(label_color));
+                .font(if item.dir { TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }) }
+                      else { TextStyle::new(13.0, if selected { 600.0 } else { 400.0 }) })
+                .color(if selected { tk.text } else { label_color }));
         if is_trash {
             row = row.child(el().key("trash-spacer").grow(1.0));
             #[cfg(desktop)]
@@ -3062,11 +3226,12 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             list = list.child(log);
         }
     }
-    col().key("sidebar").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(tk.card)
-        .child(text(s.t().contents).key("sidebar-title").font(type_::SECTION)
-            .color(tk.text_secondary))
-        .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))
+    col().key("sidebar").w_full().h_full().fill(tk.card)
+        .border_sides([0.0, 1.0, 0.0, 0.0], tk.border)
+        .child(search_box)
+        .child(actions)
+        .child(el().key("tree-scroll").w_full().grow(1.0).min_h(0.0)
+            .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
 /// Small FNV-1a hash of a string, used to fold the theme-pack name into the
@@ -3100,12 +3265,23 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
         let mut cache = s.wysiwyg_cache.borrow_mut();
         wysiwyg::decorations_cached(&edit.text, &edit.carets(), theme_key, fingerprint, &tk, &mut cache)
     });
-    col().key("editor").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(tk.card)
-        .child(text(title).key("editor-title").font(type_::SECTION)
-            .color(tk.text_secondary))
-        .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0).radius(radius::SM)
-            .fill(tk.control_track)
+    col().key("editor").w_full().h_full().fill(tk.card)
+        .border_sides([0.0, 1.0, 0.0, 0.0], tk.border)
+        .child(
+            // Pane header: small uppercase title + path right-aligned
+            // (mockup `.pane-header`).
+            row().key("editor-head").w_full().px(16.0).py(8.0).gap(8.0).center_y()
+                .fill(tk.card)
+                .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+                .child(text(s.t().edit.to_uppercase()).key("editor-title")
+                    .font(TextStyle::new(12.0, 600.0).tracking(0.5))
+                    .color(tk.text_secondary))
+                .child(el().key("editor-head-spacer").grow(1.0))
+                .child(text(title.clone()).key("editor-path")
+                    .font(type_::LABEL).color(tk.text_secondary)),
+        )
+        .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0)
+            .fill(tk.card)
             .child({
                 // Tab width: rune's tab-size equivalent (`El::mono_tab_columns`)
                 // applied to the editor's monospace runs — with the wysiwyg
@@ -3115,10 +3291,10 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
                 // literal `\t`), which the settings note states.
                 let tab = std::num::NonZeroU8::new(s.settings.tab_width.max(1))
                     .expect("tab width is clamped to >= 1");
-                let input = text_input(edit, tok::type_::BODY)
+                let input = text_input(edit, TextStyle::new(13.5, 400.0).mono().lh(1.7))
                     .key("editor-input")
                     .mono_tab_columns(tab)
-                    .w_full().h_full().padding(8.0)
+                    .w_full().h_full().padding(16.0)
                     .color(tk.text)
                     .on_edit(|st: &mut State| {
                         // Snapshot now too: this runs before the runtime applies
@@ -3135,12 +3311,12 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
             }))
 }
 
-/// Right pane: "Preview" title + noter-markdown tree rendered as styled blocks.
+/// Right pane: "Preview" header + noter-markdown tree rendered as styled blocks.
 fn preview_pane(s: &State, tk: TokenTable) -> El {
     let doc: Document = noter_markdown::parse_document_tree(&s.selected_edit().text);
     let empty = doc.blocks.is_empty();
     let mut body = render_blocks(
-        col().key("preview-body").w_full().gap(8.0),
+        col().key("preview-body").w_full().gap(12.0),
         tk,
         &doc.blocks,
         s.settings.tab_width,
@@ -3149,12 +3325,20 @@ fn preview_pane(s: &State, tk: TokenTable) -> El {
         body = body.child(text(s.t().empty_document).key("preview-empty").font(type_::BODY)
             .color(tk.text_secondary));
     }
-    col().key("preview").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(tk.card)
-        .child(text(s.t().preview_title).key("preview-title").font(type_::SECTION)
-            .color(tk.text_secondary))
-        .child(col().key("preview-scroll").w_full().grow(1.0).min_h(0.0).radius(radius::SM)
-            .fill(tk.control_track).padding(8.0)
+    col().key("preview").w_full().h_full().fill(tk.card)
+        .child(
+            row().key("preview-head").w_full().px(16.0).py(8.0).gap(8.0).center_y()
+                .fill(tk.card)
+                .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
+                .child(text(s.t().preview_title.to_uppercase()).key("preview-title")
+                    .font(TextStyle::new(12.0, 600.0).tracking(0.5))
+                    .color(tk.text_secondary))
+                .child(el().key("preview-head-spacer").grow(1.0))
+                .child(text(s.t().live_rendering).key("preview-path")
+                    .font(type_::LABEL).color(tk.text_secondary)),
+        )
+        .child(col().key("preview-scroll").w_full().grow(1.0).min_h(0.0)
+            .fill(tk.card).padding(24.0)
             .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
