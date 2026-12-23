@@ -21,6 +21,7 @@ mod plugins;
 mod secure_store;
 mod i18n;
 mod icons;
+mod settings;
 mod theme;
 mod wysiwyg;
 
@@ -783,6 +784,9 @@ struct State {
     sync_pass: TextEdit,
     /// Settings page visibility (fills the main area).
     settings_open: bool,
+    /// Settings page active section (EdgeEver's left tab navigation); the
+    /// index indexes SETTINGS_TABS.
+    settings_tab: usize,
     /// Ctrl+K path-search panel: visibility, query text and the highlighted
     /// result index into [`State::search_matches`].
     search_open: bool,
@@ -1530,14 +1534,13 @@ fn apply_lock_event_to_ui(ui: &mut SyncUi, change: &str, path: &str, holder_emai
     }
 }
 
-/// Which action a press on the sync area asks for.
+/// Which action a press on the sync area asks for. The chip is a status
+/// indicator: every press opens the Settings Sync tab (configuration,
+/// login and manual sync live there now).
 #[cfg(desktop)]
 #[derive(Clone, Copy)]
 enum SyncPress {
-    TogglePanel,
-    SyncNow,
-    Retry,
-    Refresh,
+    OpenSyncTab,
 }
 
 // ---------------------------------------------------------------------------
@@ -1894,6 +1897,7 @@ fn init_desktop() -> Option<State> {
         sync_email: TextEdit::new(String::new()),
         sync_pass: TextEdit::new(String::new()),
         settings_open: false,
+        settings_tab: 0,
         search_open: false,
         search_edit: TextEdit::new(String::new()),
         search_sel: 0,
@@ -2005,6 +2009,7 @@ impl State {
             #[cfg(not(desktop))]
             save: (),
             settings_open: false,
+            settings_tab: 0,
             search_open: false,
             search_edit: TextEdit::new(String::new()),
             search_sel: 0,
@@ -3165,15 +3170,6 @@ impl State {
         }
     }
 
-    /// Server address shown in the sync settings section.
-    #[cfg(desktop)]
-    fn server_display(&self) -> String {
-        self.sync
-            .as_ref()
-            .and_then(|h| h.core.lock().ok().map(|c| c.base_url.clone()))
-            .unwrap_or_else(|| DEFAULT_SERVER.to_string())
-    }
-
     #[cfg(not(desktop))]
     fn server_display(&self) -> String {
         self.t().wasm_server_na.to_string()
@@ -3216,12 +3212,12 @@ impl State {
 
     /// Dispatch a press from the sync chip.
     #[cfg(desktop)]
-    fn sync_press(&mut self, act: SyncPress) {
-        match act {
-            SyncPress::TogglePanel => self.sync_panel = !self.sync_panel,
-            SyncPress::SyncNow | SyncPress::Retry => self.desktop_sync_now(),
-            SyncPress::Refresh => self.refresh_library(),
-        }
+    fn sync_press(&mut self, _act: SyncPress) {
+        // The chip navigates to the settings Sync section (the old
+        // connection panel is superseded by it).
+        self.sync_panel = false;
+        self.settings_tab = crate::settings::TAB_SYNC;
+        self.settings_open = true;
     }
 
     /// Kick one sync round on a background thread (no-op while one runs).
@@ -3866,8 +3862,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     col().w_full().h_full().fill(tk.background)
         .pt(top).pr(right).pb(bottom).pl(left)
         .child(top_bar(s, tk))
-        .children(sync_panel_open(s)
-            .then(|| el().key("sync-panel-host").w_full().pb(6.0).child(sync_panel(s, tk))))
         .children(plugins_overlay(s, tk).map(|o| el().key("plugins-host").w_full().pb(6.0).child(o)))
         .children(s.search_open.then(|| search_overlay(s, tk)))
         .children(remote_banners_overlay(s, tk).map(|o| el().key("banners-host").w_full().pb(6.0).child(o)))
@@ -4138,28 +4132,28 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
             .child(text(label).font(type_::LABEL).color(tk.text_secondary).truncate())
     };
     let Some(ui) = s.sync_ui_snapshot() else {
-        return chip(t.local_library.to_string(), tk.text_secondary, false, SyncPress::TogglePanel);
+        return chip(t.local_library.to_string(), tk.text_secondary, false, SyncPress::OpenSyncTab);
     };
     if ui.syncing {
-        chip(String::from(t.syncing), tk.text_secondary, true, SyncPress::TogglePanel)
+        chip(String::from(t.syncing), tk.text_secondary, true, SyncPress::OpenSyncTab)
     } else if ui.error.is_some() {
-        chip(String::from(t.sync_failed_retry), tk.danger, false, SyncPress::Retry)
+        chip(String::from(t.sync_failed_retry), tk.danger, false, SyncPress::OpenSyncTab)
     } else if ui.sse_live {
         // Live remote-change sync connected (design's "SSE live" state);
         // press for a manual round.
-        chip(String::from(t.sse_live), tk.sync_ok, false, SyncPress::SyncNow)
+        chip(String::from(t.sse_live), tk.sync_ok, false, SyncPress::OpenSyncTab)
     } else if let (Some(rep), Some(at)) = (&ui.report, ui.at_unix) {
         let removed = rep.deleted_local + rep.deleted_remote;
         chip(
             t.sync_report(rep.pushed, rep.pulled, removed, rep.conflicts, &fmt_clock(at)),
             tk.sync_ok,
             false,
-            SyncPress::Refresh,
+            SyncPress::OpenSyncTab,
         )
     } else if let Some(email) = &ui.email {
-        chip(t.click_to_sync(email), tk.sync_ok, false, SyncPress::SyncNow)
+        chip(t.click_to_sync(email), tk.sync_ok, false, SyncPress::OpenSyncTab)
     } else {
-        chip(String::from(t.sync_chip), tk.text_secondary, false, SyncPress::TogglePanel)
+        chip(String::from(t.sync_chip), tk.text_secondary, false, SyncPress::OpenSyncTab)
     }
 }
 
@@ -4171,102 +4165,6 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
         .fill(tk.muted).border(1.0, tk.border)
         .child(el().key("sync-dot").w(8.0).h(8.0).radius(4.0).fill(tk.sync_ok))
         .child(text(s.t().synced).font(type_::LABEL).color(tk.text_secondary))
-}
-
-/// Connection panel visibility (desktop only).
-#[cfg(desktop)]
-fn sync_panel_open(s: &State) -> bool {
-    s.sync_panel
-}
-
-#[cfg(not(desktop))]
-fn sync_panel_open(_s: &State) -> bool {
-    false
-}
-
-/// Connection panel per design mockups/login.html: a centered card (max
-/// 420 px) with brand + tagline, labeled fields and a full-width primary
-/// sign-in button; the server field sits in a muted box. Rune has no dashed
-/// borders (solid hairline instead) and no modal layer, so the card renders
-/// as a row under the top bar.
-#[cfg(desktop)]
-fn sync_panel(s: &State, tk: TokenTable) -> El {
-    let t = s.t();
-    let ui = s.sync_ui_snapshot().unwrap_or_default();
-    let labeled_field = |key: &'static str, label: &'static str, edit: &TextEdit,
-                         lens: fn(&mut State) -> &mut TextEdit| {
-        col().key(key).w_full().gap(6.0)
-            .child(text(label).key(format!("{key}-label"))
-                .font(TextStyle::new(13.0, 600.0)).color(tk.text))
-            .child(text_input(edit, type_::BODY).key(format!("{key}-input"))
-                .w_full().h(36.0).px(12.0).radius(radius::MD)
-                .fill(tk.card).border(1.0, tk.border).color(tk.text)
-                .on_edit(lens))
-    };
-    let mut card = col().key("sync-card").w_full().padding(24.0).gap(16.0)
-        .radius(16.0).fill(tk.card).border(1.0, tk.border)
-        .child(row().key("sync-brand").w_full().gap(8.0).justify_center().center_y()
-            .child(el().key("sync-brand-mark").w(20.0).h(16.0)
-                .corners([4.0, 8.0, 8.0, 4.0]).border(2.0, tk.text))
-            .child(text("noter").font(TextStyle::new(20.0, 700.0)).color(tk.text)))
-        .child(col().key("sync-tagline-row").w_full().center_y()
-            .child(text(t.login_tagline).font(type_::LABEL).color(tk.text_secondary)))
-        .child(labeled_field("sync-f-email", t.email, &s.sync_email, |st| &mut st.sync_email))
-        .child(labeled_field("sync-f-pass", t.password, &s.sync_pass, |st| &mut st.sync_pass))
-        // Server field in its muted box (mockup `.server-field`).
-        .child(col().key("sync-server-box").w_full().padding(16.0).gap(8.0)
-            .radius(radius::LG).fill(tk.muted).border(1.0, tk.border)
-            .child(text(t.server).key("sync-server-label")
-                .font(TextStyle::new(13.0, 600.0)).color(tk.text))
-            .child(text_input(&s.sync_server, type_::BODY).key("sync-f-server-input")
-                .w_full().h(36.0).px(12.0).radius(radius::MD)
-                .fill(tk.card).border(1.0, tk.border).color(tk.text)
-                .on_edit(|st: &mut State| &mut st.sync_server))
-            .child(text(t.server_hint).key("sync-server-hint")
-                .font(TextStyle::new(12.0, 400.0)).color(tk.text_secondary)))
-        // Full-width primary button (mockup `.btn-primary`): neutral
-        // charcoal per the EdgeEver brand rule — green is reserved for the
-        // New-note control only.
-        .child(el().key("sync-login").w_full().py(10.0)
-            .radius(radius::MD).fill(tk.primary)
-            .justify_center().center_y()
-            .on_press(|st: &mut State| st.desktop_login())
-            .child(text(if ui.email.is_some() { t.signed_in_switch } else { t.sign_in })
-                .font(TextStyle::new(15.0, 600.0)).color(tk.on_primary)))
-        .child(row().key("sync-panel-actions").w_full().justify_center()
-            .children(if ui.email.is_some() {
-                Some(text(t.sign_out).key("sync-logout").font(type_::LABEL)
-                    .color(tk.text_secondary).px(10.0).py(4.0)
-                    .on_press(|st: &mut State| st.desktop_logout()))
-            } else {
-                None
-            }));
-    if let Some(err) = &ui.login_error {
-        card = card.child(text(err.clone()).key("sync-login-error")
-            .font(type_::LABEL).color(tk.danger));
-    }
-    if let Some(err) = &ui.error {
-        card = card.child(text(t.last_sync_failed(err)).key("sync-error")
-            .font(type_::LABEL).color(tk.danger));
-    }
-    if !ui.conflict_paths.is_empty() {
-        let mut list = col().key("sync-conflicts").w_full().gap(2.0)
-            .child(text(t.conflict_files_title).key("sync-conflicts-title")
-                .font(type_::LABEL).color(tk.text_secondary));
-        for (i, p) in ui.conflict_paths.iter().enumerate() {
-            list = list.child(text(p.clone()).key(format!("sync-conflict-{i}"))
-                .font(type_::BODY).color(tk.danger));
-        }
-        card = card.child(list);
-    }
-    // Centered column (mockup centers the card on the page).
-    row().key("sync-panel").w_full().justify_center().center_y()
-        .child(el().key("sync-card-host").w(420.0).max_w_full().child(card))
-}
-
-#[cfg(not(desktop))]
-fn sync_panel(_s: &State, _tk: TokenTable) -> El {
-    el()
 }
 
 /// Banner cards for remote changes touching open notes, stacked in a column
@@ -4416,15 +4314,76 @@ fn settings_section(key: &'static str, title: &'static str, rows: Vec<El>, tk: T
         .child(body)
 }
 
-/// Settings page: eight sections filling the main area. Visual language
-/// follows the design-system MASTER cards/pills (same tokens as the panes).
+/// Settings page (EdgeEver `SettingsPane` parity): a left tab navigation +
+/// a right content area showing only the active section. Sections not
+/// present in noter (connectors, templates, speech, sharing…) are omitted;
+/// every section keeps its previous card content, regrouped per the
+/// EdgeEver tab table ([`settings::TABS`]).
 fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
     let t = s.t();
+    let active = s.settings_tab.min(settings::TABS.len() - 1);
+
+    // Left navigation (EdgeEver `aside.w-52`): icon + label rows, the
+    // selected row on the neutral selection surface with primary text.
+    let mut nav = col().key("settings-nav").w(168.0).gap(2.0);
+    for item in settings::TABS {
+        let selected = item.key == active;
+        let icon = (item.icon)();
+        nav = nav.child(
+            row().key(format!("settings-tab-{}", item.key)).w_full().gap(10.0)
+                .center_y().px(10.0).py(7.0).radius(radius::MD)
+                .fill(if selected { tk.selection } else { Color::TRANSPARENT })
+                .hover(if selected { tk.selection } else { row_hover(tk) })
+                .hover_motion(hover_in(), hover_out())
+                .on_press(move |st: &mut State| {
+                    st.settings_tab = item.key;
+                    st.set_settings(|_| {})
+                })
+                .child(el::icon(icon, 14.0).color(if selected { tk.text } else { tk.text_secondary }))
+                .child(text((item.label)(t)).key(format!("settings-tab-label-{}", item.key))
+                    .font(type_::LABEL)
+                    .color(if selected { tk.text } else { tk.text_secondary })),
+        );
+    }
+
+    // Right content: only the active tab's section(s) mount.
+    let content = match active {
+        settings::tab::GENERAL => settings_tab_general(s, tk, dark),
+        settings::tab::EDITING => settings_tab_editing(s, tk),
+        settings::tab::SYNC => settings_tab_sync(s, tk),
+        settings::tab::ACCOUNT => settings_tab_account(s, tk),
+        settings::tab::AI => settings_tab_ai(s, tk),
+        settings::tab::PLUGINS => settings_tab_plugins(s, tk),
+        settings::tab::SHORTCUTS => settings_tab_shortcuts(s, tk),
+        _ => settings_tab_about(s, tk),
+    };
+
+    col().key("settings-pane").w_full().h_full().padding(8.0).gap(8.0)
+        .radius(radius::MD).fill(tk.card)
+        .child(row().key("settings-head").w_full().gap(8.0).center_y()
+            .child(text(t.settings_title).key("settings-title")
+                .font(type_::SECTION).color(tk.text_secondary))
+            .child(el().key("settings-head-spacer").grow(1.0))
+            .child(text(t.close).key("settings-close").font(type_::LABEL)
+                .color(tk.text_secondary).px(10.0).py(4.0)
+                .on_press(|st: &mut State| st.settings_open = false)))
+        .child(row().key("settings-columns").w_full().grow(1.0).min_h(0.0).gap(12.0)
+            .child(nav)
+            .child(el().key("settings-scroll").w_full().grow(1.0).min_h(0.0)
+                .radius(radius::SM).fill(tk.control_track).padding(8.0)
+                .child(content.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))))
+}
+
+/// General tab: appearance (theme / accent / body font / language / theme
+/// packs) — EdgeEver's "general" + reading preferences merged.
+#[allow(clippy::too_many_lines)]
+fn settings_tab_general(s: &State, tk: TokenTable, dark: bool) -> El {
+    let t = s.t();
     let g = &s.settings;
-    let mut body = col().key("settings-body").w_full().gap(8.0);
+    let mut rows = Vec::new();
 
     // 1. Appearance: theme (a real switch at rune's token layer, see view), body font size, language (live).
-    body = body.child(settings_section("set-appearance", t.appearance, vec![
+    rows.push(settings_section("set-appearance", t.appearance, vec![
         settings_opt_row("set-theme", t.theme,
             &[t.follow_system, t.light, t.dark], g.theme as usize,
             |g, i| g.theme = i as u8, tk),
@@ -4514,9 +4473,15 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
         settings_note(t.note_lang_font, tk),
         settings_note(t.note_theme_packs, tk),
     ], tk));
+    card_list(rows)
+}
 
-    // 2. Editor: font size, autosave interval (written back to the SaveCore debounce, effective immediately), tab width (code-block tab stops, see the note below).
-    body = body.child(settings_section("set-editor", t.editor_sec, vec![
+/// Editing tab: editor font size, autosave, tab width, markdown decorations.
+fn settings_tab_editing(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    let g = &s.settings;
+    card_list(vec![
+        settings_section("set-editor", t.editor_sec, vec![
         settings_opt_row("set-editor-font", t.font_size,
             &[t.small, t.medium, t.large], g.editor_font as usize,
             |g, i| g.editor_font = i as u8, tk),
@@ -4532,34 +4497,133 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
             &[t.on, t.off], if g.wysiwyg { 0 } else { 1 },
             |g, i| g.wysiwyg = i == 0, tk),
         settings_note(t.note_editor, tk),
-    ], tk));
+    ], tk)])
+}
 
-    // 3. Sync: server address, auto-sync toggle (SSE trigger gate), periodic
-    // sync interval, data directory. The interval picker is live on desktop
-    // (the interval thread reads the shared counter every tick); wasm has no
-    // sync stack, so it stays an informational row.
-    let mut sync_rows = vec![
-        settings_info_row("set-sync-server", t.server_address, s.server_display(), tk),
+/// Sync tab: the full sync configuration surface — status, server, account
+/// login/logout, auto-sync, interval, sync-now, conflicts. Migrated from
+/// the old sidebar connection panel (login card) + the old Sync section;
+/// the sync engine functions are reused untouched.
+#[cfg(desktop)]
+fn settings_tab_sync(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    let g = &s.settings;
+    let ui = s.sync_ui_snapshot().unwrap_or_default();
+
+    let mut rows = Vec::new();
+
+    // Status row (from the chip state machine) + "sync now" action.
+    let status = if ui.syncing {
+        String::from(t.syncing)
+    } else if let Some(err) = &ui.error {
+        t.last_sync_failed(err)
+    } else if ui.sse_live {
+        String::from(t.sse_live)
+    } else if let Some(email) = &ui.email {
+        t.click_to_sync(email)
+    } else if s.sync.is_some() {
+        String::from(t.sync_chip)
+    } else {
+        String::from(t.local_library_mode)
+    };
+    let mut status_row = row().key("set-sync-status").w_full().gap(8.0).center_y()
+        .child(text(t.sync_status).key("set-sync-status-label")
+            .font(type_::LABEL).color(tk.text_secondary).w(120.0))
+        .child(text(status).key("set-sync-status-value")
+            .font(type_::BODY).color(tk.text).wrap());
+    if ui.syncing {
+        status_row = status_row.child(el().key("set-sync-status-dot").w(8.0).h(8.0)
+            .radius(4.0).fill(tk.text_secondary).looping(LoopSpec::opacity(1.6, 0.0, 1.0, 0.35)));
+    }
+    rows.push(settings_section("set-sync-status-card", t.sync_sec, {
+        let mut sec = vec![status_row];
+        // Manual sync button (desktop, wired sync only).
+        if s.sync.is_some() {
+            sec.push(text(t.sync_now).key("set-sync-now").font(type_::LABEL)
+                .color(tk.text).px(10.0).py(4.0).radius(radius::SM)
+                .fill(tk.selection)
+                .on_press(|st: &mut State| st.desktop_sync_now()));
+        }
+        sec
+    }, tk));
+
+    // Connection: server + login form (email / password / sign in) or the
+    // signed-in account + sign out. Semantics migrated verbatim from the
+    // old connection panel (`sync_panel`), EdgeEver account-card styling.
+    let mut conn_rows = vec![
+        settings_input_row("set-sync-server", t.server_address, &s.sync_server,
+            |st| &mut st.sync_server, tk),
+    ];
+    if ui.email.is_some() {
+        conn_rows.push(settings_info_row("set-sync-account", t.current_account,
+            ui.email.clone().unwrap_or_default(), tk));
+        // Danger zone: sign out (EdgeEver AccountInfoCard's red logout).
+        conn_rows.push(
+            text(t.sign_out).key("set-logout").font(type_::LABEL)
+                .color(tk.danger).px(10.0).py(4.0).radius(radius::SM)
+                .fill(tk.control_track)
+                .on_press(|st: &mut State| st.desktop_logout()));
+    } else {
+        conn_rows.push(settings_input_row("set-sync-email", t.email, &s.sync_email,
+            |st| &mut st.sync_email, tk));
+        conn_rows.push(settings_input_row("set-sync-pass", t.password, &s.sync_pass,
+            |st| &mut st.sync_pass, tk));
+        conn_rows.push(
+            text(if ui.login_error.is_some() { t.signing_in } else { t.sign_in })
+                .key("set-sync-login").font(type_::LABEL).color(tk.on_primary)
+                .px(14.0).py(5.0).radius(radius::SM).fill(tk.primary)
+                .on_press(|st: &mut State| st.desktop_login()));
+    }
+    if let Some(err) = &ui.login_error {
+        conn_rows.push(settings_note(err, tk));
+    }
+    if !ui.conflict_paths.is_empty() {
+        conn_rows.push(settings_note(t.conflict_files_title, tk));
+        for (i, p) in ui.conflict_paths.iter().enumerate() {
+            conn_rows.push(text(p.clone()).key(format!("set-sync-conflict-{i}"))
+                .font(type_::BODY).color(tk.danger).wrap());
+        }
+    }
+    rows.push(settings_section("set-sync-connection", t.account, conn_rows, tk));
+
+    // Options: auto-sync gate + interval + data directory.
+    let mut opt_rows = vec![
         settings_opt_row("set-auto-sync", t.auto_sync,
             &[t.on, t.off], if g.auto_sync { 0 } else { 1 },
             |g, i| g.auto_sync = i == 0, tk),
+        settings_opt_row("set-sync-interval", t.sync_interval,
+            &[t.off, "30 s", "1 min", "5 min"], g.sync_interval.min(3) as usize,
+            |g, i| g.sync_interval = i as u8, tk),
+        settings_info_row("set-sync-home", t.data_directory,
+            noter_home().display().to_string(), tk),
     ];
-    #[cfg(desktop)]
-    sync_rows.push(settings_opt_row("set-sync-interval", t.sync_interval,
-        &[t.off, "30 s", "1 min", "5 min"], g.sync_interval.min(3) as usize,
-        |g, i| g.sync_interval = i as u8, tk));
-    #[cfg(not(desktop))]
-    sync_rows.push(settings_info_row(
-        "set-sync-interval", t.sync_interval, String::from(t.desktop_only), tk));
-    #[cfg(desktop)]
-    sync_rows.push(settings_info_row(
-        "set-sync-home", t.data_directory, noter_home().display().to_string(), tk));
-    #[cfg(not(desktop))]
-    sync_rows.push(settings_info_row(
-        "set-sync-home", t.data_directory, String::from(t.desktop_only), tk));
-    body = body.child(settings_section("set-sync", t.sync_sec, sync_rows, tk));
+    opt_rows.push(settings_note(t.server_hint, tk));
+    rows.push(settings_section("set-sync-options", t.sync_sec, opt_rows, tk));
 
-    // 4. Account: current email + sign out (when signed in on desktop).
+    card_list(rows)
+}
+
+/// Sync tab on wasm: no sync stack, one explanatory card.
+#[cfg(not(desktop))]
+fn settings_tab_sync(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    card_list(vec![
+        settings_section("set-sync", t.sync_sec, vec![
+            settings_info_row("set-sync-server", t.server_address, s.server_display(), tk),
+            settings_opt_row("set-auto-sync", t.auto_sync,
+                &[t.on, t.off], if s.settings.auto_sync { 0 } else { 1 },
+                |g, i| g.auto_sync = i == 0, tk),
+            settings_info_row("set-sync-interval", t.sync_interval,
+                String::from(t.desktop_only), tk),
+            settings_info_row("set-sync-home", t.data_directory,
+                String::from(t.desktop_only), tk),
+        ], tk),
+    ])
+}
+
+/// Account tab (desktop shows the live account; wasm a note only).
+fn settings_tab_account(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
     #[cfg(desktop)]
     let account = match s.sync_ui_snapshot() {
         Some(ui) => ui.email.unwrap_or_else(|| String::from(t.not_signed_in)),
@@ -4567,22 +4631,26 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
     };
     #[cfg(not(desktop))]
     let account = String::from(t.wasm_no_sync_account);
-    #[cfg_attr(not(desktop), allow(unused_mut))]
     let mut account_rows = vec![
         settings_info_row("set-account", t.current_account, account, tk),
     ];
     #[cfg(desktop)]
     if s.sync_ui_snapshot().is_some_and(|ui| ui.email.is_some()) {
         account_rows.push(
-            text(t.sign_out.to_string()).key("set-logout").font(type_::LABEL)
+            text(t.sign_out).key("set-logout").font(type_::LABEL)
                 .color(tk.danger).px(10.0).py(4.0).radius(radius::SM)
                 .fill(tk.control_track)
                 .on_press(|st: &mut State| st.desktop_logout()));
     }
-    body = body.child(settings_section("set-account-card", t.account, account_rows, tk));
+    card_list(vec![settings_section("set-account-card", t.account, account_rows, tk)])
+}
 
-    // 5. AI: provider / base URL / model / key (no plaintext echo), saved to the local settings file.
-    body = body.child(settings_section("set-ai-card", "AI", vec![
+/// AI tab: provider / base URL / model / key (no plaintext echo), saved to
+/// the local settings file.
+fn settings_tab_ai(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    let g = &s.settings;
+    card_list(vec![settings_section("set-ai-card", "AI", vec![
         settings_opt_row("set-ai-provider", t.provider,
             &["OpenAI-compatible", "Anthropic", "Ollama"], g.ai_provider as usize,
             |g, i| g.ai_provider = i as u8, tk),
@@ -4595,61 +4663,69 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
         settings_info_row("set-ai-key-state", t.key_status,
             if g.ai_key.is_empty() { String::from(t.not_set) } else { String::from(t.set) }, tk),
         row().key("set-ai-actions").w_full().gap(8.0).center_y()
-            .child(text(t.save_ai.to_string()).key("set-ai-save")
+            .child(text(t.save_ai).key("set-ai-save")
                 .font(type_::LABEL).color(tk.text).px(10.0).py(4.0)
                 .radius(radius::SM).fill(tk.selection)
                 .on_press(|st: &mut State| st.save_ai_settings()))
             .child(settings_note(t.note_ai, tk)),
-    ], tk));
+    ], tk)])
+}
 
-    // 6. Plugins: discovered registry (desktop, wasmtime host); wasm shows an explanatory note only.
-    #[cfg(desktop)]
-    {
-        let p = crate::plugins::lock_plugins(&s.plugins);
-        let mut plugin_rows: Vec<El> = Vec::new();
-        if p.entries.is_empty() {
-            plugin_rows.push(settings_note(t.no_plugins, tk));
-        }
-        for (i, e) in p.entries.iter().enumerate() {
-            let name = e.manifest.name.clone();
-            let enabled = e.enabled;
-            let badges = e.permission_labels().iter()
-                .map(|l| if l == "none" { String::from(t.perm_none) } else { l.clone() })
-                .collect::<Vec<_>>()
-                .join(", ");
-            plugin_rows.push(
-                row().key(format!("set-plugin-{i}")).w_full().gap(8.0).center_y()
-                    .child(text(format!("{} v{}", e.manifest.name, e.manifest.version))
-                        .key(format!("set-plugin-name-{i}")).font(type_::BODY).color(tk.text))
-                    .child(text(badges).key(format!("set-plugin-perms-{i}"))
-                        .font(type_::LABEL).color(tk.text_secondary))
-                    .child(el().key(format!("set-plugin-spacer-{i}")).grow(1.0))
-                    .child(text(if enabled { t.on } else { t.off })
-                        .key(format!("set-plugin-toggle-{i}")).font(type_::LABEL)
-                        .color(if enabled { tk.text } else { tk.text_secondary })
-                        .px(8.0).py(3.0).radius(radius::SM).fill(tk.selection)
-                        .on_press(move |st: &mut State| {
-                            crate::plugins::lock_plugins(&st.plugins)
-                                .set_enabled(&name, !enabled);
-                        })),
-            );
-        }
-        for (i, err) in p.load_errors.iter().enumerate() {
-            plugin_rows.push(text(err.clone()).key(format!("set-plugin-err-{i}"))
-                .font(type_::LABEL).color(tk.danger));
-        }
-        plugin_rows.push(settings_note(t.note_plugins, tk));
-        body = body.child(settings_section("set-plugins", t.plugins_sec, plugin_rows, tk));
+/// Plugins tab: discovered registry (desktop, wasmtime host); wasm shows an
+/// explanatory note only.
+#[cfg(desktop)]
+fn settings_tab_plugins(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    let p = crate::plugins::lock_plugins(&s.plugins);
+    let mut plugin_rows: Vec<El> = Vec::new();
+    if p.entries.is_empty() {
+        plugin_rows.push(settings_note(t.no_plugins, tk));
     }
-    #[cfg(not(desktop))]
-    {
-        body = body.child(settings_section("set-plugins", t.plugins_sec, vec![
-            settings_note(t.plugins_wasm_note, tk),
-        ], tk));
+    for (i, e) in p.entries.iter().enumerate() {
+        let name = e.manifest.name.clone();
+        let enabled = e.enabled;
+        let badges = e.permission_labels().iter()
+            .map(|l| if l == "none" { String::from(t.perm_none) } else { l.clone() })
+            .collect::<Vec<_>>()
+            .join(", ");
+        plugin_rows.push(
+            row().key(format!("set-plugin-{i}")).w_full().gap(8.0).center_y()
+                .child(text(format!("{} v{}", e.manifest.name, e.manifest.version))
+                    .key(format!("set-plugin-name-{i}")).font(type_::BODY).color(tk.text))
+                .child(text(badges).key(format!("set-plugin-perms-{i}"))
+                    .font(type_::LABEL).color(tk.text_secondary))
+                .child(el().key(format!("set-plugin-spacer-{i}")).grow(1.0))
+                .child(text(if enabled { t.on } else { t.off })
+                    .key(format!("set-plugin-toggle-{i}")).font(type_::LABEL)
+                    .color(if enabled { tk.text } else { tk.text_secondary })
+                    .px(8.0).py(3.0).radius(radius::SM).fill(tk.selection)
+                    .on_press(move |st: &mut State| {
+                        crate::plugins::lock_plugins(&st.plugins)
+                            .set_enabled(&name, !enabled);
+                    })),
+        );
     }
+    for (i, err) in p.load_errors.iter().enumerate() {
+        plugin_rows.push(text(err.clone()).key(format!("set-plugin-err-{i}"))
+            .font(type_::LABEL).color(tk.danger));
+    }
+    plugin_rows.push(settings_note(t.note_plugins, tk));
+    card_list(vec![settings_section("set-plugins", t.plugins_sec, plugin_rows, tk)])
+}
 
-    // 7. Shortcuts: generated from the central SHORTCUTS table (the same
-    // source that binds the window-level handlers in `handle_shortcut`).
+/// Plugins tab on wasm.
+#[cfg(not(desktop))]
+fn settings_tab_plugins(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    card_list(vec![settings_section("set-plugins", t.plugins_sec, vec![
+        settings_note(t.plugins_wasm_note, tk),
+    ], tk)])
+}
+
+/// Shortcuts tab: generated from the central SHORTCUTS table (the same
+/// source that binds the window-level handlers in `handle_shortcut`).
+fn settings_tab_shortcuts(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
     let mut key_rows = vec![settings_info_row(
         "set-keys-note", t.shortcuts_note_label,
         String::from(t.shortcuts_note_value), tk),
@@ -4676,29 +4752,24 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
             tk,
         ));
     }
-    body = body.child(settings_section("set-keys", t.shortcuts_sec, key_rows, tk));
+    card_list(vec![settings_section("set-keys", t.shortcuts_sec, key_rows, tk)])
+}
 
-    // 8. About.
-    body = body.child(settings_section("set-about", t.about, vec![
+/// System tab (EdgeEver "system" → noter "About").
+fn settings_tab_about(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    card_list(vec![settings_section("set-about", t.about, vec![
         settings_info_row("set-about-ver", t.version, env!("CARGO_PKG_VERSION").to_string(), tk),
         settings_info_row("set-about-desc", t.description,
             String::from(t.about_desc), tk),
         settings_info_row("set-about-url", t.source,
             "https://github.com/springeye/noter".to_string(), tk),
-    ], tk));
+    ], tk)])
+}
 
-    col().key("settings-pane").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(tk.card)
-        .child(row().key("settings-head").w_full().gap(8.0).center_y()
-            .child(text(s.t().settings_title).key("settings-title")
-                .font(type_::SECTION).color(tk.text_secondary))
-            .child(el().key("settings-head-spacer").grow(1.0))
-            .child(text(s.t().close).key("settings-close").font(type_::LABEL)
-                .color(tk.text_secondary).px(10.0).py(4.0)
-                .on_press(|st: &mut State| st.settings_open = false)))
-        .child(el().key("settings-scroll").w_full().grow(1.0).min_h(0.0)
-            .radius(radius::SM).fill(tk.control_track).padding(8.0)
-            .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
+/// Wrap section cards in the scrollable content column.
+fn card_list(cards: Vec<El>) -> El {
+    col().key("settings-body").w_full().gap(8.0).children(cards)
 }
 
 /// Aggregated todo view (mockup todos.html): page header + segmented filter

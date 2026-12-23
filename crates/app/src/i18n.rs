@@ -35,18 +35,9 @@ pub struct Tr {
     #[cfg_attr(desktop, allow(dead_code))]
     pub synced: &'static str,
     // -- sync connection panel ----------------------------------------------
-    /// Superseded by the login-card redesign (kept for parity with the
-    /// dictionary shape; the old panel header copy is no longer rendered).
-    #[allow(dead_code)]
-    pub connect_server: &'static str,
-    #[allow(dead_code)]
-    pub collapse: &'static str,
-    pub login_tagline: &'static str,
     pub server_hint: &'static str,
-    pub server: &'static str,
     pub email: &'static str,
     pub password: &'static str,
-    pub signed_in_switch: &'static str,
     pub sign_in: &'static str,
     pub sign_out: &'static str,
     pub conflict_files_title: &'static str,
@@ -88,6 +79,10 @@ pub struct Tr {
     // -- settings: sync ---------------------------------------------------------
     pub sync_sec: &'static str,
     pub server_address: &'static str,
+    /// Sync-section status row label.
+    pub sync_status: &'static str,
+    /// Sync-section "sync immediately" button.
+    pub sync_now: &'static str,
     pub auto_sync: &'static str,
     pub sync_interval: &'static str,
     pub data_directory: &'static str,
@@ -360,14 +355,9 @@ pub const EN: Tr = Tr {
     sync_failed_retry: "Sync failed (click to retry)",
     sync_chip: "Sync",
     synced: "Synced",
-    connect_server: "Connect sync server",
-    collapse: "Collapse",
-    login_tagline: "Notes & tasks, synced end to end",
     server_hint: "Enter the address of your self-hosted sync server",
-    server: "Server",
     email: "Email",
     password: "Password",
-    signed_in_switch: "Signed in; sign in again to switch accounts",
     sign_in: "Sign in",
     sign_out: "Sign out",
     conflict_files_title: "Conflict files (a copy kept on both the local side and the server):",
@@ -404,6 +394,8 @@ pub const EN: Tr = Tr {
     note_editor: "The autosave interval is the disk write-back debounce and takes effect immediately. Tab width sets the tab stop width of code blocks (preview code blocks and editor code fences).",
     sync_sec: "Sync",
     server_address: "Server address",
+    sync_status: "Status",
+    sync_now: "Sync now",
     auto_sync: "Auto sync",
     sync_interval: "Sync interval",
     data_directory: "Data directory",
@@ -563,14 +555,9 @@ pub const ZH: Tr = Tr {
     sync_failed_retry: "同步失败（点击重试）",
     sync_chip: "同步",
     synced: "已同步",
-    connect_server: "连接同步服务器",
-    collapse: "收起",
-    login_tagline: "笔记与任务，端到端同步",
     server_hint: "填写你的自托管同步服务器地址",
-    server: "服务器",
     email: "邮箱",
     password: "密码",
-    signed_in_switch: "已登录；再次登录可切换账号",
     sign_in: "登录",
     sign_out: "退出登录",
     conflict_files_title: "冲突文件（本地与服务器各保留了一份副本）：",
@@ -607,6 +594,8 @@ pub const ZH: Tr = Tr {
     note_editor: "自动保存间隔即磁盘写回的去抖时间，立即生效。Tab 宽度设定代码块的制表位宽度（预览代码块与编辑器代码围栏）。",
     sync_sec: "同步",
     server_address: "服务器地址",
+    sync_status: "状态",
+    sync_now: "立即同步",
     auto_sync: "自动同步",
     sync_interval: "同步间隔",
     data_directory: "数据目录",
