@@ -248,11 +248,14 @@ pub(crate) fn load_theme_packs(home: &std::path::Path) -> Vec<ThemePack> {
 /// Resolve the active token table: built-in Light / Dark by the theme
 /// preference, then a selected theme pack's overrides on top (a chosen pack
 /// wins over the built-in preference; an unknown pack name falls back to
-/// the built-in table).
+/// the built-in table), then the user-chosen accent preset on top of that
+/// (the settings-page 主色调 choice wins over everything — it re-derives
+/// `on_accent` by contrast; `accent` = `None` keeps the table untouched).
 pub(crate) fn effective_tokens(
     dark: bool,
     theme_pack: Option<&str>,
     packs: &[ThemePack],
+    accent: Option<Color>,
 ) -> TokenTable {
     let mut tk = builtin_tokens(dark);
     if let Some(sel) = theme_pack {
@@ -261,7 +264,61 @@ pub(crate) fn effective_tokens(
             pack.overrides.apply(&mut tk);
         }
     }
+    apply_accent_override(&mut tk, accent);
     tk
+}
+
+// --- User-selectable accent presets (settings page 主色调) -------------------
+
+/// One accent preset: a stable id persisted in `.noter-settings.json` plus a
+/// light-variant and dark-variant hex (each checked against its matching
+/// built-in base by the `accent_presets_meet_contrast_rules` test).
+pub(crate) struct AccentPreset {
+    pub id: &'static str,
+    pub light: &'static str,
+    pub dark: &'static str,
+}
+
+/// The preset palette offered in the settings page. The first entry is the
+/// built-in amber family (same values as the base token tables), so picking
+/// it is visually identical to "默认" but persists an explicit choice.
+pub(crate) const ACCENT_PRESETS: &[AccentPreset] = &[
+    AccentPreset { id: "amber", light: "#D97706", dark: "#F59E0B" },
+    AccentPreset { id: "amber-bright", light: "#B45309", dark: "#FBBF24" },
+    AccentPreset { id: "green", light: "#15803D", dark: "#22C55E" },
+    AccentPreset { id: "blue", light: "#2563EB", dark: "#3B82F6" },
+    AccentPreset { id: "violet", light: "#7C3AED", dark: "#8B5CF6" },
+    AccentPreset { id: "rose", light: "#E11D48", dark: "#F43F5E" },
+    AccentPreset { id: "cyan", light: "#0891B2", dark: "#06B6D4" },
+    AccentPreset { id: "stone", light: "#57534E", dark: "#A8A29E" },
+];
+
+/// Look up a preset by its persisted id and resolve its hex for the active
+/// light/dark base. Unknown ids (hand-edited settings file) yield `None` and
+/// the caller falls back to the built-in accent.
+pub(crate) fn accent_preset_color(id: &str, dark: bool) -> Option<Color> {
+    let p = ACCENT_PRESETS.iter().find(|p| p.id == id)?;
+    rune::hex(if dark { p.dark } else { p.light })
+}
+
+/// Text color drawn over an accent fill: black or white, whichever measures
+/// the higher WCAG contrast against the accent.
+pub(crate) fn on_accent_for(accent: Color) -> Color {
+    if contrast_ratio(accent, Color::WHITE) >= contrast_ratio(accent, Color::BLACK) {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    }
+}
+
+/// Apply a user-chosen accent on top of a resolved table: override `accent`
+/// and re-derive `on_accent`. `None` keeps the table untouched (built-in /
+/// theme-pack accent).
+pub(crate) fn apply_accent_override(tk: &mut TokenTable, accent: Option<Color>) {
+    if let Some(c) = accent {
+        tk.accent = c;
+        tk.on_accent = on_accent_for(c);
+    }
 }
 
 // --- WCAG 2.x contrast validation -------------------------------------------
@@ -411,6 +468,48 @@ mod tests {
                     if dark { "dark" } else { "light" });
             }
         }
+    }
+
+    /// Every accent preset meets the accent contrast rule on its matching
+    /// built-in base (light hex vs the light page background, dark hex vs
+    /// the dark one), and the derived on_accent is the higher-contrast of
+    /// black/white against the preset accent.
+    #[test]
+    fn accent_presets_meet_contrast_rules() {
+        for dark in [false, true] {
+            let base = builtin_tokens(dark);
+            for p in ACCENT_PRESETS {
+                let accent = accent_preset_color(p.id, dark).expect("valid preset hex");
+                let mut tk = base;
+                apply_accent_override(&mut tk, Some(accent));
+                eprintln!("{:5} {:>12}: {:5.2}:1",
+                    if dark { "dark" } else { "light" }, p.id,
+                    contrast_ratio(accent, tk.background));
+                assert!(contrast_ratio(accent, tk.background) >= 3.0,
+                    "preset {} ({}) fails the accent rule", p.id,
+                    if dark { "dark" } else { "light" });
+                // on_accent derivation: the chosen side must beat 4.5:1 and
+                // must not be the lower-contrast side.
+                let on = tk.on_accent;
+                assert!(contrast_ratio(accent, on) >= 4.5,
+                    "preset {} on_accent below 4.5:1", p.id);
+                assert_eq!(on, on_accent_for(accent));
+            }
+        }
+    }
+
+    /// effective_tokens: an accent override wins over a theme pack's accent
+    /// and re-derives on_accent; `None` (and an unknown preset id at the
+    /// caller level) leaves the resolved table untouched.
+    #[test]
+    fn effective_tokens_applies_accent_override() {
+        let packs: Vec<ThemePack> = Vec::new();
+        let accent = accent_preset_color("blue", false).expect("preset");
+        let mut tk = effective_tokens(false, None, &packs, Some(accent));
+        assert_eq!(tk.accent.r, accent.r);
+        assert_eq!(tk.on_accent, on_accent_for(accent));
+        let untouched = effective_tokens(false, None, &packs, None);
+        assert_eq!(untouched.accent, builtin_tokens(false).accent);
     }
 
     /// Translucent foregrounds are composited over the background before

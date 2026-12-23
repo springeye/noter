@@ -1408,6 +1408,12 @@ struct Settings {
     /// Selected theme pack name (None = built-in Light/Dark/system theme);
     /// a chosen pack overrides the built-in token table.
     theme_pack: Option<String>,
+    /// Accent preset id (`crate::theme::ACCENT_PRESETS`, e.g. "amber");
+    /// None = the theme's built-in accent. Applied on top of the resolved
+    /// token table (winning over theme packs) with `on_accent` re-derived
+    /// by contrast; theme switching (light/dark) keeps the choice and each
+    /// base resolves its own variant hex.
+    accent: Option<String>,
     body_font: u8,
     lang: u8,
     editor_font: u8,
@@ -1448,6 +1454,7 @@ impl Default for Settings {
             // value persists and wins.
             theme: 1,
             theme_pack: None,
+            accent: None,
             body_font: 1,
             lang: 0,
             editor_font: 1,
@@ -3214,7 +3221,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         2 => true,
         _ => cx.system_dark(),
     };
-    let tk = theme::effective_tokens(dark, s.settings.theme_pack.as_deref(), &s.theme_packs);
+    // Accent resolution: the settings-page 主色调 preset (None = built-in
+    // accent); the preset wins over theme packs, each base resolves its own
+    // light/dark variant hex. Unknown persisted ids fall back to None.
+    let accent = s.settings.accent.as_deref()
+        .and_then(|id| theme::accent_preset_color(id, dark));
+    let tk = theme::effective_tokens(dark, s.settings.theme_pack.as_deref(), &s.theme_packs, accent);
     let [top, right, bottom, left] = cx.safe_area();
 
     col().w_full().h_full().fill(tk.background)
@@ -3229,7 +3241,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .children(if s.settings_open {
             // settings page fills the main area (sidebar tree kept).
             Some(el().key("settings").grow(1.0).h_full()
-                .child(settings_pane(s, tk)))
+                .child(settings_pane(s, tk, dark)))
         } else if s.todo_view {
             // Todo aggregate view fills the main area (sidebar tree kept).
             Some(el().key("todos").grow(1.0).h_full().child(todo_pane(s, tk)))
@@ -3624,7 +3636,7 @@ fn settings_section(key: &'static str, title: &'static str, rows: Vec<El>, tk: T
 
 /// Settings page: eight sections filling the main area. Visual language
 /// follows the design-system MASTER cards/pills (same tokens as the panes).
-fn settings_pane(s: &State, tk: TokenTable) -> El {
+fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
     let t = s.t();
     let g = &s.settings;
     let mut body = col().key("settings-body").w_full().gap(8.0);
@@ -3634,6 +3646,37 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
         settings_opt_row("set-theme", t.theme,
             &[t.follow_system, t.light, t.dark], g.theme as usize,
             |g, i| g.theme = i as u8, tk),
+        // Accent presets (主色调): a "default" pill restoring the theme's
+        // built-in accent plus one swatch per preset (resolved for the
+        // active light/dark base). The active swatch gets a text-colored
+        // outline; the accent override is applied on top of the resolved
+        // token table app-wide (on_accent re-derived by contrast).
+        row().key("set-accent").w_full().gap(8.0).center_y()
+            .child(text(t.accent_color).key("set-accent-label")
+                .font(type_::LABEL).color(tk.text_secondary).w(120.0))
+            .child(row().key("set-accent-pills").gap(6.0).center_y()
+                .child(text(t.builtin).key("set-accent-default").font(type_::LABEL)
+                    .color(if g.accent.is_none() { tk.accent } else { tk.text_secondary })
+                    .px(8.0).py(3.0).radius(radius::SM)
+                    .fill(if g.accent.is_none() { tk.control_track } else { Color::TRANSPARENT })
+                    .hover(row_hover(tk))
+                    .hover_motion(hover_in(), hover_out())
+                    .on_press(|st: &mut State| st.set_settings(|gg| gg.accent = None)))
+                .children(theme::ACCENT_PRESETS.iter().map(|p| {
+                    let id = p.id;
+                    let active = g.accent.as_deref() == Some(id);
+                    let swatch = theme::accent_preset_color(id, dark)
+                        .unwrap_or(tk.accent);
+                    el().key(format!("set-accent-{id}")).w(22.0).h(22.0)
+                        .radius(radius::SM).fill(swatch)
+                        .border(if active { 2.0 } else { 1.0 },
+                            if active { tk.text } else { tk.border })
+                        .hover_border(tk.text)
+                        .hover_motion(hover_in(), hover_out())
+                        .on_press(move |st: &mut State| {
+                            st.set_settings(|gg| gg.accent = Some(String::from(id)))
+                        })
+                }).collect::<Vec<_>>())),
         settings_opt_row("set-body-font", t.body_font,
             &[t.small, t.medium, t.large], g.body_font as usize,
             |g, i| g.body_font = i as u8, tk),

@@ -73,6 +73,7 @@ pub struct Tr {
     pub large: &'static str,
     pub theme_pack: &'static str,
     pub builtin: &'static str,
+    pub accent_color: &'static str,
     pub note_lang_font: &'static str,
     pub note_theme_packs: &'static str,
     // -- settings: editor ------------------------------------------------------
@@ -342,6 +343,7 @@ pub const EN: Tr = Tr {
     large: "Large",
     theme_pack: "Theme pack",
     builtin: "Built-in",
+    accent_color: "Accent color",
     note_lang_font: "Body font size and language are persisted only this milestone; applying them to UI copy and rendering is deferred.",
     note_theme_packs: "Theme packs are scanned once at startup from <data directory>/themes/*.json (desktop only). Unknown token names are ignored with a warning; a file with an invalid hex/oklch color is skipped. Contrast is validated per WCAG 2.x (body/text/text_secondary >= 4.5:1, accent >= 3:1 against the background): a pack failing it is tinted red, warned below the list and never applied.",
     editor_sec: "Editor",
@@ -515,6 +517,7 @@ pub const ZH: Tr = Tr {
     large: "大",
     theme_pack: "主题包",
     builtin: "内置",
+    accent_color: "主色调",
     note_lang_font: "正文字号与语言当前仅持久化保存，应用到界面文案与渲染推迟到后续版本。",
     note_theme_packs: "主题包在启动时从 <数据目录>/themes/*.json 扫描一次（仅桌面端）。未知 token 名称会忽略并告警；hex/oklch 颜色非法的文件会被跳过。对比度按 WCAG 2.x 校验（body/text/text_secondary 对背景 ≥ 4.5:1，accent ≥ 3:1）：不达标的主题包显示为红色、在列表下方告警且永不应用。",
     editor_sec: "编辑器",
