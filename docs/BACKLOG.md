@@ -49,3 +49,33 @@ These are tracked here as reminders only; they must not leak into M1 work.
 | SECURITY.md contact email is a placeholder — replace | Repo audit | Reporters cannot reach a real inbox for security disclosures; must be fixed before any public release. |
 | CHANGELOG v0.1.0 tag not yet created; Discussions not yet enabled (issue template references it) | Repo audit | Issue template links to a nonexistent Discussions tab; tag needed for release tooling. Low effort, do before first release. |
 | CORS browser-side cross-port behavior not yet empirically verified (desktop path verified; wasm demo makes no API calls) | Web test | Unverified assumption in the deployment story. If CORS is misconfigured, the web client can't reach the server; needs a live cross-port test once the web demo calls the API. |
+
+## Bug investigations (open)
+
+| Item | Source | Impact |
+|------|--------|--------|
+| Clicks dead after maximize/restore via the native titlebar button (Windows); drag-resize is unaffected and a programmatic maximize (`MoveWindow`/`ShowWindow`) does not reproduce; restart recovers; process stays alive with no panic | User-reported desktop session, 2026-12-23 | Core interaction reliability: after toggling maximize/restore once, the whole window stops responding to clicks until relaunch. Blocking for daily desktop use. |
+
+### Maximize/restore click-freeze — investigation notes (2026-12-23)
+
+Static audit of the pinned rune rev (`02cee232`), read-only; no dynamic debugging was run.
+
+What was ruled out or narrowed down:
+
+- `WM_SIZE` handling in `rune-window/src/win32/wndproc.rs` always emits `WindowEvent::Resized` for `SIZE_MAXIMIZED` / `SIZE_RESTORED`, the same event path a drag resize uses — so the resize event itself reaches the runtime on the broken path too.
+- The synchronized drag-resize machine (`rune-host/src/window/win32/resize_sync/`) only runs inside the `WM_ENTERSIZEMOVE` modal loop, which a maximize toggle does not enter; it is unrelated.
+- The maximize button lives in rune's host-drawn chrome (`rune-host/src/window/chrome.rs` -> `toggle_maximized` -> `Window::set_maximized`, a window-flags update deferred to the event-loop thread). The click that triggers it is an ordinary client click on a rune-drawn element, with `SetCapture` taken on button-down (`rune-window/src/win32/pointer.rs`).
+
+Leading hypotheses (unconfirmed):
+
+1. Pointer press/capture bookkeeping is left inconsistent when the window moves/resizes under the cursor between `WM_LBUTTONDOWN` and `WM_LBUTTONUP` of the titlebar-button click itself. This fits all three observations: a drag resize involves no click pair on the window content, a programmatic maximize involves no click at all, and only the button path breaks.
+2. A single-shot resize (maximize emits one `WM_SIZE`, unlike a drag's continuous stream) may leave hit-test/interaction geometry stale (interaction stamps keyed on `hit_geom_gen` + `nodes_gen` + `hover_paused`), so clicks test against pre-maximize rects. Would also explain "visually maximized but clicks do nothing".
+3. Per-monitor DPI refit on maximize (`should_refit_maximized_on_dpi_change`) if the maximized monitor differs in scale factor.
+
+Suggested next steps (rune side, needs a live desktop session):
+
+- Log `WM_LBUTTONDOWN`/`WM_LBUTTONUP`, `capture_count`, and `GetCapture()` around a titlebar maximize toggle; compare the pointer-event stream before/after.
+- Check whether the very first click after the toggle is eaten once (a stuck press pair) or all clicks are dead (stale hit-test geometry / hover paused).
+- Test with the keyboard maximize shortcut instead of the button to separate the click-pair hypothesis from the resize hypothesis.
+
+App-layer status: no viable workaround found in `crates/app` — noter uses a plain `AppSpec` and has no access to window pointer state or the interaction cache; the `poll` hook cannot reset runtime input state. Recorded here pending a rune-side fix.

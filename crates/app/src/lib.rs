@@ -157,6 +157,10 @@ fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     // panel → Tasks view → Settings page. Everything below the closed layer
     // stays open for the next press.
     if ev.key == Key::Escape {
+        if s.mkdir.is_some() {
+            s.mkdir = None;
+            return true;
+        }
         if s.rename.is_some() {
             s.rename = None;
             return true;
@@ -197,6 +201,12 @@ fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     // While the rename overlay is open, its modal takes typing (autofocus
     // field); the capture phase routes only Enter (confirm) — Esc is
     // handled by the ladder above.
+    if s.mkdir.is_some() {
+        if ev.key == Key::Enter {
+            s.mkdir_confirm();
+            return true;
+        }
+    }
     if s.rename.is_some() {
         if ev.key == Key::Enter {
             s.rename_confirm();
@@ -226,56 +236,86 @@ fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
-/// One selectable row in the sidebar tree (built from the loaded library).
+/// One row in the sidebar tree: the "All notes" root, directory nodes
+/// (derived from note-path prefixes; `ghost` rows are pending empty
+/// directories that materialize with their first note) and the `.trash`
+/// pseudo-entry. Notes never appear as tree rows (EdgeEver convention:
+/// the middle column lists them).
 struct TreeRow {
     key: String,
     label: String,
     depth: f32,
-    dir: bool,
-    /// Renders muted + struck-through style (the `.trash` node).
+    /// The "All notes" virtual root (key ""). A click clears the list scope.
+    all: bool,
+    /// Pending empty directory: rendered weakly until its first note lands.
+    ghost: bool,
+    /// Direct-child note count (the root counts every note).
+    count: u32,
+    /// Renders muted style (the `.trash` node).
     trash: bool,
 }
 
-/// Build the tree rows for a sorted list of note paths: one row per ancestor
-/// directory (first time it appears) plus one row per file, then the folded
-/// `.trash` pseudo-entry.
-fn build_tree(paths: &[String]) -> Vec<TreeRow> {
-    let mut rows = Vec::new();
+/// Build the tree rows for a sorted list of note paths: the "All notes"
+/// root, one row per directory (sorted so parents precede children), ghost
+/// rows for pending empty directories, then the `.trash` pseudo-entry.
+/// Files are never rows.
+fn build_tree(paths: &[String], pending: &[String]) -> Vec<TreeRow> {
     let mut dirs: Vec<String> = Vec::new();
     for path in paths {
         let segs: Vec<&str> = path.split('/').collect();
         for d in 1..segs.len() {
             let dir = segs[..d].join("/");
             if !dirs.contains(&dir) {
-                dirs.push(dir.clone());
-                rows.push(TreeRow {
-                    key: dir.clone(),
-                    label: segs[d - 1].to_string(),
-                    depth: (d - 1) as f32,
-                    dir: true,
-                    trash: false,
-                });
+                dirs.push(dir);
             }
         }
+    }
+    for p in pending {
+        if !dirs.contains(p) {
+            dirs.push(p.clone());
+        }
+    }
+    // A parent path always sorts before its children ("a" < "a/b").
+    dirs.sort();
+    let mut rows = vec![TreeRow {
+        key: String::new(),
+        label: String::new(),
+        depth: 0.0,
+        all: true,
+        ghost: false,
+        count: paths.len() as u32,
+        trash: false,
+    }];
+    for dir in &dirs {
+        let prefix = format!("{dir}/");
+        // Ghost when no note lives under the prefix: the directory is a
+        // pending placeholder that has not materialized on disk.
+        let ghost = !paths.iter().any(|p| p.starts_with(&prefix));
         rows.push(TreeRow {
-            key: path.clone(),
-            label: segs.last().copied().unwrap_or(path).to_string(),
-            depth: (segs.len().saturating_sub(1)) as f32,
-            dir: false,
+            key: dir.clone(),
+            label: dir.rsplit('/').next().unwrap_or(dir).to_owned(),
+            depth: (dir.split('/').count() - 1) as f32,
+            all: false,
+            ghost,
+            count: paths
+                .iter()
+                .filter(|p| parent_dir(p).as_deref() == Some(dir.as_str()))
+                .count() as u32,
             trash: false,
         });
     }
     rows.push(TreeRow {
-        key: ".trash".to_string(),
-        label: ".trash".to_string(),
+        key: String::from(".trash"),
+        label: String::from(".trash"),
         depth: 0.0,
-        dir: true,
+        all: false,
+        ghost: false,
+        count: 0,
         trash: true,
     });
     rows
 }
 
-// ---------------------------------------------------------------------------
 // Note list column (EdgeEver-style middle pane): pure helpers.
 // ---------------------------------------------------------------------------
 
@@ -354,12 +394,13 @@ enum ListSort {
     Updated,
 }
 
-/// A right-click menu target. `Dir`/`File` are tree rows, `Card` is a note
-/// list card, `TrashItem` a soft-deleted path.
+/// A right-click menu target. `Dir`/`GhostDir` are tree rows, `Card` is a
+/// note list card, `TrashItem` a soft-deleted path.
 #[derive(Clone, PartialEq, Eq)]
 enum Ctx {
     Dir(String),
-    File(String),
+    /// Pending empty directory (no backing notes yet).
+    GhostDir(String),
     Card(String),
     TrashItem(String),
 }
@@ -510,6 +551,13 @@ struct State {
     ctx: Option<Ctx>,
     /// Open rename overlay (path + input), if any.
     rename: Option<RenameData>,
+    /// Pending empty directories (paths) shown as ghost tree rows until
+    /// their first note materializes them on disk; persisted in Settings.
+    pending_dirs: Vec<String>,
+    /// New-subdirectory overlay: parent directory + name input, if any.
+    mkdir: Option<(String, TextEdit)>,
+    /// Right-press "delete directory" two-step confirm armed?
+    dir_del_arm: bool,
     /// Outline rail visible? (collapsible)
     outline_open: bool,
     /// Outline row the user last clicked (highlight only; see the outline
@@ -1247,6 +1295,10 @@ struct Settings {
     auto_sync: bool,
     /// Route C pseudo-WYSIWYG Markdown decorations in the editor.
     wysiwyg: bool,
+    /// Pending empty directories shown as ghost rows in the tree; they
+    /// disappear once their first note lands (or the user deletes them).
+    #[cfg_attr(desktop, serde(default, skip_serializing_if = "Vec::is_empty"))]
+    pending_dirs: Vec<String>,
     /// AI provider 0/1/2 = OpenAI-compatible / Anthropic / Ollama (form only
     /// this milestone: no calls are made yet).
     ai_provider: u8,
@@ -1273,6 +1325,7 @@ impl Default for Settings {
             sync_interval: 3,
             auto_sync: true,
             wysiwyg: true,
+            pending_dirs: Vec::new(),
             ai_provider: 0,
             ai_base_url: String::new(),
             ai_model: String::new(),
@@ -1365,7 +1418,8 @@ fn init_desktop() -> Option<State> {
     }
 
     let selected = notes.first().map(|n| n.path.clone());
-    let tree = build_tree(&md_paths);
+    let settings = load_settings();
+    let tree = build_tree(&md_paths, &settings.pending_dirs);
     let last_rev = notes
         .first()
         .map(|n| n.text.content_revision())
@@ -1394,7 +1448,6 @@ fn init_desktop() -> Option<State> {
             .build()
             .expect("sync runtime"),
     );
-    let settings = load_settings();
     if let Ok(mut core) = save.lock() {
         core.debounce = Duration::from_millis(settings.autosave_ms);
     }
@@ -1451,6 +1504,9 @@ fn init_desktop() -> Option<State> {
         scratch: TextEdit::new(String::new()),
         notes,
         tree,
+        pending_dirs: settings.pending_dirs.clone(),
+        mkdir: None,
+        dir_del_arm: false,
         filter: TaskFilter::All,
         trash_open: false,
         trash_items: Vec::new(),
@@ -1518,7 +1574,10 @@ impl State {
             selected,
             scratch: TextEdit::new(String::new()),
             notes,
-            tree: build_tree(&paths),
+            tree: build_tree(&paths, &[]),
+            pending_dirs: Vec::new(),
+            mkdir: None,
+            dir_del_arm: false,
             filter: TaskFilter::All,
             trash_open: false,
             trash_items: Vec::new(),
@@ -1630,8 +1689,7 @@ impl State {
             path: path.clone(),
             text: TextEdit::new(String::from("# Untitled\n")),
         });
-        let paths: Vec<String> = self.notes.iter().map(|n| n.path.clone()).collect();
-        self.tree = build_tree(&paths);
+        self.rebuild_tree();
         self.reload_mtimes();
         if dir.is_some() {
             self.list_dir = dir;
@@ -1647,6 +1705,120 @@ impl State {
             Some(d) if d != ".trash" => Some(d.to_string()),
             _ => None,
         }
+    }
+
+    /// Rebuild the tree rows from the note cache + pending empty
+    /// directories; prunes pending dirs a new note has materialized.
+    fn rebuild_tree(&mut self) {
+        let paths: Vec<String> = self.notes.iter().map(|n| n.path.clone()).collect();
+        let before = self.pending_dirs.len();
+        self.pending_dirs.retain(|d| {
+            let prefix = format!("{d}/");
+            !paths.iter().any(|p| p.starts_with(&prefix))
+        });
+        if self.pending_dirs.len() != before {
+            self.settings.pending_dirs = self.pending_dirs.clone();
+            #[cfg(desktop)]
+            save_settings(&self.settings);
+        }
+        self.tree = build_tree(&paths, &self.pending_dirs);
+    }
+
+    // -- pending (ghost) directories ----------------------------------------
+
+    /// Create a pending subdirectory under `parent`. The disk backend only
+    /// creates directories when writing files (and empty directories would
+    /// not survive a library re-scan), so the empty directory lives in
+    /// `pending_dirs` (persisted in Settings) and renders as a weak ghost
+    /// row until its first note materializes it on disk.
+    fn create_subdir(&mut self, parent: &str, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || name.contains('/') {
+            return;
+        }
+        let child = if parent.is_empty() {
+            String::from(name)
+        } else {
+            format!("{parent}/{name}")
+        };
+        let prefix = format!("{child}/");
+        if self
+            .pending_dirs
+            .iter()
+            .any(|d| *d == child || d.starts_with(&prefix))
+        {
+            return;
+        }
+        if self.notes.iter().any(|n| n.path.starts_with(&prefix)) {
+            return;
+        }
+        self.pending_dirs.push(child);
+        self.pending_dirs.sort();
+        self.settings.pending_dirs = self.pending_dirs.clone();
+        #[cfg(desktop)]
+        save_settings(&self.settings);
+        self.rebuild_tree();
+    }
+
+    /// Rename a pending directory (its own segment only). Real notes are
+    /// never affected: pending directories do not contain any.
+    fn rename_pending_dir(&mut self, old: &str, new_name: &str) {
+        let new_name = new_name.trim();
+        if new_name.is_empty() || new_name.contains('/') {
+            return;
+        }
+        let new_dir = match parent_dir(old) {
+            Some(d) => format!("{d}/{new_name}"),
+            None => String::from(new_name),
+        };
+        let new_prefix = format!("{new_dir}/");
+        if self
+            .pending_dirs
+            .iter()
+            .any(|d| *d == new_dir || d.starts_with(&new_prefix))
+        {
+            return;
+        }
+        let old_prefix = format!("{old}/");
+        for d in self.pending_dirs.iter_mut() {
+            if *d == old {
+                *d = new_dir.clone();
+            } else if d.starts_with(&old_prefix) {
+                *d = format!("{new_dir}/{}", &d[old_prefix.len()..]);
+            }
+        }
+        self.pending_dirs.sort();
+        self.settings.pending_dirs = self.pending_dirs.clone();
+        #[cfg(desktop)]
+        save_settings(&self.settings);
+        self.rebuild_tree();
+    }
+
+    /// Drop a pending directory (and any pending children). No disk effect:
+    /// nothing was ever written for it.
+    fn delete_pending_dir(&mut self, dir: &str) {
+        let prefix = format!("{dir}/");
+        self.pending_dirs
+            .retain(|d| *d != dir && !d.starts_with(&prefix));
+        self.settings.pending_dirs = self.pending_dirs.clone();
+        #[cfg(desktop)]
+        save_settings(&self.settings);
+        self.rebuild_tree();
+    }
+
+    /// Open the new-subdirectory overlay targeting `parent`.
+    fn begin_new_dir(&mut self, parent: String) {
+        self.mkdir = Some((parent, TextEdit::new(String::new())));
+    }
+
+    /// New-subdirectory overlay Enter: register the pending directory.
+    fn mkdir_confirm(&mut self) {
+        let Some((parent, edit)) = self.mkdir.take() else { return };
+        let name = edit.text.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        self.create_subdir(&parent, &name);
     }
 
     /// Cached mtime of a note path (0 = unknown, e.g. wasm demo notes).
@@ -1938,7 +2110,11 @@ impl State {
             return;
         }
         if r.is_dir {
-            self.rename_dir(&r.old, &name);
+            if self.pending_dirs.iter().any(|d| *d == r.old) {
+                self.rename_pending_dir(&r.old, &name);
+            } else {
+                self.rename_dir(&r.old, &name);
+            }
             return;
         }
         let new_path = match parent_dir(&r.old) {
@@ -2022,8 +2198,7 @@ impl State {
                 e.0 = new.to_string();
             }
         }
-        let paths: Vec<String> = self.notes.iter().map(|n| n.path.clone()).collect();
-        self.tree = build_tree(&paths);
+        self.rebuild_tree();
         #[cfg(desktop)]
         if self.selected.as_deref() == Some(new) {
             if let Some(h) = &self.sync {
@@ -2069,6 +2244,25 @@ impl State {
         for (old, new) in under.iter().zip(targets.iter()) {
             self.apply_rename(old, new);
         }
+        // Move pending ghost children along with the real directory.
+        let old_prefix = format!("{dir}/");
+        let moved: Vec<(String, String)> = self
+            .pending_dirs
+            .iter()
+            .filter(|d| d.starts_with(&old_prefix))
+            .map(|d| (d.clone(), format!("{{new_prefix}}{}", &d[old_prefix.len()..])))
+            .collect();
+        if !moved.is_empty() {
+            for (old_p, new_p) in moved {
+                if let Some(d) = self.pending_dirs.iter_mut().find(|d| **d == old_p) {
+                    *d = new_p;
+                }
+            }
+            self.pending_dirs.sort();
+            self.settings.pending_dirs = self.pending_dirs.clone();
+            #[cfg(desktop)]
+            save_settings(&self.settings);
+        }
     }
 
     /// Delete a directory: soft-delete every note under its prefix.
@@ -2084,6 +2278,14 @@ impl State {
                 .collect();
             for p in under {
                 self.delete_note(&p);
+            }
+            // Drop pending ghost children under the deleted prefix (the
+            // notes are already in the trash; nothing keeps the folder).
+            if self.pending_dirs.iter().any(|d| *d == dir || d.starts_with(&prefix)) {
+                self.pending_dirs
+                    .retain(|d| *d != dir && !d.starts_with(&prefix));
+                self.settings.pending_dirs = self.pending_dirs.clone();
+                save_settings(&self.settings);
             }
         }
         #[cfg(not(desktop))]
@@ -2120,14 +2322,13 @@ impl State {
     // -- Ctrl+K path-search panel ------------------------------------------
 
     /// Library paths matching the panel query (case-insensitive substring;
-    /// an empty query lists every note). Sources the tree's file rows so
-    /// paths pulled by sync but never opened still appear.
+    /// an empty query lists every note). Sources the note cache so paths
+    /// pulled by sync but never opened still appear.
     fn search_matches(&self) -> Vec<String> {
         let q = self.search_edit.text.trim().to_lowercase();
-        self.tree
+        self.notes
             .iter()
-            .filter(|r| !r.dir && !r.trash)
-            .map(|r| r.key.clone())
+            .map(|n| n.path.clone())
             .filter(|p| q.is_empty() || p.to_lowercase().contains(&q))
             .collect()
     }
@@ -2438,7 +2639,7 @@ impl State {
                 }
             }
         }
-        self.tree = build_tree(&md);
+        self.rebuild_tree();
         self.reload_mtimes();
         if added {
             crate::plugins::lock_plugins(&self.plugins)
@@ -2902,6 +3103,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .children(ctx_overlay(s, tk).map(|o| el().key("ctx-host").w_full().pb(6.0).child(o)))
         .children(rename_overlay(s, tk).map(|o| el().key("rename-host").w_full().pb(6.0).child(o)))
+        .children(mkdir_overlay(s, tk).map(|o| el().key("mkdir-host").w_full().pb(6.0).child(o)))
 }
 
 /// Top bar: brand wordmark, mode switcher (segmented group), sync status
@@ -3622,14 +3824,13 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
                 .child(body.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))))
 }
 
-/// Left pane: the note tree built from the loaded library; click opens a note.
-/// Top: search box (opens the Ctrl+K panel) + "New note" primary action, per
-/// design mockups/workspace.html. Desktop adds an inline per-note soft-delete
-/// button and an expandable `.trash` section (list + restore + whole-trash
-/// "Empty" with a two-step confirm). wasm keeps the trash section folded (no
-/// disk backend).
+/// Left pane: the notebook tree (EdgeEver convention) — an "All notes"
+/// root, one row per directory (ghost rows for pending empty ones) and the
+/// `.trash` entry. Notes never appear here: the middle column lists them.
+/// Top: search box (opens the Ctrl+K panel) + "New note" primary action,
+/// per design mockups/workspace.html. The `.trash` node carries the
+/// whole-trash "Empty" button behind a two-step confirm (desktop).
 fn sidebar(s: &State, tk: TokenTable) -> El {
-    #[cfg_attr(not(desktop), allow(unused_variables))]
     let t = s.t();
     // Search box: a button styled as the mockup's muted rounded input; press
     // opens the Ctrl+K panel (rune text fields cannot filter the tree live).
@@ -3660,28 +3861,35 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         );
     let mut list = col().key("tree").w_full().gap(2.0).padding(8.0);
     for item in &s.tree {
-        let selected = s.selected.as_deref() == Some(item.key.as_str());
-        let label_color = if item.trash { tk.text_secondary } else { tk.text };
-        let prefix = if item.dir {
-            if item.trash && !s.trash_open { "▸ " } else { "▾ " }
+        let scope = s.list_dir.as_deref();
+        let selected = if item.all {
+            scope.is_none()
+        } else if item.trash {
+            scope == Some(".trash")
         } else {
-            "  "
+            scope == Some(item.key.as_str())
+        };
+        let prefix = if item.trash {
+            if s.trash_open { "▾ " } else { "▸ " }
+        } else {
+            ""
         };
         let row_key = item.key.clone();
-        let is_file = !item.dir && !item.trash;
         let is_trash = item.trash;
-        // Directory click scopes the note list column; the trash node both
-        // toggles its section and points the list column at the trash.
+        let is_all = item.all;
+        let is_ghost = item.ghost;
+        let count = item.count;
+        let label_color = if is_ghost || is_trash { tk.text_secondary } else { tk.text };
+        // A directory click scopes the note list column; the "All notes"
+        // root clears the scope; the trash node toggles its scope.
         let mut row = row().key(format!("tree-{}", item.key)).w_full().h(30.0)
             .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
             .radius(6.0)
             .hover(tk.muted)
             .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| {
-                if is_file {
-                    st.list_dir = parent_dir(&row_key);
-                    st.select_note(&row_key);
-                    st.outline_sel = None;
+                if is_all {
+                    st.list_dir = None;
                 } else if is_trash {
                     #[cfg(desktop)]
                     st.trash_toggle();
@@ -3693,23 +3901,35 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                     st.list_dir = Some(row_key.clone());
                 }
             });
-        // Right-click menu target (desktop and wasm demo alike).
+        // Right-press menu on directory rows (the root and the trash node
+        // have none).
         let ctx_key = item.key.clone();
         row = row.on_secondary_press(move |st: &mut State, _p: PointerPress, _tx: &mut Tx| {
-            if is_file {
-                st.ctx = Some(Ctx::File(ctx_key.clone()));
-            } else if is_trash {
-                // No menu on the trash node.
+            if is_all || is_trash {
+                // No menu on the root and trash nodes.
             } else {
-                st.ctx = Some(Ctx::Dir(ctx_key.clone()));
+                st.dir_del_arm = false;
+                if is_ghost {
+                    st.ctx = Some(Ctx::GhostDir(ctx_key.clone()));
+                } else {
+                    st.ctx = Some(Ctx::Dir(ctx_key.clone()));
+                }
             }
         })
             .child(text(format!("{prefix}{}", item.label))
                 .truncate()
-                .font(if item.dir { TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }) }
-                      else { TextStyle::new(13.0, if selected { 600.0 } else { 400.0 }) })
+                .font(TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }))
                 .color(if selected { tk.text } else { label_color }));
-        if is_trash {
+        if is_ghost {
+            row = row.child(text(t.dir_empty).key(format!("ghost-{}", item.key))
+                .font(type_::LABEL).color(tk.text_secondary));
+        }
+        if !is_trash {
+            // Note-count badge (direct children; the root counts every note).
+            row = row.child(el().key(format!("count-spacer-{}", item.key)).grow(1.0))
+                .child(text(format!("{count}")).key(format!("count-{}", item.key))
+                    .font(type_::LABEL).color(tk.text_secondary));
+        } else {
             row = row.child(el().key("trash-spacer").grow(1.0));
             #[cfg(desktop)]
             if s.trash_open {
@@ -3724,42 +3944,11 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                     .on_press(|st: &mut State| st.empty_trash()));
             }
         }
-        // Inline soft-delete affordance (rune has no context menus).
-        #[cfg(desktop)]
-        if is_file {
-            let del_key = item.key.clone();
-            row = row.child(el().key(format!("del-spacer-{}", item.key)).grow(1.0))
-                .child(text("✕").key(format!("del-{}", item.key)).font(type_::LABEL)
-                    .color(tk.text_secondary).px(6.0)
-                    .on_press(move |st: &mut State| st.delete_note(&del_key)));
-        }
         list = list.child(row);
     }
-    // Expanded trash section: one row per soft-deleted note with a restore
-    // action. Single-item hard delete is not offered — DiskBackend only
-    // exposes the whole-trash `purge`; per-path purging is deferred.
-    #[cfg(desktop)]
-    if s.trash_open {
-        if s.trash_items.is_empty() {
-            list = list.child(text(t.trash_empty_note).key("trash-empty-note")
-                .font(type_::LABEL).color(tk.text_secondary));
-        }
-        for (i, p) in s.trash_items.iter().enumerate() {
-            let restore_path = p.clone();
-            list = list.child(
-                row().key(format!("trash-item-{i}")).w_full().h(28.0)
-                    .pl(24.0).pr(8.0).gap(6.0).center_y()
-                    .child(text(p.clone()).key(format!("trash-item-label-{i}"))
-                        .font(type_::BODY).color(tk.text_secondary))
-                    .child(el().key(format!("trash-item-spacer-{i}")).grow(1.0))
-                    .child(text(t.restore).key(format!("trash-restore-{i}"))
-                        .font(type_::LABEL).color(tk.accent).px(6.0)
-                        .on_press(move |st: &mut State| {
-                            st.restore_note(restore_path.clone())
-                        })),
-            );
-        }
-    }
+    // Soft-deleted notes surface as cards in the list column's trash scope
+    // (restore lives on the card context menu) — the tree itself never
+    // lists notes.
     // (Plugin panels deliberately do not render in the tree column: the
     // demo plugin's "Outline" sidebar panel and its envelope log used to
     // appear as foreign rows under the tree. Plugin info lives in the
@@ -3965,16 +4154,60 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
                     let d = d.clone();
                     move |st: &mut State| st.create_note_in(Some(d.clone()))
                 }))
+                .child(ctx_item(String::from(t.ctx_new_subdir), "ctx-newdir", tk, {
+                    let d = d.clone();
+                    move |st: &mut State| st.begin_new_dir(d.clone())
+                }))
+                .child(ctx_item(String::from(t.ctx_rename), "ctx-rename", tk, {
+                    let d = d.clone();
+                    move |st: &mut State| st.begin_rename_dir(d.clone())
+                }))
+                .child(ctx_item(
+                    if s.dir_del_arm {
+                        String::from(t.confirm_q)
+                    } else {
+                        String::from(t.ctx_delete)
+                    },
+                    "ctx-delete",
+                    tk,
+                    {
+                        let d = d.clone();
+                        move |st: &mut State| {
+                            if st.dir_del_arm {
+                                // Confirmed: every note under the prefix goes
+                                // to the trash; pending ghost children drop.
+                                st.dir_del_arm = false;
+                                st.delete_dir(&d);
+                                if st.pending_dirs.iter().any(|p| *p == d) {
+                                    st.delete_pending_dir(&d);
+                                }
+                            } else {
+                                // First press: re-open the menu armed.
+                                st.dir_del_arm = true;
+                                st.ctx = Some(Ctx::Dir(d.clone()));
+                            }
+                        }
+                    },
+                ));
+        }
+        Ctx::GhostDir(d) => {
+            menu = menu
+                .child(text(format!("{d}/")).key("ctx-target").font(type_::SECTION)
+                    .color(tk.text_secondary).px(8.0).py(3.0))
+                .child(ctx_item(String::from(t.ctx_new_note_here), "ctx-new", tk, {
+                    let d = d.clone();
+                    move |st: &mut State| st.create_note_in(Some(d.clone()))
+                }))
                 .child(ctx_item(String::from(t.ctx_rename), "ctx-rename", tk, {
                     let d = d.clone();
                     move |st: &mut State| st.begin_rename_dir(d.clone())
                 }))
                 .child(ctx_item(String::from(t.ctx_delete), "ctx-delete", tk, {
                     let d = d.clone();
-                    move |st: &mut State| st.delete_dir(&d)
+                    move |st: &mut State| st.delete_pending_dir(&d)
                 }));
         }
-        Ctx::File(p) | Ctx::Card(p) => {
+        Ctx::Card(p) => {
             menu = menu
                 .child(ctx_item(String::from(t.ctx_open), "ctx-open", tk, {
                     let p = p.clone();
@@ -4038,6 +4271,42 @@ fn rename_overlay(s: &State, tk: TokenTable) -> Option<El> {
                     .child(text(t.rename_hint).key("rename-hint")
                         .font(type_::SECTION).color(tk.text_secondary))
                     .child(text(target).key("rename-target")
+                        .font(type_::SECTION).color(tk.text_secondary)),
+            ),
+    )
+}
+
+/// New-subdirectory overlay: a small modal card with the pre-filled parent
+/// path and a name field. Enter confirms and Esc cancels — both routed
+/// through `handle_shortcut`'s capture-phase branch; a click outside just
+/// cancels.
+fn mkdir_overlay(s: &State, tk: TokenTable) -> Option<El> {
+    let (parent, edit) = s.mkdir.as_ref()?;
+    let t = s.t();
+    let target = if parent.is_empty() {
+        String::from("/")
+    } else {
+        format!("{parent}/")
+    };
+    Some(
+        row().key("mkdir-overlay").w_full().justify_center()
+            .child(
+                el().key("mkdir-card").w_full().max_w(420.0).padding(16.0).gap(8.0)
+                    .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+                    .modal(false, |st: &mut State| st.mkdir = None)
+                    .child(text(t.new_dir_title).key("mkdir-title")
+                        .font(type_::SECTION).color(tk.text_secondary))
+                    .child(text_input(edit, type_::BODY)
+                        .key("mkdir-input").autofocus()
+                        .w_full().h(32.0).px(10.0).radius(radius::SM)
+                        .fill(tk.control_track).color(tk.text)
+                        .on_edit(|st: &mut State| match st.mkdir.as_mut() {
+                            Some((_, e)) => e,
+                            None => &mut st.scratch,
+                        }))
+                    .child(text(t.rename_hint).key("mkdir-hint")
+                        .font(type_::SECTION).color(tk.text_secondary))
+                    .child(text(target).key("mkdir-target")
                         .font(type_::SECTION).color(tk.text_secondary)),
             ),
     )
@@ -4511,5 +4780,56 @@ mod list_helpers_tests {
         );
         s.list_sort_desc = false;
         assert_eq!(s.list_paths().first().map(String::as_str), Some("top.md"));
+    }
+
+    /// The tree lists directories only (notes never appear as rows), the
+    /// "All notes" root first, counts are direct children, ghost rows mark
+    /// pending empty directories and `.trash` stays last.
+    #[test]
+    fn tree_lists_directories_only() {
+        let paths = vec![
+            String::from("b/one.md"),
+            String::from("a/b/deep.md"),
+            String::from("top.md"),
+        ];
+        let pending = vec![String::from("b/c")];
+        let rows = build_tree(&paths, &pending);
+        assert!(rows.first().unwrap().all, "the all-notes root is the first row");
+        assert!(rows.iter().all(|r| r.key.is_empty() || r.key == ".trash" || !r.key.ends_with(".md")), "no file rows in the tree");
+        let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["", "a", "a/b", "b", "b/c", ".trash"],
+            "sorted dirs with parents before children, trash last"
+        );
+        let ab = rows.iter().find(|r| r.key == "a/b").unwrap();
+        assert_eq!(ab.count, 1);
+        assert!(!ab.ghost);
+        let bc = rows.iter().find(|r| r.key == "b/c").unwrap();
+        assert!(bc.ghost, "a pending dir without notes is a ghost row");
+        assert_eq!(bc.count, 0);
+        assert!(rows.last().unwrap().trash);
+    }
+
+    /// create_subdir registers a pending ghost directory; renaming and
+    /// deleting it only move/remove the pending entry.
+    #[test]
+    fn pending_subdir_lifecycle() {
+        let mut s = State::init();
+        s.pending_dirs.clear();
+        s.mkdir = Some((String::from("zzq"), TextEdit::new(String::from("  notes "))));
+        s.mkdir_confirm();
+        assert_eq!(s.pending_dirs, vec![String::from("zzq/notes")]);
+        assert!(s.tree.iter().any(|r| r.key == "zzq/notes" && r.ghost));
+        s.rename = Some(RenameData {
+            old: String::from("zzq/notes"),
+            edit: TextEdit::new(String::from("docs")),
+            is_dir: true,
+        });
+        s.rename_confirm();
+        assert_eq!(s.pending_dirs, vec![String::from("zzq/docs")]);
+        s.delete_pending_dir("zzq/docs");
+        assert!(s.pending_dirs.is_empty());
+        assert!(!s.tree.iter().any(|r| r.key == "zzq/docs"));
     }
 }
