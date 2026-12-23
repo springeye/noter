@@ -157,10 +157,19 @@ pub struct Tr {
     /// Superseded by the search box + actions redesign (kept for parity).
     #[allow(dead_code)]
     pub contents: &'static str,
-    pub search_placeholder: &'static str,
+    /// Live sidebar filter placeholder (tree column): filters notebooks by
+    /// title substring, case-insensitive.
+    pub filter_notebooks_placeholder: &'static str,
+    /// Live list column filter placeholder: filters notes by title
+    /// substring, case-insensitive.
+    pub filter_notes_placeholder: &'static str,
     /// Superseded by the list-header search redesign (kept for parity).
     #[allow(dead_code)]
     pub search_hint: &'static str,
+    /// Still referenced by the Ctrl+K overlay's future copy; the sidebar
+    /// boxes now use the live-filter placeholders. Kept for parity.
+    #[allow(dead_code)]
+    pub search_placeholder: &'static str,
     pub new_note: &'static str,
     pub confirm_q: &'static str,
     pub empty_trash_btn: &'static str,
@@ -424,6 +433,8 @@ pub const EN: Tr = Tr {
     empty_done: "No completed tasks yet.",
     contents: "Contents",
     search_placeholder: "Search title or path…",
+    filter_notebooks_placeholder: "Filter notebooks…",
+    filter_notes_placeholder: "Filter notes…",
     search_hint: "Matches titles and paths (or press Ctrl+K)",
     new_note: "New note",
     confirm_q: "Confirm?",
@@ -612,6 +623,8 @@ pub const ZH: Tr = Tr {
     empty_done: "还没有已完成的任务。",
     contents: "目录",
     search_placeholder: "搜索标题或路径…",
+    filter_notebooks_placeholder: "筛选笔记本…",
+    filter_notes_placeholder: "筛选笔记…",
     search_hint: "匹配标题与路径（或按 Ctrl+K）",
     new_note: "新建笔记",
     confirm_q: "确认？",

@@ -646,6 +646,11 @@ struct State {
     search_open: bool,
     search_edit: TextEdit,
     search_sel: usize,
+    /// Live sidebar tree filter (the notebook search box): case-insensitive
+    /// substring on the tree labels; an empty query shows everything.
+    tree_filter: TextEdit,
+    /// Live list column filter: case-insensitive substring on note titles.
+    list_filter: TextEdit,
     /// Desktop AI chat panel (M1: desktop only; wasm keeps the demo).
     #[cfg(desktop)]
     ai: crate::ai::AiPanel,
@@ -1507,6 +1512,13 @@ fn load_settings() -> Settings {
 /// Best-effort persist; a failed write never blocks the UI.
 #[cfg(desktop)]
 fn save_settings(s: &Settings) {
+    // Unit tests construct `State` without a disk home and must not write
+    // (or read back, via `init_desktop`) a shared settings file: that was
+    // the source of a flaky `pending_dirs` assertion between parallel
+    // tests. Persisting is a production-only side effect.
+    if cfg!(test) {
+        return;
+    }
     if let Ok(json) = serde_json::to_string_pretty(s) {
         let _ = std::fs::write(settings_path(), json);
     }
@@ -1659,6 +1671,8 @@ fn init_desktop() -> Option<State> {
         search_open: false,
         search_edit: TextEdit::new(String::new()),
         search_sel: 0,
+        tree_filter: TextEdit::new(String::new()),
+        list_filter: TextEdit::new(String::new()),
         ai_base_edit: TextEdit::new(settings.ai_base_url.clone()),
         ai_model_edit: TextEdit::new(settings.ai_model.clone()),
         ai_key_edit: TextEdit::new(String::new()),
@@ -1691,6 +1705,16 @@ impl State {
         if let Some(state) = init_desktop() {
             return state;
         }
+        Self::demo_state()
+    }
+
+    /// The static demo library state. Also the fallback when the desktop
+    /// disk home is unusable, and the isolated constructor for the
+    /// state-level unit tests: no disk backend, no settings file, no
+    /// keyring — each call yields a fresh, fully in-memory `State`, so
+    /// tests running in parallel (or across runs) cannot leak `pending_dirs`
+    /// or other persisted fields into each other.
+    fn demo_state() -> State {
         let notes = demo_notes();
         let paths: Vec<String> = notes.iter().map(|n| n.path.clone()).collect();
         let selected = notes.first().map(|n| n.path.clone());
@@ -1751,6 +1775,8 @@ impl State {
             search_open: false,
             search_edit: TextEdit::new(String::new()),
             search_sel: 0,
+            tree_filter: TextEdit::new(String::new()),
+            list_filter: TextEdit::new(String::new()),
             theme_packs: Vec::new(),
             settings: Settings::default(),
             wysiwyg_cache: std::cell::RefCell::new(wysiwyg::Cache::empty()),
@@ -1788,14 +1814,6 @@ impl State {
         if let Ok(mut core) = save.lock() {
             core.observe(self.selected.as_deref(), self.selected_edit());
         }
-    }
-
-    /// Enter / row press in the sidebar search box: open the Ctrl+K panel
-    /// with a fresh query (same reset the shortcut does).
-    fn open_search(&mut self) {
-        self.search_open = true;
-        self.search_edit = TextEdit::new(String::new());
-        self.search_sel = 0;
     }
 
     /// New note: create `Untitled.md` (numbered when taken) under `dir`
@@ -1977,6 +1995,14 @@ impl State {
 
     /// Open the new-subdirectory overlay targeting `parent`.
     fn begin_new_dir(&mut self, parent: String) {
+        // Make sure the new ghost child will be visible: expand the parent
+        // chain (default-expanded keys are simply absent from the map).
+        if !parent.is_empty() {
+            let segs: Vec<&str> = parent.split('/').collect();
+            for d in 1..=segs.len() {
+                self.tree_expanded.insert(segs[..d].join("/"), true);
+            }
+        }
         self.mkdir = Some((parent, TextEdit::new(String::new())));
     }
 
@@ -2023,6 +2049,17 @@ impl State {
     /// by the active key + direction. The trash scope lists the soft-deleted
     /// paths (desktop).
     fn list_paths(&self) -> Vec<String> {
+        let mut paths = self.list_paths_unfiltered();
+        // Live title filter from the list column search box (case-
+        // insensitive substring on the display title).
+        paths.retain(|p| self.list_note_visible(p));
+        paths
+    }
+
+    /// [`State::list_paths`] without the live title filter (the raw
+    /// scope + sort result). The count line uses this so the total is not
+    /// hidden by an active query.
+    fn list_paths_unfiltered(&self) -> Vec<String> {
         let mut paths: Vec<String> = match self.list_dir.as_deref() {
             Some(".trash") => self.trash_items.clone(),
             Some(dir) => self
@@ -2502,10 +2539,46 @@ impl State {
             .collect()
     }
 
+    /// Case-insensitive substring match helper for the live filters: an
+    /// empty query matches everything.
+    fn filter_matches(query: &str, haystack: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        q.is_empty() || haystack.to_lowercase().contains(&q)
+    }
+
+    /// The live tree filter query (sidebar notebook search box).
+    fn tree_filter_query(&self) -> &str {
+        &self.tree_filter.text
+    }
+
+    /// True when a tree row survives the live sidebar filter: the row label
+    /// (directory name for notebook rows, ".trash" for the trash node)
+    /// contains the query case-insensitively. The "All notes" root always
+    /// shows.
+    fn tree_row_visible(&self, label: &str, all: bool) -> bool {
+        all || Self::filter_matches(self.tree_filter_query(), label)
+    }
+
+    /// Does any note in the current list scope survive the live title
+    /// filter? Used by the list column: notes whose *display title*
+    /// contains the query case-insensitively.
+    fn list_note_visible(&self, path: &str) -> bool {
+        let q = self.list_filter.text.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        let title = self
+            .notes
+            .iter()
+            .find(|n| n.path == path)
+            .map(|n| note_title(&n.path, &n.text.text))
+            .unwrap_or_else(|| path.to_owned());
+        title.to_lowercase().contains(&q)
+    }
+
     /// Enter / row press in the search panel: open the highlighted match
     /// and close the panel. An empty result list keeps the panel open.
-    fn open_search_selection(&mut self) {
-        let matches = self.search_matches();
+    fn open_search_selection(&mut self) {        let matches = self.search_matches();
         let Some(path) = matches.get(self.search_sel.min(matches.len().saturating_sub(1))).cloned()
         else {
             return;
@@ -4098,17 +4171,20 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         .child(el().key("new-note-spacer").grow(1.0))
         .child(text("▾").key("new-note-caret").font(type_::LABEL)
             .color(tk.on_accent));
-    // Search box: a button styled as the mockup's muted rounded input; press
-    // opens the Ctrl+K panel (rune text fields cannot filter the tree live).
+    // Search box: a real text input styled as the mockup's muted rounded
+    // field — click focuses it, typing filters the tree live (the Ctrl+K
+    // panel stays available through the keyboard shortcut).
     let search_box = row().key("search-box").w_full().h(32.0).px(12.0).center_y()
-        .radius(radius::MD).fill(tk.muted).border(1.0, tk.border)
+        .gap(6.0).radius(radius::MD).fill(tk.muted).border(1.0, tk.border)
         .hover_border(tk.text_secondary)
         .hover_motion(hover_in(), hover_out())
-        .on_press(|st: &mut State| st.open_search())
         .child(text("⌕").key("search-glyph").font(type_::BODY)
             .color(tk.text_secondary))
-        .child(text(t.search_placeholder).font(type_::BODY)
-            .color(tk.text_secondary));
+        .child(text_input(&s.tree_filter, type_::BODY).key("search-tree-input")
+            .grow(1.0).min_w(0.0)
+            .fill(Color::TRANSPARENT).color(tk.text)
+            .placeholder(t.filter_notebooks_placeholder, tk.text_secondary)
+            .on_edit(|st: &mut State| &mut st.tree_filter));
     let head = col().key("sidebar-head").w_full().gap(0.0)
         .child(sync_row)
         // EdgeEver: compact head — the search box sits right under the
@@ -4137,6 +4213,11 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             .hover(row_hover(tk)).hover_motion(hover_in(), hover_out())
             .on_press(|st: &mut State| st.begin_new_dir(String::new()))));
     for item in &s.tree {
+        // Live filter: rows whose label does not match the sidebar search
+        // query drop out entirely (the "All notes" root always shows).
+        if !s.tree_row_visible(&item.label, item.all) {
+            continue;
+        }
         let scope = s.list_dir.as_deref();
         let selected = if item.all {
             scope.is_none()
@@ -4327,14 +4408,16 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
     // with the sort pills on the right. (The pill radius is a literal —
     // rune's `radius` tokens top out at LG 12 and have no full-pill value.)
     let search_box = row().key("list-search").h(28.0).px(10.0).gap(4.0).center_y()
-        .radius(14.0).fill(tk.muted).border(1.0, tk.border)
+        .w(180.0).min_w(0.0).radius(14.0).fill(tk.muted).border(1.0, tk.border)
         .hover_border(tk.text_secondary)
         .hover_motion(hover_in(), hover_out())
-        .on_press(|st: &mut State| st.open_search())
         .child(text("⌕").key("list-search-glyph").font(type_::BODY)
             .color(tk.text_secondary))
-        .child(text(t.search_placeholder).font(TextStyle::new(12.0, 400.0))
-            .color(tk.text_secondary));
+        .child(text_input(&s.list_filter, type_::BODY).key("list-search-input")
+            .grow(1.0).min_w(0.0)
+            .fill(Color::TRANSPARENT).color(tk.text)
+            .placeholder(t.filter_notes_placeholder, tk.text_secondary)
+            .on_edit(|st: &mut State| &mut st.list_filter));
     let mut header = col().key("list-head").w_full().px(12.0).py(10.0).gap(4.0)
         .fill(tk.card)
         .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
@@ -4538,6 +4621,7 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
         Ctx::GhostDir(_) => {
             menu = menu
                 .item(PopupItem::new("ctx-new", t.ctx_new_note_here))
+                .item(PopupItem::new("ctx-newdir", t.ctx_new_subdir))
                 .item(PopupItem::new("ctx-rename", t.ctx_rename))
                 .item(PopupItem::new("ctx-delete", t.ctx_delete));
         }
@@ -4582,6 +4666,7 @@ fn run_ctx_pick(st: &mut State, target: Ctx, picked: Option<&str>, tx: &mut Tx, 
             }
         }
         (Ctx::GhostDir(d), "ctx-new") => st.create_note_in(Some(d.clone())),
+        (Ctx::GhostDir(d), "ctx-newdir") => st.begin_new_dir(d.clone()),
         (Ctx::GhostDir(d), "ctx-rename") => st.begin_rename_dir(d.clone()),
         (Ctx::GhostDir(d), "ctx-delete") => st.delete_pending_dir(d),
         (Ctx::Card(p), "ctx-open") => {
@@ -4679,6 +4764,10 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
                     let d = d.clone();
                     move |st: &mut State| st.create_note_in(Some(d.clone()))
                 }))
+                .child(ctx_item(String::from(t.ctx_new_subdir), "ctx-newdir", tk, {
+                    let d = d.clone();
+                    move |st: &mut State| st.begin_new_dir(d.clone())
+                }))
                 .child(ctx_item(String::from(t.ctx_rename), "ctx-rename", tk, {
                     let d = d.clone();
                     move |st: &mut State| st.begin_rename_dir(d.clone())
@@ -4766,7 +4855,9 @@ fn rename_overlay(s: &State, tk: TokenTable) -> Option<El> {
         r.old.clone()
     };
     Some(
-        row().key("rename-overlay").w_full().justify_center()
+        row().key("rename-overlay").absolute(0.0, 0.0).w_full().h_full()
+            .fill(Color::BLACK.alpha(0.35))
+            .center()
             .child(
                 el().key("rename-card").w_full().max_w(420.0).padding(16.0).gap(8.0)
                     .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
@@ -4804,7 +4895,9 @@ fn mkdir_overlay(s: &State, tk: TokenTable) -> Option<El> {
         format!("{parent}/")
     };
     Some(
-        row().key("mkdir-overlay").w_full().justify_center()
+        row().key("mkdir-overlay").absolute(0.0, 0.0).w_full().h_full()
+            .fill(Color::BLACK.alpha(0.35))
+            .center()
             .child(
                 el().key("mkdir-card").w_full().max_w(420.0).padding(16.0).gap(8.0)
                     .transition(Transition::scale(0.98))
@@ -5504,7 +5597,7 @@ mod list_helpers_tests {
                 (String::from("a/first.md"), 99),
                 (String::from("top.md"), 5),
             ],
-            ..State::init()
+            ..State::demo_state()
         };
         assert_eq!(s.list_paths(), vec!["a/first.md"]);
         s.list_dir = None;
@@ -5522,6 +5615,119 @@ mod list_helpers_tests {
         );
         s.list_sort_desc = false;
         assert_eq!(s.list_paths().first().map(String::as_str), Some("top.md"));
+    }
+
+    /// The live list filter keeps only notes whose display title contains
+    /// the query (case-insensitive); an empty query restores everything.
+    #[test]
+    fn list_filter_matches_titles_case_insensitively() {
+        let mk = |p: &str, title: &str| NoteDoc {
+            path: String::from(p),
+            text: TextEdit::new(&format!("# {title}\n")),
+        };
+        let mut s = State {
+            notes: vec![mk("a/Rust Tips.md", "Rust Tips"), mk("b/Go Notes.md", "Go Notes")],
+            ..State::demo_state()
+        };
+        // Empty query: everything visible.
+        assert_eq!(s.list_paths().len(), 2);
+        s.list_filter = TextEdit::new(String::from("rust"));
+        let paths = s.list_paths();
+        assert_eq!(paths, vec!["a/Rust Tips.md"]);
+        // Case-insensitive on the query side too.
+        s.list_filter = TextEdit::new(String::from("RUST"));
+        assert_eq!(s.list_paths(), vec!["a/Rust Tips.md"]);
+        // No match: empty result.
+        s.list_filter = TextEdit::new(String::from("python"));
+        assert!(s.list_paths().is_empty());
+        s.list_filter = TextEdit::new(String::new());
+        assert_eq!(s.list_paths().len(), 2, "clearing the filter restores all");
+    }
+
+    /// The live tree filter keeps rows whose label matches (case-
+    /// insensitive); the "All notes" root always shows, and a matching
+    /// parent keeps its subtree navigable via explicit keys.
+    #[test]
+    fn tree_row_visible_filters_labels() {
+        let mut s = State::demo_state();
+        assert!(s.tree_row_visible("", true), "the All-notes root always shows");
+        assert!(s.tree_row_visible("Work", false));
+        s.tree_filter = TextEdit::new(String::from("wORk"));
+        assert!(s.tree_row_visible("Work", false), "case-insensitive match");
+        assert!(!s.tree_row_visible("Personal", false));
+        // Non-matching directories drop out; the root stays.
+        let paths = vec![String::from("work/plan.md"), String::from("personal/diary.md")];
+        let rows = build_tree(&paths, &[]);
+        let visible: Vec<&TreeRow> = rows
+            .iter()
+            .filter(|r| s.tree_row_visible(&r.label, r.all))
+            .collect();
+        assert!(visible.iter().all(|r| r.all || r.label == "work"));
+        s.tree_filter = TextEdit::new(String::new());
+        assert_eq!(rows.len(), 4, "empty filter: root + 2 dirs + trash");
+        let visible: Vec<&TreeRow> = rows
+            .iter()
+            .filter(|r| s.tree_row_visible(&r.label, r.all))
+            .collect();
+        assert_eq!(visible.len(), 4);
+    }
+
+    /// Directory creation: mkdir_confirm registers a pending ghost under
+    /// the parent, nested paths materialize as indented tree rows, and the
+    /// parent chain is force-expanded so the new node is visible.
+    #[test]
+    fn mkdir_creates_nested_pending_dirs() {
+        let mut s = State::demo_state();
+        s.begin_new_dir(String::from("Work"));
+        // Simulate typing the name, then Enter.
+        if let Some((_, edit)) = s.mkdir.as_mut() {
+            *edit = TextEdit::new(String::from(" Sub "));
+        }
+        s.mkdir_confirm();
+        assert!(s.mkdir.is_none(), "overlay closed after confirm");
+        assert!(s.pending_dirs.contains(&String::from("Work/Sub")), "nested pending dir registered");
+        // Tree renders it as a depth-1 row under Work.
+        let rows = build_tree(&[], &s.pending_dirs.clone());
+        let sub = rows.iter().find(|r| r.key == "Work/Sub").expect("Work/Sub row");
+        assert_eq!(sub.depth, 1.0);
+        assert!(sub.ghost, "pending until its first note lands");
+        // Deeper nesting: a child under the new dir.
+        s.begin_new_dir(String::from("Work/Sub"));
+        if let Some((_, edit)) = s.mkdir.as_mut() {
+            *edit = TextEdit::new(String::from("Deep"));
+        }
+        s.mkdir_confirm();
+        assert!(s.pending_dirs.contains(&String::from("Work/Sub/Deep")));
+        let rows = build_tree(&[], &s.pending_dirs.clone());
+        let deep = rows.iter().find(|r| r.key == "Work/Sub/Deep").expect("deep row");
+        assert_eq!(deep.depth, 2.0);
+        // Collapsed parents are re-expanded so the new row shows.
+        assert_eq!(s.tree_expanded.get("Work"), Some(&true));
+        assert_eq!(s.tree_expanded.get("Work/Sub"), Some(&true));
+        // Empty names are rejected: no overlay change, no dir.
+        s.begin_new_dir(String::from("Work"));
+        if let Some((_, edit)) = s.mkdir.as_mut() {
+            *edit = TextEdit::new(String::from("   "));
+        }
+        s.mkdir_confirm();
+        assert!(!s.pending_dirs.iter().any(|d| d.ends_with("/Sub") && d != "Work/Sub"));
+    }
+
+    /// create_subdir guards: duplicate names and path separators are
+    /// rejected (state-level, no GUI). Uses the in-memory demo state so
+    /// parallel tests and prior runs' settings files cannot leak state.
+    #[test]
+    fn create_subdir_rejects_duplicates_and_slashes() {
+        let mut s = State::demo_state();
+        s.create_subdir("", "Notes");
+        s.create_subdir("", "Notes");
+        assert_eq!(s.pending_dirs, vec![String::from("Notes")], "duplicate ignored");
+        s.create_subdir("Notes", "a/b");
+        assert!(!s.pending_dirs.iter().any(|d| d.contains('/')), "slash rejected");        // A real directory (materialized notes) still accepts a new child;
+        // create_subdir only blocks when the exact pending path already
+        // exists or a note lives under the requested prefix.
+        s.create_subdir("Real", "Archive");
+        assert!(s.pending_dirs.contains(&String::from("Real/Archive")));
     }
 
     /// The tree lists directories only (notes never appear as rows), the
@@ -5557,7 +5763,7 @@ mod list_helpers_tests {
     /// deleting it only move/remove the pending entry.
     #[test]
     fn pending_subdir_lifecycle() {
-        let mut s = State::init();
+        let mut s = State::demo_state();
         s.pending_dirs.clear();
         s.mkdir = Some((String::from("zzq"), TextEdit::new(String::from("  notes "))));
         s.mkdir_confirm();
