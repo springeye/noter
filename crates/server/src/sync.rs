@@ -1,15 +1,30 @@
 //! Sync API: push (change list -> verify/write/notify), pull (snapshot diff
-//! via the shared sync-engine core), SSE change signals.
+//! via the shared sync-engine core, or incremental via the change cursor),
+//! SSE change signals.
 //!
 //! Wire contract (see README "API Overview"):
 //! - push entry: {path, hash, size, content_base64, deleted}
 //! - push result: {path, ok, reason?}   (reason only on reject, extra field)
-//! - pull request: {snapshots: [{path, hash}]}
+//! - pull request: {snapshots: [{path, hash}], since_seq?}
 //! - pull response: {to_pull: [{path, hash, size, content_base64}],
-//!                   to_delete: [path], conflicts: [path]}
+//!                   to_delete: [path], conflicts: [path],
+//!                   max_seq?, changes?}
 //!   Conflicting paths appear in BOTH `conflicts` and `to_pull`: the client
 //!   downloads the server version, then materializes it as `xxx.conflict.md`
 //!   (keeping its local version) instead of overwriting.
+//!
+//! # Change cursor (backward compatible)
+//!
+//! Every accepted write also appends one row to the `changes` table with a
+//! monotonically increasing `seq`. Pull responses always carry `max_seq`
+//! (the user's current highest change seq) so a client can persist it as its
+//! cursor after the first (snapshot) sync. A pull request with `since_seq`
+//! gets only the changes with `seq > since_seq`: upserts land in `to_pull`,
+//! deletions in `to_delete`, `conflicts` stays empty (no server-side diff in
+//! incremental mode — the client diffs locally against its base). Without
+//! `since_seq` the endpoint behaves exactly as before (full snapshot
+//! comparison), so old clients are unaffected. New response fields are
+//! optional and unknown to old clients, which ignore them.
 
 #![forbid(unsafe_code)]
 
@@ -67,6 +82,11 @@ pub struct PullEntry {
 #[derive(Debug, Deserialize)]
 pub struct PullRequest {
     pub snapshots: Vec<PullEntry>,
+    /// Highest change seq the client has already seen. When present, the
+    /// response is incremental (only changes after this seq); when absent,
+    /// the full snapshot comparison runs (legacy behavior).
+    #[serde(default)]
+    pub since_seq: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +105,24 @@ pub struct PullResponse {
     /// not a clean update. Each path is ALSO present in `to_pull` so the
     /// client has the server copy for `xxx.conflict.md` materialization.
     pub conflicts: Vec<String>,
+    /// The user's current highest change seq. Always present (new servers);
+    /// optional so the struct documents that old servers omit it and clients
+    /// must tolerate a missing field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_seq: Option<i64>,
+    /// Change-log entries served in incremental mode (`since_seq` given):
+    /// raw list, ordered by seq. Omitted in snapshot mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<ChangeEntry>>,
+}
+
+/// One change-log entry as served in incremental pull responses.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeEntry {
+    pub seq: i64,
+    pub path: String,
+    /// `"upsert"` or `"delete"`.
+    pub op: String,
 }
 
 fn now_secs() -> i64 {
@@ -213,6 +251,9 @@ pub async fn push(
     Ok(Json(results))
 }
 
+/// Upsert file metadata and append one change-log row in a single
+/// transaction, so the change seq is allocated exactly once per accepted
+/// write and never without the metadata it describes.
 async fn upsert_meta(
     state: &SharedState,
     user_id: i64,
@@ -221,6 +262,8 @@ async fn upsert_meta(
     size: i64,
     deleted: bool,
 ) -> sqlx::Result<()> {
+    let op = if deleted { "delete" } else { "upsert" };
+    let mut tx = state.pool.begin().await?;
     sqlx::query(
         "INSERT INTO file_meta (user_id, path, hash, size, deleted, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6)
@@ -234,8 +277,16 @@ async fn upsert_meta(
     .bind(size)
     .bind(deleted)
     .bind(now_secs())
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    sqlx::query("INSERT INTO changes (user_id, path, op, created_at) VALUES ($1, $2, $3, $4)")
+        .bind(user_id)
+        .bind(path)
+        .bind(op)
+        .bind(now_secs())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -260,19 +311,119 @@ async fn load_meta(state: &SharedState, user_id: i64) -> sqlx::Result<Vec<MetaRo
         .collect())
 }
 
-/// POST /api/sync/pull — compare the client's snapshot against the server's
-/// metadata index using the shared `diff` core (empty base: presence rules).
-/// Deleted server files are not live snapshots, so paths the client still
-/// holds but that are deleted server-side come straight from `file_meta`.
+/// Current highest change seq for a user (0 when they have no changes yet).
+async fn current_max_seq(state: &SharedState, user_id: i64) -> sqlx::Result<i64> {
+    let row = sqlx::query("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM changes WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(&state.pool)
+        .await?;
+    Ok(row.get("max_seq"))
+}
+
+/// POST /api/sync/pull — two modes:
+/// - `since_seq` absent (legacy / first sync): full snapshot comparison of the
+///   client's snapshot against the metadata index via the shared `diff` core.
+/// - `since_seq` present: incremental — only the change-log rows after that
+///   seq are served (upserts -> `to_pull`, deletes -> `to_delete`).
+///
+/// Both modes return the user's current `max_seq` so the client can persist
+/// it as its change cursor. Deleted server files are not live snapshots, so
+/// paths the client still holds but that are deleted server-side come
+/// straight from `file_meta` (snapshot mode) or the change log (incremental).
 pub async fn pull(
     State(state): State<SharedState>,
     user: crate::auth::AuthUser,
     Json(req): Json<PullRequest>,
 ) -> Result<Json<PullResponse>, ApiError> {
-    let snapshot = &req.snapshots;
-    let meta = load_meta(&state, user.user_id)
+    let max_seq = current_max_seq(&state, user.user_id)
         .await
         .map_err(|e| server_error(e))?;
+
+    let mut resp = match req.since_seq {
+        Some(since) => pull_incremental(&state, user.user_id, since).await?,
+        None => pull_snapshot(&state, user.user_id, &req.snapshots).await?,
+    };
+    resp.max_seq = Some(max_seq);
+    Ok(Json(resp))
+}
+
+/// Incremental pull: fold the change log after `since_seq` into per-path
+/// last operations. Last op per path wins (a later upsert supersedes an
+/// earlier delete and vice versa).
+async fn pull_incremental(
+    state: &SharedState,
+    user_id: i64,
+    since_seq: i64,
+) -> Result<PullResponse, ApiError> {
+    let rows = sqlx::query(
+        "SELECT seq, path, op FROM changes WHERE user_id = $1 AND seq > $2 ORDER BY seq",
+    )
+    .bind(user_id)
+    .bind(since_seq)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| server_error(e))?;
+
+    let changes: Vec<ChangeEntry> = rows
+        .iter()
+        .map(|r| ChangeEntry {
+            seq: r.get("seq"),
+            path: r.get("path"),
+            op: r.get("op"),
+        })
+        .collect();
+
+    // Last operation per path decides what the client must do.
+    let mut last_op: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for c in &changes {
+        last_op.insert(c.path.as_str(), c.op.as_str());
+    }
+
+    let mut to_pull = Vec::new();
+    let mut to_delete: Vec<String> = Vec::new();
+    for (path, op) in last_op {
+        if op == "delete" {
+            to_delete.push(path.to_owned());
+            continue;
+        }
+        // Upsert: serve the current content. Metadata says live but disk
+        // disagrees -> treat as deleted so the client converges (same
+        // self-healing rule as snapshot mode).
+        match storage::read_file(state, user_id, path).await {
+            Some(content) => {
+                let hash = FileSnapshot::hash_content(&content);
+                to_pull.push(ToPull {
+                    path: path.to_owned(),
+                    hash,
+                    size: content.len() as u64,
+                    content_base64: B64.encode(&content),
+                });
+            }
+            None => to_delete.push(path.to_owned()),
+        }
+    }
+    to_delete.sort();
+    to_delete.dedup();
+
+    Ok(PullResponse {
+        to_pull,
+        to_delete,
+        // No server-side diff in incremental mode: the client diffs locally
+        // against its base, which is the authoritative conflict decision.
+        conflicts: Vec::new(),
+        max_seq: None,
+        changes: Some(changes),
+    })
+}
+
+/// Snapshot pull (legacy behavior, byte-for-byte compatible responses apart
+/// from the added `max_seq` field).
+async fn pull_snapshot(
+    state: &SharedState,
+    user_id: i64,
+    snapshot: &[PullEntry],
+) -> Result<PullResponse, ApiError> {
+    let meta = load_meta(state, user_id).await.map_err(|e| server_error(e))?;
 
     let client_snaps: Vec<FileSnapshot> = snapshot
         .iter()
@@ -302,7 +453,7 @@ pub async fn pull(
 
     for action in actions {
         match action {
-            Action::PullNew(s) => match storage::read_file(&state, user.user_id, &s.path).await {
+            Action::PullNew(s) => match storage::read_file(state, user_id, &s.path).await {
                 Some(content) => to_pull.push(ToPull {
                     path: s.path,
                     hash: s.hash,
@@ -317,7 +468,7 @@ pub async fn pull(
                 if let Some(m) = meta.iter().find(|m| m.path == path && !m.deleted) {
                     conflicts.push(path.clone());
                     // Server copy rides along in to_pull for .conflict.md.
-                    match storage::read_file(&state, user.user_id, &path).await {
+                    match storage::read_file(state, user_id, &path).await {
                         Some(content) => to_pull.push(ToPull {
                             path,
                             hash: m.hash.clone(),
@@ -342,7 +493,7 @@ pub async fn pull(
     to_delete.dedup();
     conflicts.sort();
 
-    Ok(Json(PullResponse { to_pull, to_delete, conflicts }))
+    Ok(PullResponse { to_pull, to_delete, conflicts, max_seq: None, changes: None })
 }
 
 /// GET /api/sync/sse — one bare "changed" event per push that lands for this

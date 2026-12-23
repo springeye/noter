@@ -72,6 +72,34 @@
 //! leaves the previous base in place, so the next run conservatively re-diffs
 //! and re-pushes — pushes are upserts, retries are safe.
 
+//! # Change cursor (incremental pull)
+//!
+//! After every successful sync the executor also persists the server's
+//! `max_seq` as a change cursor (same file as the base snapshot). Once a
+//! cursor exists, subsequent rounds send `since_seq` on pull: the server
+//! returns only the changed paths instead of diffing the whole snapshot set.
+//! The local `diff` against `base` still runs on the result, so an
+//! uncommitted local edit to a remotely-changed file still becomes a
+//! conflict (or a clean push) instead of being overwritten — the cursor
+//! only narrows what crosses the wire, never the decision logic.
+//!
+//! - Server response without `max_seq` (old server): the executor drops the
+//!   cursor and falls back to full snapshot mode from the next round on.
+//! - Any failure: base and cursor stay untouched (same semantics as base),
+//!   so the next run repeats the incremental pull from the same seq —
+//!   change-log reads are idempotent.
+//!
+//! # Performance
+//!
+//! Snapshot mode costs O(library) per pull: the server scans every
+//! `file_meta` row and the client sends its whole snapshot. Cursor mode
+//! costs O(changes since last sync) on both sides: the server reads only
+//! the new `changes` rows and the response carries only those paths. For a
+//! library of N files with C changes between syncs, a round drops from
+//! O(N) metadata rows + O(N) snapshot hashes on the wire to O(C); with a
+//! few thousand notes and a handful of edits per day that is the
+//! difference between scanning the whole store and touching a dozen rows.
+
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -116,12 +144,23 @@ pub struct SyncReport {
     pub conflicts: usize,
 }
 
-/// Wire shape of the persisted base snapshot.
+/// Wire shape of the persisted base snapshot (inside the `base` field of the
+/// v2 base file).
 #[derive(Debug, Serialize, Deserialize)]
 struct BaseEntry {
     path: String,
     hash: String,
     mtime: u64,
+}
+
+/// Wire shape of the persisted base file (v2): the base snapshot plus the
+/// change cursor. Legacy files (a bare array of [`BaseEntry`]) are accepted
+/// on read (cursor = none) and upgraded on the next save.
+#[derive(Debug, Serialize, Deserialize)]
+struct BaseFile {
+    base: Vec<BaseEntry>,
+    #[serde(default)]
+    cursor: Option<i64>,
 }
 
 /// Glues a local [`StorageBackend`], a [`noter_sync_client::SyncClient`] and
@@ -130,6 +169,9 @@ pub struct SyncExecutor<S: StorageBackend> {
     storage: S,
     client: noter_sync_client::SyncClient,
     base: Vec<FileSnapshot>,
+    /// Highest server change seq already applied (change-cursor protocol).
+    /// `None` = no cursor yet: pulls run in full snapshot mode.
+    cursor: Option<i64>,
 }
 
 impl<S: StorageBackend> SyncExecutor<S> {
@@ -137,13 +179,19 @@ impl<S: StorageBackend> SyncExecutor<S> {
     /// snapshot (`.noter-base.json`) if present. A missing base means "first
     /// sync ever": every local file is new, every remote file gets pulled.
     pub async fn attach(storage: S, client: noter_sync_client::SyncClient) -> Result<Self, SyncError> {
-        let base = load_base(&storage).await?;
-        Ok(Self { storage, client, base })
+        let (loaded_base, loaded_cursor) = load_base(&storage).await?;
+        Ok(Self { storage, client, base: loaded_base, cursor: loaded_cursor })
     }
 
     /// The current base snapshot (last synced state), in-memory copy.
     pub fn base(&self) -> &[FileSnapshot] {
         &self.base
+    }
+
+    /// The persisted change cursor (highest applied server change seq).
+    /// `None` = full snapshot mode on the next sync.
+    pub fn cursor(&self) -> Option<i64> {
+        self.cursor
     }
 
     /// Run one full sync round. On any error the base snapshot is left
@@ -159,13 +207,28 @@ impl<S: StorageBackend> SyncExecutor<S> {
         // 1. Local snapshot (base file excluded).
         let local = self.snapshot_local().await?;
 
-        // 2. Pull: remote content + deletions + conflict flags. Transport or
+        // 2. Pull: remote content + deletions + conflict flags. With a
+        //    cursor the pull is incremental (server returns only changes
+        //    after the cursor); without, full snapshot mode. Transport or
         //    API failure aborts here with the base untouched.
         let snapshots = local
             .iter()
             .map(|s| PullSnapshot { path: s.path.clone(), hash: s.hash.clone() })
             .collect();
-        let resp = self.client.pull(snapshots).await?;
+        let resp = match self.cursor {
+            Some(seq) => {
+                let resp = self.client.pull_since(snapshots, seq).await?;
+                if resp.max_seq.is_none() {
+                    // Server predates the cursor protocol: it answered with a
+                    // full snapshot diff anyway, so the round is still
+                    // correct — but drop the cursor (permanent fallback to
+                    // snapshot mode) since there is nothing to advance to.
+                    self.cursor = None;
+                }
+                resp
+            }
+            None => self.client.pull(snapshots).await?,
+        };
 
         // Remote content by path. Conflicting paths also ride in `to_pull`.
         let remote_content: BTreeMap<&str, &ToPull> =
@@ -317,8 +380,14 @@ impl<S: StorageBackend> SyncExecutor<S> {
         }
 
         // 6. Pull and push both succeeded: converge the base to the final
-        //    local state and persist it. This is the only place base changes.
-        save_base(&self.storage, &final_local).await?;
+        //    local state and persist it, and advance the cursor to the
+        //    server's max_seq (only when the server advertised one; snapshot
+        //    mode against an old server leaves the cursor as-is — None).
+        //    This is the only place base and cursor change.
+        if resp.max_seq.is_some() {
+            self.cursor = resp.max_seq;
+        }
+        save_base(&self.storage, &final_local, self.cursor).await?;
         self.base = final_local;
 
         Ok(report)
@@ -343,28 +412,49 @@ impl<S: StorageBackend> SyncExecutor<S> {
     }
 }
 
-/// Load the persisted base snapshot. Missing file → empty base (first sync).
-async fn load_base(storage: &impl StorageBackend) -> Result<Vec<FileSnapshot>, SyncError> {
+/// Load the persisted base snapshot and cursor. Missing file → empty base,
+/// no cursor (first sync). Legacy files (bare array of entries) decode with
+/// no cursor; v2 files are the [`BaseFile`] object.
+async fn load_base(storage: &impl StorageBackend) -> Result<(Vec<FileSnapshot>, Option<i64>), SyncError> {
     let bytes = match storage.read(BASE_FILE).await {
         Ok(bytes) => bytes,
-        Err(noter_storage::StorageError::NotFound(_)) => return Ok(Vec::new()),
+        Err(noter_storage::StorageError::NotFound(_)) => return Ok((Vec::new(), None)),
         Err(e) => return Err(e.into()),
     };
-    let entries: Vec<BaseEntry> = serde_json::from_slice(&bytes)
-        .map_err(|e| SyncError::BaseCorrupted(e.to_string()))?;
-    Ok(entries
-        .into_iter()
-        .map(|e| FileSnapshot { path: e.path, hash: e.hash, mtime: e.mtime })
-        .collect())
+    // v2 object first; fall back to the legacy bare-array shape.
+    let (entries, cursor) = if let Ok(file) = serde_json::from_slice::<BaseFile>(&bytes) {
+        (file.base, file.cursor)
+    } else {
+        let entries: Vec<BaseEntry> = serde_json::from_slice(&bytes)
+            .map_err(|e| SyncError::BaseCorrupted(e.to_string()))?;
+        (entries, None)
+    };
+    Ok((
+        entries
+            .into_iter()
+            .map(|e| FileSnapshot { path: e.path, hash: e.hash, mtime: e.mtime })
+            .collect(),
+        cursor,
+    ))
 }
 
-/// Serialize and persist the base snapshot at [`BASE_FILE`].
-async fn save_base(storage: &impl StorageBackend, base: &[FileSnapshot]) -> Result<(), SyncError> {
-    let entries: Vec<BaseEntry> = base
-        .iter()
-        .map(|s| BaseEntry { path: s.path.clone(), hash: s.hash.clone(), mtime: s.mtime })
-        .collect();
-    let json = serde_json::to_vec_pretty(&entries).expect("base snapshot serializes");
+/// Serialize and persist the base snapshot and cursor at [`BASE_FILE`]
+/// (v2 object shape). A rollback to a pre-cursor build would fail to parse
+/// this shape and report `BaseCorrupted` — deleting the base file then
+/// forces a clean full resync; no data is lost either way.
+async fn save_base(
+    storage: &impl StorageBackend,
+    base: &[FileSnapshot],
+    cursor: Option<i64>,
+) -> Result<(), SyncError> {
+    let file = BaseFile {
+        base: base
+            .iter()
+            .map(|s| BaseEntry { path: s.path.clone(), hash: s.hash.clone(), mtime: s.mtime })
+            .collect(),
+        cursor,
+    };
+    let json = serde_json::to_vec_pretty(&file).expect("base snapshot serializes");
     storage.write(BASE_FILE, &json).await?;
     Ok(())
 }

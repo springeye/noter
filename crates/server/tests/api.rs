@@ -105,7 +105,21 @@ async fn push_one(app: Router, token: &str, path: &str, content: Option<&str>) -
 }
 
 async fn pull(app: Router, token: &str, snapshots: Value) -> (StatusCode, Value) {
-    call(app, "POST", "/api/sync/pull", Some(token), Some(json!({ "snapshots": snapshots }))).await
+    pull_since(app, token, snapshots, None).await
+}
+
+/// Pull with an optional change cursor (`since_seq`).
+async fn pull_since(
+    app: Router,
+    token: &str,
+    snapshots: Value,
+    since_seq: Option<i64>,
+) -> (StatusCode, Value) {
+    let mut body = json!({ "snapshots": snapshots });
+    if let Some(seq) = since_seq {
+        body["since_seq"] = json!(seq);
+    }
+    call(app, "POST", "/api/sync/pull", Some(token), Some(body)).await
 }
 
 #[sqlx::test]
@@ -258,6 +272,105 @@ async fn push_pull_roundtrip(pool: sqlx::PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["to_pull"].as_array().unwrap().len(), 0);
     assert_eq!(body["conflicts"].as_array().unwrap().len(), 0);
+}
+
+/// Snapshot pulls carry `max_seq` so a first sync can establish the cursor;
+/// incremental pulls (since_seq) return only the changes after it, with
+/// deletions in the stream, and stay conflict-free.
+#[sqlx::test]
+async fn change_cursor_incremental_pull(pool: sqlx::PgPool) {
+    ensure_schema(&pool).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(pool, dir.path());
+    let token = register_and_login(app.clone(), "cur@example.com", "password123").await;
+
+    let v1 = "# v1";
+    let (_, body) = push_one(app.clone(), &token, "notes/a.md", Some(v1)).await;
+    assert_eq!(body[0]["ok"], true);
+    let (_, body) = push_one(app.clone(), &token, "notes/b.md", Some("# b")).await;
+    assert_eq!(body[0]["ok"], true);
+
+    // First (snapshot) sync: full result + max_seq to persist as cursor.
+    let (status, body) = pull(app.clone(), &token, json!([])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["to_pull"].as_array().unwrap().len(), 2);
+    assert_eq!(body["conflicts"].as_array().unwrap().len(), 0);
+    assert!(body["changes"].is_null(), "snapshot mode has no changes field");
+    let cursor = body["max_seq"].as_i64().expect("max_seq in snapshot pull");
+    assert!(cursor > 0);
+
+    // Second client round of writes after the first sync.
+    let v2 = "# v2 edited";
+    let (_, body) = push_one(app.clone(), &token, "notes/a.md", Some(v2)).await;
+    assert_eq!(body[0]["ok"], true);
+    let (_, body) = push_one(app.clone(), &token, "notes/b.md", None).await;
+    assert_eq!(body[0]["ok"], true);
+    let (_, body) = push_one(app.clone(), &token, "notes/c.md", Some("# c")).await;
+    assert_eq!(body[0]["ok"], true);
+
+    // Incremental pull from the cursor: only a.md (edited) and c.md (new)
+    // in to_pull; b.md in to_delete; no conflicts; changes list present and
+    // ordered; max_seq advanced past the cursor.
+    let (status, body) = pull_since(app.clone(), &token, json!([]), Some(cursor)).await;
+    assert_eq!(status, StatusCode::OK);
+    let pulls = body["to_pull"].as_array().unwrap();
+    let mut paths: Vec<&str> = pulls.iter().map(|p| p["path"].as_str().unwrap()).collect();
+    paths.sort();
+    assert_eq!(paths, vec!["notes/a.md", "notes/c.md"]);
+    let a = pulls.iter().find(|p| p["path"] == "notes/a.md").unwrap();
+    assert_eq!(a["content_base64"], B64.encode(v2));
+    assert_eq!(a["hash"], hash_hex(v2));
+    assert_eq!(body["to_delete"], json!(["notes/b.md"]));
+    assert_eq!(body["conflicts"].as_array().unwrap().len(), 0);
+    let changes = body["changes"].as_array().expect("changes in incremental pull");
+    assert!(changes.len() >= 3, "all three writes in the change stream");
+    let seqs: Vec<i64> = changes.iter().map(|c| c["seq"].as_i64().unwrap()).collect();
+    let mut sorted = seqs.clone();
+    sorted.sort();
+    assert_eq!(seqs, sorted, "changes ordered by seq");
+    assert!(seqs.iter().all(|s| *s > cursor), "only changes after the cursor");
+    assert!(
+        changes.iter().any(|c| c["op"] == "delete" && c["path"] == "notes/b.md"),
+        "deletions appear in the change stream"
+    );
+    assert!(body["max_seq"].as_i64().unwrap() > cursor);
+
+    // Fully caught-up cursor: incremental pull returns nothing.
+    let caught_up = body["max_seq"].as_i64().unwrap();
+    let (status, body) = pull_since(app, &token, json!([]), Some(caught_up)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["to_pull"].as_array().unwrap().len(), 0);
+    assert_eq!(body["to_delete"].as_array().unwrap().len(), 0);
+}
+
+/// A pull without `since_seq` keeps the legacy full-snapshot behavior (all
+/// files come back, conflicts still detected) — old clients are unaffected.
+#[sqlx::test]
+async fn pull_without_since_stays_full_snapshot(pool: sqlx::PgPool) {
+    ensure_schema(&pool).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(pool, dir.path());
+    let token = register_and_login(app.clone(), "snap@example.com", "password123").await;
+
+    let content = "# full snapshot";
+    let (_, body) = push_one(app.clone(), &token, "notes/f.md", Some(content)).await;
+    assert_eq!(body[0]["ok"], true);
+    let (_, body) = push_one(app.clone(), &token, "notes/old.md", Some("# old")).await;
+    assert_eq!(body[0]["ok"], true);
+
+    // Identical snapshot for f.md, stale hash -> conflict, and old.md absent
+    // from the snapshot -> pulled in full. Exactly the legacy semantics.
+    let (status, body) = pull(app.clone(), &token, json!([
+        { "path": "notes/f.md", "hash": hash_hex("# locally changed") }
+    ])).await;
+    assert_eq!(status, StatusCode::OK);
+    let pulls = body["to_pull"].as_array().unwrap();
+    assert_eq!(pulls.len(), 2, "old.md pulled + f.md conflict copy");
+    assert_eq!(body["conflicts"], json!(["notes/f.md"]));
+    assert!(body["max_seq"].is_i64(), "max_seq present for cursor establishment");
+
+    // max_seq reflects every accepted write (2 pushes so far).
+    assert!(body["max_seq"].as_i64().unwrap() >= 2);
 }
 
 #[sqlx::test]

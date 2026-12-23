@@ -352,6 +352,147 @@ async fn both_modified_materializes_two_versions() {
     assert_eq!(read_local(&storage, "f.conflict-1.md").await, "server-version", "server copy materialized");
 }
 
+// --- Change cursor (incremental pull) -------------------------------------
+
+/// The base file stores the cursor next to the base snapshot, and once a
+/// cursor exists subsequent pulls carry `since_seq` and only the changed
+/// paths cross the wire.
+#[tokio::test]
+async fn cursor_roundtrip_pulls_only_changes() {
+    let server = MockServer::start().await;
+    let (mut exec, storage) = executor(&server).await;
+    write_local(&storage, "f.md", "v1").await;
+    // Round 1 (snapshot mode): server advertises max_seq 100.
+    pull_body(
+        &server,
+        serde_json::json!({"to_pull": [], "to_delete": [], "conflicts": [], "max_seq": 100}),
+    )
+    .await;
+    push_echo_ok(&server, None, 1).await;
+    exec.sync_once().await.expect("sync 1");
+    assert_eq!(exec.cursor(), Some(100), "first snapshot sync establishes the cursor");
+
+    // Cursor persisted with the base snapshot.
+    let base_text = String::from_utf8(storage.read(BASE_FILE).await).unwrap();
+    let base_json: serde_json::Value = serde_json::from_str(&base_text).unwrap();
+    assert_eq!(base_json["cursor"], 100);
+    assert!(base_json["base"].as_array().unwrap().iter().any(|e| e["path"] == "f.md"));
+
+    // Round 2 (cursor mode): the request must carry since_seq=100, and the
+    // server only answers with the changed file. Local f.md is untouched, so
+    // diff-vs-base still makes this a clean pull (no conflict file).
+    Mock::given(method("POST"))
+        .and(path("/api/sync/pull"))
+        .and(body_partial_json(serde_json::json!({"since_seq": 100})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "to_pull": [to_pull_json("r2.md", "remote change")],
+            "to_delete": [],
+            "conflicts": [],
+            "max_seq": 101,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    push_echo_ok(&server, None, 0).await;
+    let report = exec.sync_once().await.expect("sync 2");
+    assert_eq!(report.pulled, 1);
+    assert_eq!(report.pushed, 0);
+    assert_eq!(exec.cursor(), Some(101), "cursor advanced to max_seq");
+    assert_eq!(read_local(&storage, "r2.md").await, "remote change");
+}
+
+/// A server response without `max_seq` (old server / cursor protocol
+/// missing) permanently drops the cursor: the executor falls back to full
+/// snapshot mode while still completing the round correctly.
+#[tokio::test]
+async fn cursor_falls_back_to_snapshot_mode_without_max_seq() {
+    let server = MockServer::start().await;
+    let (mut exec, storage) = executor(&server).await;
+    write_local(&storage, "f.md", "v1").await;
+    pull_body(
+        &server,
+        serde_json::json!({"to_pull": [], "to_delete": [], "conflicts": [], "max_seq": 7}),
+    )
+    .await;
+    push_echo_ok(&server, None, 1).await;
+    exec.sync_once().await.expect("sync 1");
+    assert_eq!(exec.cursor(), Some(7));
+
+    // Old-server answer: legacy shape, no max_seq field. The executor had
+    // requested with since_seq, but a snapshot-diff answer is still a valid
+    // (superset) response for the same diff logic.
+    pull_body(
+        &server,
+        serde_json::json!({"to_pull": [to_pull_json("r1.md", "legacy")], "to_delete": [], "conflicts": []}),
+    )
+    .await;
+    // r1.md arrives from the "snapshot" response; nothing to push (server
+    // already has it per the response).
+    push_echo_ok(&server, None, 0).await;
+    let report = exec.sync_once().await.expect("sync 2");
+    assert_eq!(report.pulled, 1);
+    assert_eq!(exec.cursor(), None, "cursor dropped: server predates the protocol");
+
+    // Persisted base file records the fallback too.
+    let base_json: serde_json::Value =
+        serde_json::from_slice(&storage.read(BASE_FILE).await).unwrap();
+    assert!(base_json["cursor"].is_null());
+
+    // Next round behaves like the legacy snapshot flow (no since_seq sent).
+    pull_body(&server, serde_json::json!({"to_pull": [], "to_delete": [], "conflicts": []})).await;
+    push_echo_ok(&server, None, 0).await;
+    exec.sync_once().await.expect("sync 3");
+    assert_eq!(exec.cursor(), None);
+}
+
+/// A failed round advances neither base nor cursor; the retry repeats the
+/// incremental pull from the same seq.
+#[tokio::test]
+async fn failure_does_not_advance_cursor() {
+    let server = MockServer::start().await;
+    let (mut exec, storage) = executor(&server).await;
+    write_local(&storage, "a.md", "alpha").await;
+    pull_body(
+        &server,
+        serde_json::json!({"to_pull": [], "to_delete": [], "conflicts": [], "max_seq": 50}),
+    )
+    .await;
+    push_echo_ok(&server, None, 1).await;
+    exec.sync_once().await.expect("sync 1");
+    let base_before = storage.read(BASE_FILE).await;
+
+    // Server goes down (500) → sync fails, base file (incl. cursor) intact.
+    Mock::given(method("POST"))
+        .and(path("/api/sync/pull"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({"error": "boom"})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let err = exec.sync_once().await.expect_err("500");
+    assert!(matches!(err, SyncError::Client(_)), "got {err:?}");
+    assert_eq!(storage.read(BASE_FILE).await, base_before, "base and cursor untouched");
+    assert_eq!(exec.cursor(), Some(50));
+
+    // Recovery: the retry still pulls incrementally from the same seq.
+    Mock::given(method("POST"))
+        .and(path("/api/sync/pull"))
+        .and(body_partial_json(serde_json::json!({"since_seq": 50})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "to_pull": [to_pull_json("b.md", "beta-remote")],
+            "to_delete": [],
+            "conflicts": [],
+            "max_seq": 51,
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    push_echo_ok(&server, None, 0).await;
+    let report = exec.sync_once().await.expect("retry");
+    assert_eq!(report.pulled, 1);
+    assert_eq!(exec.cursor(), Some(51));
+    assert_eq!(read_local(&storage, "b.md").await, "beta-remote");
+}
+
 #[tokio::test]
 async fn network_failure_leaves_base_untouched() {
     let server = MockServer::start().await;

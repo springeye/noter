@@ -6,8 +6,8 @@
 //! - GET  /api/auth/me (Bearer)               -> 200 {id,email}
 //! - POST /api/sync/push (Bearer) [{path,hash,size,content_base64,deleted}]
 //!     -> [{path,ok,reason?}] (bare array — keep in sync with the server!)
-//! - POST /api/sync/pull (Bearer) {snapshots:[{path,hash}]}
-//!     -> {to_pull:[{path,hash,size,content_base64}], to_delete:[path], conflicts:[path]}
+//! - POST /api/sync/pull (Bearer) {snapshots:[{path,hash}], since_seq?}
+//!     -> {to_pull:[...], to_delete:[path], conflicts:[path], max_seq?, changes?}
 //! - GET  /api/sync/sse (Bearer) -> text/event-stream, event "changed"
 //!
 //! Uses reqwest with default features off (json + stream only) so the same
@@ -143,6 +143,24 @@ pub struct PullResponse {
     /// Paths where local and server versions diverge; each is ALSO present
     /// in `to_pull` (server copy for `xxx.conflict.md` materialization).
     pub conflicts: Vec<String>,
+    /// The server's current highest change seq (change-cursor protocol).
+    /// `None` from old servers that do not implement the cursor; clients
+    /// must treat a missing field as "cursor not available".
+    #[serde(default)]
+    pub max_seq: Option<i64>,
+    /// Raw change-log entries served in incremental mode; `None` in
+    /// snapshot mode (field absent on the wire).
+    #[serde(default)]
+    pub changes: Option<Vec<ChangeEntry>>,
+}
+
+/// One change-log entry from an incremental pull response.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChangeEntry {
+    pub seq: i64,
+    pub path: String,
+    /// `"upsert"` or `"delete"`.
+    pub op: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +204,13 @@ impl SyncClient {
     /// Bearer token set by a successful [`SyncClient::login`].
     pub fn token(&self) -> Option<String> {
         self.token.read().expect("token lock poisoned").clone()
+    }
+
+    /// Install a bearer token obtained elsewhere (e.g. restored from the
+    /// OS keyring at app startup) without a login round-trip. Token
+    /// validity is settled by the next API call.
+    pub fn set_token(&self, token: &str) {
+        *self.token.write().expect("token lock poisoned") = Some(token.to_owned());
     }
 
     /// POST /api/auth/register -> 201 {id,email}. Does not set the token;
@@ -237,8 +262,33 @@ impl SyncClient {
     /// POST /api/sync/pull. `snapshots` is the client's local (path, hash)
     /// list; the server diffs it and returns what to download/delete/conflict.
     pub async fn pull(&self, snapshots: Vec<PullSnapshot>) -> Result<PullResponse, Error> {
+        self.pull_inner(snapshots, None).await
+    }
+
+    /// POST /api/sync/pull with a change cursor (`since_seq`): the server
+    /// returns only the changes after that seq (incremental mode). The
+    /// response's `max_seq` is the new cursor to persist after a successful
+    /// sync; `None` means the server predates the cursor protocol.
+    pub async fn pull_since(
+        &self,
+        snapshots: Vec<PullSnapshot>,
+        since_seq: i64,
+    ) -> Result<PullResponse, Error> {
+        self.pull_inner(snapshots, Some(since_seq)).await
+    }
+
+    async fn pull_inner(
+        &self,
+        snapshots: Vec<PullSnapshot>,
+        since_seq: Option<i64>,
+    ) -> Result<PullResponse, Error> {
         let _ = self.require_token()?;
-        self.send_json(reqwest::Method::POST, "/api/sync/pull", Some(&PullRequest { snapshots })).await
+        self.send_json(
+            reqwest::Method::POST,
+            "/api/sync/pull",
+            Some(&PullRequest { snapshots, since_seq }),
+        )
+        .await
     }
 
     /// GET /api/sync/sse with the stored bearer token (the server authenticates
@@ -310,6 +360,9 @@ impl SyncClient {
 #[derive(Debug, Serialize)]
 struct PullRequest {
     snapshots: Vec<PullSnapshot>,
+    /// Change cursor: omitted on the wire when absent (legacy shape).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since_seq: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -497,6 +550,48 @@ mod tests {
         assert_eq!(resp.to_pull[0].content().expect("decode"), b"abc");
         assert_eq!(resp.to_delete, vec!["gone.md".to_string()]);
         assert_eq!(resp.conflicts, vec!["a.md".to_string()]);
+        // Old-server shape: no cursor fields on the wire -> None.
+        assert_eq!(resp.max_seq, None);
+        assert_eq!(resp.changes, None);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn pull_since_sends_cursor_and_parses_max_seq() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/sync/pull"))
+            .and(header("authorization", "Bearer tok-1"))
+            .and(body_partial_json(
+                serde_json::json!({"since_seq": 41, "snapshots": [{"path": "a.md", "hash": "h1"}]}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "to_pull": [{"path": "b.md", "hash": "h2", "size": 3, "content_base64": "YWJj"}],
+                "to_delete": ["gone.md"],
+                "conflicts": [],
+                "max_seq": 42,
+                "changes": [
+                    {"seq": 42, "path": "b.md", "op": "upsert"},
+                    {"seq": 43, "path": "gone.md", "op": "delete"}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server).await;
+        login_stub(&server).await;
+        client.login("u@v.w", "pw").await.expect("login");
+        let resp = client
+            .pull_since(vec![PullSnapshot { path: "a.md".into(), hash: "h1".into() }], 41)
+            .await
+            .expect("pull");
+        assert_eq!(resp.max_seq, Some(42));
+        let changes = resp.changes.expect("changes present");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].op, "upsert");
+        assert_eq!(changes[1].op, "delete");
+        assert_eq!(resp.to_pull.len(), 1);
         server.verify().await;
     }
 

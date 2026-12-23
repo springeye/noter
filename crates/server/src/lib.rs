@@ -133,6 +133,21 @@ pub async fn ensure_schema(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    // Global change log for the change-cursor (incremental sync) protocol:
+    // one row per accepted write (upsert or delete tombstone), with a
+    // monotonically increasing sequence. Clients remember the highest seq
+    // they have seen and pull only `seq > since_seq` afterwards.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS changes (
+            seq     BIGSERIAL PRIMARY KEY,
+            user_id BIGINT NOT NULL REFERENCES users(id),
+            path    TEXT NOT NULL,
+            op      TEXT NOT NULL,
+            created_at BIGINT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
