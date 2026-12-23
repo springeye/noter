@@ -19,6 +19,7 @@ mod ai;
 mod plugins;
 #[cfg(desktop)]
 mod secure_store;
+mod i18n;
 mod theme;
 mod wysiwyg;
 
@@ -55,13 +56,6 @@ enum Mode {
 }
 
 impl Mode {
-    fn label(self) -> &'static str {
-        match self {
-            Mode::Edit => "Edit",
-            Mode::Split => "Split",
-            Mode::Preview => "Preview",
-        }
-    }
     fn next(self) -> Mode {
         match self {
             Mode::Edit => Mode::Split,
@@ -103,19 +97,21 @@ fn caret_task_line(text: &str, focus: usize) -> Option<usize> {
 /// ones planned but not yet wired (listed in the table for visibility).
 struct ShortcutDef {
     label: &'static str,
-    action: &'static str,
+    /// Whether the chord is live (false = planned, rendered as such).
+    /// Action descriptions are translated at render time via the i18n
+    /// table (matched on `label`).
     bound: bool,
 }
 
 const SHORTCUTS: &[ShortcutDef] = &[
-    ShortcutDef { label: "Ctrl+S", action: "Save the current note immediately", bound: true },
-    ShortcutDef { label: "Ctrl+E", action: "Cycle Edit / Split / Preview", bound: true },
-    ShortcutDef { label: "Ctrl+T", action: "Toggle the Tasks view", bound: true },
-    ShortcutDef { label: "Ctrl+,", action: "Open the Settings page", bound: true },
-    ShortcutDef { label: "Ctrl+L", action: "Toggle the checkbox on the caret's task line", bound: true },
+    ShortcutDef { label: "Ctrl+S", bound: true },
+    ShortcutDef { label: "Ctrl+E", bound: true },
+    ShortcutDef { label: "Ctrl+T", bound: true },
+    ShortcutDef { label: "Ctrl+,", bound: true },
+    ShortcutDef { label: "Ctrl+L", bound: true },
     // Deferred on purpose: no search field exists yet to focus; the
     // path-search panel it would open is planned for a later milestone.
-    ShortcutDef { label: "Ctrl+K", action: "Focus search (deferred: no search field yet)", bound: false },
+    ShortcutDef { label: "Ctrl+K", bound: false },
 ];
 
 /// Capture-phase window shortcut dispatch. Returns true only for chords it
@@ -205,13 +201,8 @@ enum TaskFilter {
 }
 
 impl TaskFilter {
-    fn label(self) -> &'static str {
-        match self {
-            TaskFilter::All => "All",
-            TaskFilter::Open => "Open",
-            TaskFilter::Done => "Done",
-        }
-    }
+    // Filter pill labels are looked up in the i18n table at render time
+    // (see `todo_pane`); no `label` accessor is needed.
 }
 
 /// One note of the library. The editable state lives in the note itself, so
@@ -963,7 +954,8 @@ enum SyncPress {
 
 /// User preferences. Field values are small enums encoded as integers:
 /// theme 0/1/2 = follow system / light / dark; body & editor font 0/1/2 =
-/// small / medium / large; lang 0/1 = zh / en (placeholder); tab_width 2/4/8.
+/// small / medium / large; lang 0/1 = zh / en (UI copy via `crate::i18n`);
+/// tab_width 2/4/8.
 #[derive(Clone)]
 #[cfg_attr(desktop, derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(desktop, serde(default))]
@@ -1195,6 +1187,11 @@ fn init_desktop() -> Option<State> {
 }
 
 impl State {
+    /// Copy table for the current UI language (`Settings.lang`).
+    fn t(&self) -> &'static crate::i18n::Tr {
+        crate::i18n::tr(self.settings.lang)
+    }
+
     /// Build the initial state: real library on desktop, demo library on wasm
     /// or when the desktop backend is unusable.
     fn init() -> State {
@@ -1526,7 +1523,8 @@ impl State {
     #[cfg(desktop)]
     fn run_plugin_command(&mut self, plugin: String, title: String, id: String) {
         let cmd = noter_plugin_api::CommandDef { id, title, hotkey_hint: None };
-        let msg = crate::plugins::lock_plugins(&self.plugins).run_command(&plugin, &cmd);
+        let title = crate::plugins::lock_plugins(&self.plugins).run_command(&plugin, &cmd);
+        let msg = self.t().plugin_cmd_done(&title);
         // A command may write notes through notes.write: apply them to the
         // editor cache before the next view build.
         self.drain_plugin_writes();
@@ -1566,7 +1564,7 @@ impl State {
 
     #[cfg(not(desktop))]
     fn server_display(&self) -> String {
-        "Not available (wasm demo)".to_string()
+        self.t().wasm_server_na.to_string()
     }
 
     /// Save the AI section: copy the form fields into the settings and
@@ -1640,12 +1638,15 @@ impl State {
         let pass = self.sync_pass.text.clone();
         if email.is_empty() || pass.is_empty() {
             if let Ok(mut ui) = h.ui.lock() {
-                ui.login_error = Some("Please enter the email and password".to_string());
+                ui.login_error = Some(String::from(self.t().enter_email_and_password));
             }
             return;
         }
+        let t = self.t();
+        let login_failed_prefix = t.login_failed_prefix;
+        let signing_in = t.signing_in;
         if let Ok(mut ui) = h.ui.lock() {
-            ui.login_error = Some("Signing in…".to_string());
+            ui.login_error = Some(String::from(signing_in));
         }
         std::thread::spawn(move || {
             let fail = |msg: String| {
@@ -1655,10 +1656,10 @@ impl State {
             };
             let client = match SyncClient::new(&server) {
                 Ok(c) => c,
-                Err(e) => return fail(format!("Login failed: {e}")),
+                Err(e) => return fail(format!("{login_failed_prefix}{e}")),
             };
             if let Err(e) = h.rt.block_on(client.login(&email, &pass)) {
-                return fail(format!("Login failed: {e}"));
+                return fail(format!("{login_failed_prefix}{e}"));
             }
             // Capture the token before the client moves into the core.
             // Some() is guaranteed after a successful login.
@@ -2149,8 +2150,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 /// Top bar: app title, mode switcher, todo entry, static sync status.
 fn top_bar(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    let mode_label = |mode: Mode| match mode {
+        Mode::Edit => t.edit,
+        Mode::Split => t.split,
+        Mode::Preview => t.preview_mode,
+    };
     let button = |mode: Mode, active: bool| {
-        text(mode.label()).key(mode.label()).font(type_::LABEL)
+        text(mode_label(mode)).key(mode_label(mode)).font(type_::LABEL)
             .color(if active { tk.accent } else { tk.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
             .fill(if active { tk.card } else { Color::TRANSPARENT })
@@ -2172,7 +2179,7 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
         .child(button(Mode::Edit, !s.todo_view && s.mode == Mode::Edit))
         .child(button(Mode::Split, !s.todo_view && s.mode == Mode::Split))
         .child(button(Mode::Preview, !s.todo_view && s.mode == Mode::Preview))
-        .child(text("Tasks").key("todos-entry").font(type_::LABEL)
+        .child(text(t.tasks).key("todos-entry").font(type_::LABEL)
             .color(if s.todo_view { tk.accent } else { tk.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
             .fill(if s.todo_view { tk.card } else { Color::TRANSPARENT })
@@ -2182,7 +2189,7 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
         .child(el().key("spacer").grow(1.0))
         .child(ai_entry(s, tk))
         .child(plugins_entry(s, tk))
-        .child(text("⚙ Settings").key("settings-entry").font(type_::LABEL)
+        .child(text(t.settings_btn).key("settings-entry").font(type_::LABEL)
             .color(if s.settings_open { tk.accent } else { tk.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
             .fill(if s.settings_open { tk.card } else { Color::TRANSPARENT })
@@ -2194,8 +2201,9 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
 /// wasm. Desktop chip actions: open the panel / retry / manual sync / refresh.
 #[cfg(desktop)]
 fn sync_area(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
     let Some(ui) = s.sync_ui_snapshot() else {
-        return text("Local library").key("sync").font(type_::LABEL).color(tk.text_secondary);
+        return text(t.local_library).key("sync").font(type_::LABEL).color(tk.text_secondary);
     };
     let chip = |label: String, color: Color, act: SyncPress| {
         text(label).key("sync").font(type_::LABEL).color(color)
@@ -2203,27 +2211,27 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
             .on_press(move |st: &mut State| st.sync_press(act))
     };
     if ui.syncing {
-        chip("Syncing…".to_string(), tk.text_secondary, SyncPress::TogglePanel)
+        chip(String::from(t.syncing), tk.text_secondary, SyncPress::TogglePanel)
     } else if ui.error.is_some() {
-        chip("Sync failed (click to retry)".to_string(), tk.danger, SyncPress::Retry)
+        chip(String::from(t.sync_failed_retry), tk.danger, SyncPress::Retry)
     } else if let (Some(rep), Some(at)) = (&ui.report, ui.at_unix) {
         let removed = rep.deleted_local + rep.deleted_remote;
         chip(
-            format!("↑{} ↓{} 🗑{} ⚠{} · {}", rep.pushed, rep.pulled, removed, rep.conflicts, fmt_clock(at)),
+            t.sync_report(rep.pushed, rep.pulled, removed, rep.conflicts, &fmt_clock(at)),
             tk.sync_ok,
             SyncPress::Refresh,
         )
     } else if let Some(email) = &ui.email {
-        chip(format!("{email} · Click to sync"), tk.sync_ok, SyncPress::SyncNow)
+        chip(t.click_to_sync(email), tk.sync_ok, SyncPress::SyncNow)
     } else {
-        chip("Sync".to_string(), tk.accent, SyncPress::TogglePanel)
+        chip(String::from(t.sync_chip), tk.accent, SyncPress::TogglePanel)
     }
 }
 
 /// wasm keeps the old static status marker.
 #[cfg(not(desktop))]
-fn sync_area(_s: &State, tk: TokenTable) -> El {
-    text("Synced").key("sync").font(type_::LABEL).color(tk.sync_ok)
+fn sync_area(s: &State, tk: TokenTable) -> El {
+    text(s.t().synced).key("sync").font(type_::LABEL).color(tk.sync_ok)
 }
 
 /// Connection panel visibility (desktop only).
@@ -2242,6 +2250,7 @@ fn sync_panel_open(_s: &State) -> bool {
 /// sync. Rendered as a card row under the top bar (rune has no modal layer).
 #[cfg(desktop)]
 fn sync_panel(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
     let ui = s.sync_ui_snapshot().unwrap_or_default();
     let field = |key: &'static str, label: &'static str, edit: &TextEdit,
                  lens: fn(&mut State) -> &mut TextEdit| {
@@ -2256,23 +2265,23 @@ fn sync_panel(s: &State, tk: TokenTable) -> El {
     let mut body = col().key("sync-panel").w_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(tk.card)
         .child(row().key("sync-panel-head").w_full().center_y().gap(8.0)
-            .child(text("Connect sync server").key("sync-panel-title")
+            .child(text(t.connect_server).key("sync-panel-title")
                 .font(type_::SECTION).color(tk.text_secondary))
             .child(el().key("sync-panel-spacer").grow(1.0))
-            .child(text("Collapse").key("sync-panel-close").font(type_::LABEL)
+            .child(text(t.collapse).key("sync-panel-close").font(type_::LABEL)
                 .color(tk.text_secondary).px(10.0).py(4.0)
                 .on_press(|st: &mut State| st.sync_panel = false)));
     body = body
-        .child(field("sync-f-server", "Server", &s.sync_server, |st| &mut st.sync_server))
-        .child(field("sync-f-email", "Email", &s.sync_email, |st| &mut st.sync_email))
-        .child(field("sync-f-pass", "Password", &s.sync_pass, |st| &mut st.sync_pass))
+        .child(field("sync-f-server", t.server, &s.sync_server, |st| &mut st.sync_server))
+        .child(field("sync-f-email", t.email, &s.sync_email, |st| &mut st.sync_email))
+        .child(field("sync-f-pass", t.password, &s.sync_pass, |st| &mut st.sync_pass))
         .child(row().key("sync-panel-actions").w_full().gap(8.0).center_y()
-            .child(text(if ui.email.is_some() { "Signed in; sign in again to switch accounts" } else { "Sign in" })
+            .child(text(if ui.email.is_some() { t.signed_in_switch } else { t.sign_in })
                 .key("sync-login").font(type_::LABEL).color(tk.accent)
                 .px(10.0).py(4.0).radius(radius::SM).fill(tk.control_track)
                 .on_press(|st: &mut State| st.desktop_login()))
             .children(if ui.email.is_some() {
-                Some(text("Sign out").key("sync-logout").font(type_::LABEL)
+                Some(text(t.sign_out).key("sync-logout").font(type_::LABEL)
                     .color(tk.text_secondary).px(10.0).py(4.0)
                     .on_press(|st: &mut State| st.desktop_logout()))
             } else {
@@ -2283,12 +2292,12 @@ fn sync_panel(s: &State, tk: TokenTable) -> El {
             .font(type_::LABEL).color(tk.danger));
     }
     if let Some(err) = &ui.error {
-        body = body.child(text(format!("Last sync failed: {err}")).key("sync-error")
+        body = body.child(text(t.last_sync_failed(err)).key("sync-error")
             .font(type_::LABEL).color(tk.danger));
     }
     if !ui.conflict_paths.is_empty() {
         let mut list = col().key("sync-conflicts").w_full().gap(2.0)
-            .child(text("Conflict files (a copy kept on both the local side and the server):").key("sync-conflicts-title")
+            .child(text(t.conflict_files_title).key("sync-conflicts-title")
                 .font(type_::LABEL).color(tk.text_secondary));
         for (i, p) in ui.conflict_paths.iter().enumerate() {
             list = list.child(text(p.clone()).key(format!("sync-conflict-{i}"))
@@ -2313,17 +2322,12 @@ fn remote_banners_overlay(s: &State, tk: TokenTable) -> Option<El> {
     if s.remote_banners.is_empty() {
         return None;
     }
+    let t = s.t();
     let mut body = col().key("remote-banners").w_full().gap(8.0);
     for (i, b) in s.remote_banners.iter().enumerate() {
         let msg = match &b.conflict_copy {
-            Some(copy) => format!(
-                "{} was updated remotely; your version was kept and the remote copy saved as {}.",
-                b.path, copy
-            ),
-            None => format!(
-                "{} was updated remotely. Reload? (your unsaved edits are kept)",
-                b.path
-            ),
+            Some(copy) => t.banner_conflict(&b.path, copy),
+            None => t.banner_reload(&b.path),
         };
         let reload_path = b.path.clone();
         let dismiss_path = b.path.clone();
@@ -2333,11 +2337,11 @@ fn remote_banners_overlay(s: &State, tk: TokenTable) -> Option<El> {
                 .child(text(msg).key(format!("remote-banner-msg-{i}"))
                     .font(type_::LABEL).color(tk.text))
                 .child(el().key(format!("remote-banner-spacer-{i}")).grow(1.0))
-                .child(text("Reload").key(format!("remote-banner-reload-{i}"))
+                .child(text(t.reload).key(format!("remote-banner-reload-{i}"))
                     .font(type_::LABEL).color(tk.accent).px(10.0).py(4.0)
                     .radius(radius::SM).fill(tk.control_track)
                     .on_press(move |st: &mut State| st.remote_reload(&reload_path)))
-                .child(text("Dismiss").key(format!("remote-banner-dismiss-{i}"))
+                .child(text(t.dismiss).key(format!("remote-banner-dismiss-{i}"))
                     .font(type_::LABEL).color(tk.text_secondary).px(10.0).py(4.0)
                     .on_press(move |st: &mut State| st.remote_dismiss(dismiss_path.clone()))),
         );
@@ -2355,19 +2359,18 @@ fn remote_banners_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
 /// pushes for the path (desktop only; wasm has no sync).
 #[cfg(desktop)]
 fn lock_banner_overlay(s: &State, tk: TokenTable) -> Option<El> {
+    let t = s.t();
     let ui = s.sync_ui_snapshot()?;
     let blocked = ui.lock_blocked.clone()?;
     let holder = ui
         .lock_holder_email
         .clone()
-        .unwrap_or_else(|| String::from("another session"));
+        .unwrap_or_else(|| String::from(t.another_session));
     Some(
         row().key("lock-banner").w_full().gap(8.0).center_y()
             .padding(8.0).radius(radius::MD).fill(tk.card)
             .child(
-                text(format!(
-                    "{blocked} is locked by {holder}; you can edit locally, but the server will reject your pushes until the lock is released."
-                ))
+                text(t.lock_banner(&blocked, &holder))
                 .key("lock-banner-msg")
                 .font(type_::LABEL)
                 .color(tk.danger),
@@ -2455,29 +2458,32 @@ fn settings_section(key: &'static str, title: &'static str, rows: Vec<El>, tk: T
 /// Settings page: eight sections filling the main area. Visual language
 /// follows the design-system MASTER cards/pills (same tokens as the panes).
 fn settings_pane(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
     let g = &s.settings;
     let mut body = col().key("settings-body").w_full().gap(8.0);
 
-    // 1. Appearance: theme (a real switch at rune's token layer, see view), body font size, language (placeholder).
-    body = body.child(settings_section("set-appearance", "Appearance", vec![
-        settings_opt_row("set-theme", "Theme",
-            &["Follow system", "Light", "Dark"], g.theme as usize,
+    // 1. Appearance: theme (a real switch at rune's token layer, see view), body font size, language (live).
+    body = body.child(settings_section("set-appearance", t.appearance, vec![
+        settings_opt_row("set-theme", t.theme,
+            &[t.follow_system, t.light, t.dark], g.theme as usize,
             |g, i| g.theme = i as u8, tk),
-        settings_opt_row("set-body-font", "Body font size",
-            &["Small", "Medium", "Large"], g.body_font as usize,
+        settings_opt_row("set-body-font", t.body_font,
+            &[t.small, t.medium, t.large], g.body_font as usize,
             |g, i| g.body_font = i as u8, tk),
-        settings_opt_row("set-lang", "Language",
-            &["Chinese", "English"], g.lang as usize,
+        // Language pills keep their native names in both languages (self-
+        // describing choices, the usual convention for language pickers).
+        settings_opt_row("set-lang", t.lang_label,
+            &["中文", "English"], g.lang as usize,
             |g, i| g.lang = i as u8, tk),
         // Theme packs (desktop): pure-data JSON files under
         // <data directory>/themes/*.json; a chosen pack overrides the
         // built-in Light/Dark token table (it wins over the theme
         // preference above). "Built-in" clears the choice.
         row().key("set-pack").w_full().gap(8.0).center_y()
-            .child(text("Theme pack").key("set-pack-label").font(type_::LABEL)
+            .child(text(t.theme_pack).key("set-pack-label").font(type_::LABEL)
                 .color(tk.text_secondary).w(120.0))
             .child(row().key("set-pack-pills").gap(4.0).center_y()
-                .child(text("Built-in").key("set-pack-builtin").font(type_::LABEL)
+                .child(text(t.builtin).key("set-pack-builtin").font(type_::LABEL)
                     .color(if g.theme_pack.is_none() { tk.accent } else { tk.text_secondary })
                     .px(8.0).py(3.0).radius(radius::SM)
                     .fill(if g.theme_pack.is_none() { tk.control_track } else { Color::TRANSPARENT })
@@ -2509,87 +2515,87 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
                         .key(format!("set-pack-warn-{i}")).font(type_::LABEL)
                         .color(tk.danger)
                 }).collect::<Vec<_>>()),
-        settings_note("Body font size and language are persisted only this milestone; applying them to UI copy and rendering is deferred.", tk),
-        settings_note("Theme packs are scanned once at startup from <data directory>/themes/*.json (desktop only). Unknown token names are ignored with a warning; a file with an invalid hex/oklch color is skipped. Contrast is validated per WCAG 2.x (body/text/text_secondary >= 4.5:1, accent >= 3:1 against the background): a pack failing it is tinted red, warned below the list and never applied.", tk),
+        settings_note(t.note_lang_font, tk),
+        settings_note(t.note_theme_packs, tk),
     ], tk));
 
     // 2. Editor: font size, autosave interval (written back to the SaveCore debounce, effective immediately), tab width placeholder.
-    body = body.child(settings_section("set-editor", "Editor", vec![
-        settings_opt_row("set-editor-font", "Font size",
-            &["Small", "Medium", "Large"], g.editor_font as usize,
+    body = body.child(settings_section("set-editor", t.editor_sec, vec![
+        settings_opt_row("set-editor-font", t.font_size,
+            &[t.small, t.medium, t.large], g.editor_font as usize,
             |g, i| g.editor_font = i as u8, tk),
-        settings_opt_row("set-autosave", "Autosave interval",
+        settings_opt_row("set-autosave", t.autosave_interval,
             &["300 ms", "800 ms", "2000 ms"],
             match g.autosave_ms { 300 => 0, 2000 => 2, _ => 1 },
             |g, i| g.autosave_ms = [300, 800, 2000][i], tk),
-        settings_opt_row("set-tab", "Tab width",
+        settings_opt_row("set-tab", t.tab_width,
             &["2", "4", "8"],
             match g.tab_width { 2 => 0, 8 => 2, _ => 1 },
             |g, i| g.tab_width = [2u8, 4, 8][i], tk),
-        settings_opt_row("set-wysiwyg", "Markdown decorations",
-            &["On", "Off"], if g.wysiwyg { 0 } else { 1 },
+        settings_opt_row("set-wysiwyg", t.markdown_deco,
+            &[t.on, t.off], if g.wysiwyg { 0 } else { 1 },
             |g, i| g.wysiwyg = i == 0, tk),
-        settings_note("The autosave interval is the disk write-back debounce and takes effect immediately; font size and tab width are persisted only this milestone.", tk),
+        settings_note(t.note_editor, tk),
     ], tk));
 
     // 3. Sync: server address, auto-sync toggle (SSE trigger gate), interval placeholder, data directory.
     let mut sync_rows = vec![
-        settings_info_row("set-sync-server", "Server address", s.server_display(), tk),
-        settings_opt_row("set-auto-sync", "Auto sync",
-            &["On", "Off"], if g.auto_sync { 0 } else { 1 },
+        settings_info_row("set-sync-server", t.server_address, s.server_display(), tk),
+        settings_opt_row("set-auto-sync", t.auto_sync,
+            &[t.on, t.off], if g.auto_sync { 0 } else { 1 },
             |g, i| g.auto_sync = i == 0, tk),
-        settings_info_row("set-sync-interval", "Sync interval",
-            "Every 5 minutes (placeholder; this milestone is manual + server-event triggered only)".to_string(), tk),
+        settings_info_row("set-sync-interval", t.sync_interval,
+            t.sync_interval_value.to_string(), tk),
     ];
     #[cfg(desktop)]
     sync_rows.push(settings_info_row(
-        "set-sync-home", "Data directory", noter_home().display().to_string(), tk));
+        "set-sync-home", t.data_directory, noter_home().display().to_string(), tk));
     #[cfg(not(desktop))]
     sync_rows.push(settings_info_row(
-        "set-sync-home", "Data directory", "Desktop only".to_string(), tk));
-    body = body.child(settings_section("set-sync", "Sync", sync_rows, tk));
+        "set-sync-home", t.data_directory, String::from(t.desktop_only), tk));
+    body = body.child(settings_section("set-sync", t.sync_sec, sync_rows, tk));
 
     // 4. Account: current email + sign out (when signed in on desktop).
     #[cfg(desktop)]
     let account = match s.sync_ui_snapshot() {
-        Some(ui) => ui.email.unwrap_or_else(|| "Not signed in".to_string()),
-        None => "Local library mode (sync not wired)".to_string(),
+        Some(ui) => ui.email.unwrap_or_else(|| String::from(t.not_signed_in)),
+        None => String::from(t.local_library_mode),
     };
     #[cfg(not(desktop))]
-    let account = "Not signed in (wasm demo has no sync)".to_string();
+    let account = String::from(t.wasm_no_sync_account);
     #[cfg_attr(not(desktop), allow(unused_mut))]
     let mut account_rows = vec![
-        settings_info_row("set-account", "Current account", account.to_string(), tk),
+        settings_info_row("set-account", t.current_account, account, tk),
     ];
     #[cfg(desktop)]
     if s.sync_ui_snapshot().is_some_and(|ui| ui.email.is_some()) {
         account_rows.push(
-            text("Sign out".to_string()).key("set-logout").font(type_::LABEL)
+            text(t.sign_out.to_string()).key("set-logout").font(type_::LABEL)
                 .color(tk.danger).px(10.0).py(4.0).radius(radius::SM)
                 .fill(tk.control_track)
                 .on_press(|st: &mut State| st.desktop_logout()));
     }
-    body = body.child(settings_section("set-account-card", "Account", account_rows, tk));
+    body = body.child(settings_section("set-account-card", t.account, account_rows, tk));
 
     // 5. AI: provider / base URL / model / key (no plaintext echo), saved to the local settings file.
     body = body.child(settings_section("set-ai-card", "AI", vec![
-        settings_opt_row("set-ai-provider", "Provider",
+        settings_opt_row("set-ai-provider", t.provider,
             &["OpenAI-compatible", "Anthropic", "Ollama"], g.ai_provider as usize,
             |g, i| g.ai_provider = i as u8, tk),
-        settings_input_row("set-ai-base", "Base URL", &s.ai_base_edit,
+        settings_input_row("set-ai-base", t.base_url, &s.ai_base_edit,
             |st| &mut st.ai_base_edit, tk),
-        settings_input_row("set-ai-model", "Model", &s.ai_model_edit,
+        settings_input_row("set-ai-model", t.model, &s.ai_model_edit,
             |st| &mut st.ai_model_edit, tk),
-        settings_input_row("set-ai-key", "API Key", &s.ai_key_edit,
+        settings_input_row("set-ai-key", t.api_key, &s.ai_key_edit,
             |st| &mut st.ai_key_edit, tk),
-        settings_info_row("set-ai-key-state", "Key status",
-            if g.ai_key.is_empty() { "Not set".to_string() } else { "Set".to_string() }, tk),
+        settings_info_row("set-ai-key-state", t.key_status,
+            if g.ai_key.is_empty() { String::from(t.not_set) } else { String::from(t.set) }, tk),
         row().key("set-ai-actions").w_full().gap(8.0).center_y()
-            .child(text("Save AI settings".to_string()).key("set-ai-save")
+            .child(text(t.save_ai.to_string()).key("set-ai-save")
                 .font(type_::LABEL).color(tk.accent).px(10.0).py(4.0)
                 .radius(radius::SM).fill(tk.control_track)
                 .on_press(|st: &mut State| st.save_ai_settings()))
-            .child(settings_note("Leave the key empty to keep it; no plaintext echo. This milestone is form + persistence only, no calls are made. The key is stored in the OS keyring on desktop (in memory on wasm).", tk)),
+            .child(settings_note(t.note_ai, tk)),
     ], tk));
 
     // 6. Plugins: discovered registry (desktop, wasmtime host); placeholder on wasm.
@@ -2598,13 +2604,15 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
         let p = crate::plugins::lock_plugins(&s.plugins);
         let mut plugin_rows: Vec<El> = Vec::new();
         if p.entries.is_empty() {
-            plugin_rows.push(settings_note(
-                "No plugins found (each plugin lives in <data directory>/plugins/<id>/plugin.json).", tk));
+            plugin_rows.push(settings_note(t.no_plugins, tk));
         }
         for (i, e) in p.entries.iter().enumerate() {
             let name = e.manifest.name.clone();
             let enabled = e.enabled;
-            let badges = e.permission_labels().join(", ");
+            let badges = e.permission_labels().iter()
+                .map(|l| if l == "none" { String::from(t.perm_none) } else { l.clone() })
+                .collect::<Vec<_>>()
+                .join(", ");
             plugin_rows.push(
                 row().key(format!("set-plugin-{i}")).w_full().gap(8.0).center_y()
                     .child(text(format!("{} v{}", e.manifest.name, e.manifest.version))
@@ -2612,7 +2620,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
                     .child(text(badges).key(format!("set-plugin-perms-{i}"))
                         .font(type_::LABEL).color(tk.text_secondary))
                     .child(el().key(format!("set-plugin-spacer-{i}")).grow(1.0))
-                    .child(text(if enabled { "On" } else { "Off" })
+                    .child(text(if enabled { t.on } else { t.off })
                         .key(format!("set-plugin-toggle-{i}")).font(type_::LABEL)
                         .color(if enabled { tk.accent } else { tk.text_secondary })
                         .px(8.0).py(3.0).radius(radius::SM).fill(tk.control_track)
@@ -2626,50 +2634,57 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
             plugin_rows.push(text(err.clone()).key(format!("set-plugin-err-{i}"))
                 .font(type_::LABEL).color(tk.danger));
         }
-        plugin_rows.push(settings_note(
-            "Enable/disable is in-memory this milestone: disabled plugins' commands, panels and event hooks are skipped by the plugin host.", tk));
-        body = body.child(settings_section("set-plugins", "Plugins", plugin_rows, tk));
+        plugin_rows.push(settings_note(t.note_plugins, tk));
+        body = body.child(settings_section("set-plugins", t.plugins_sec, plugin_rows, tk));
     }
     #[cfg(not(desktop))]
     {
-        body = body.child(settings_section("set-plugins", "Plugins", vec![
-            settings_note("The plugin system is planned for M2 and not available in this version.", tk),
+        body = body.child(settings_section("set-plugins", t.plugins_sec, vec![
+            settings_note(t.plugins_wasm_note, tk),
         ], tk));
     }
 
     // 7. Shortcuts: generated from the central SHORTCUTS table (the same
     // source that binds the window-level handlers in `handle_shortcut`).
     let mut key_rows = vec![settings_info_row(
-        "set-keys-note", "Note",
-        "Window-level shortcuts; work while the editor is focused (Ctrl = the primary modifier, \u{2318} on macOS)".to_string(), tk),
+        "set-keys-note", t.shortcuts_note_label,
+        String::from(t.shortcuts_note_value), tk),
     ];
     for def in SHORTCUTS {
-        let status = if def.bound { "Bound" } else { "Planned" };
+        let status = if def.bound { t.bound } else { t.planned };
+        let action = match def.label {
+            "Ctrl+S" => t.key_save,
+            "Ctrl+E" => t.key_cycle,
+            "Ctrl+T" => t.key_tasks,
+            "Ctrl+," => t.key_settings_page,
+            "Ctrl+L" => t.key_toggle_task,
+            _ => t.key_search,
+        };
         key_rows.push(settings_info_row(
             &format!("set-key-{}", def.label),
             def.label,
-            format!("{} ({status})", def.action),
+            format!("{action} ({status})"),
             tk,
         ));
     }
-    body = body.child(settings_section("set-keys", "Shortcuts", key_rows, tk));
+    body = body.child(settings_section("set-keys", t.shortcuts_sec, key_rows, tk));
 
     // 8. About.
-    body = body.child(settings_section("set-about", "About", vec![
-        settings_info_row("set-about-ver", "Version", env!("CARGO_PKG_VERSION").to_string(), tk),
-        settings_info_row("set-about-desc", "Description",
-            "noter — a local-first notes + todo app (built on rune)".to_string(), tk),
-        settings_info_row("set-about-url", "Source",
+    body = body.child(settings_section("set-about", t.about, vec![
+        settings_info_row("set-about-ver", t.version, env!("CARGO_PKG_VERSION").to_string(), tk),
+        settings_info_row("set-about-desc", t.description,
+            String::from(t.about_desc), tk),
+        settings_info_row("set-about-url", t.source,
             "https://github.com/springeye/noter".to_string(), tk),
     ], tk));
 
     col().key("settings-pane").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(tk.card)
         .child(row().key("settings-head").w_full().gap(8.0).center_y()
-            .child(text("Settings").key("settings-title")
+            .child(text(s.t().settings_title).key("settings-title")
                 .font(type_::SECTION).color(tk.text_secondary))
             .child(el().key("settings-head-spacer").grow(1.0))
-            .child(text("Close").key("settings-close").font(type_::LABEL)
+            .child(text(s.t().close).key("settings-close").font(type_::LABEL)
                 .color(tk.text_secondary).px(10.0).py(4.0)
                 .on_press(|st: &mut State| st.settings_open = false)))
         .child(el().key("settings-scroll").w_full().grow(1.0).min_h(0.0)
@@ -2679,6 +2694,7 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
 
 /// Aggregated todo view: tasks from every note, grouped by source file.
 fn todo_pane(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
     // One toggle closes a task; the count from the top bar is mirrored here
     // via a per-filter tally shown in the filter row.
     let count_done = |notes: &[NoteDoc]| {
@@ -2691,7 +2707,12 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
     let (done_total, all_total) = (count_done(&s.notes), count_all(&s.notes));
 
     let filter_button = |f: TaskFilter, active: bool| {
-        text(f.label()).key(f.label()).font(type_::LABEL)
+        let label = match f {
+            TaskFilter::All => t.filter_all,
+            TaskFilter::Open => t.filter_open,
+            TaskFilter::Done => t.filter_done,
+        };
+        text(label).key(label).font(type_::LABEL)
             .color(if active { tk.accent } else { tk.text_secondary })
             .px(10.0).py(4.0).radius(radius::SM)
             .fill(if active { tk.control_track } else { Color::TRANSPARENT })
@@ -2754,16 +2775,16 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
 
     if shown == 0 {
         body = body.child(text(match s.filter {
-            TaskFilter::All => "No tasks in any notes yet; write a - [ ] todo line in a note.",
-            TaskFilter::Open => "No open tasks; all done 🎉",
-            TaskFilter::Done => "No completed tasks yet.",
+            TaskFilter::All => t.empty_all,
+            TaskFilter::Open => t.empty_open,
+            TaskFilter::Done => t.empty_done,
         }).key("todo-empty").font(type_::BODY).color(tk.text_secondary));
     }
 
     col().key("todo-pane").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(tk.card)
         .child(row().key("todo-head").w_full().gap(8.0).center_y()
-            .child(text("Tasks").key("todo-title").font(type_::SECTION)
+            .child(text(t.tasks).key("todo-title").font(type_::SECTION)
                 .color(tk.text_secondary))
             .child(text(format!("{done_total}/{all_total}")).key("todo-total-badge")
                 .font(type_::SECTION).color(tk.text_secondary))
@@ -2780,6 +2801,8 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
 /// `.trash` section (list + restore + whole-trash "Empty" with a two-step
 /// confirm). wasm keeps the folded placeholder (no disk backend).
 fn sidebar(s: &State, tk: TokenTable) -> El {
+    #[cfg_attr(not(desktop), allow(unused_variables))]
+    let t = s.t();
     let mut list = col().key("tree").w_full().gap(2.0);
     for item in &s.tree {
         let selected = s.selected.as_deref() == Some(item.key.as_str());
@@ -2814,9 +2837,9 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             if s.trash_open {
                 // Two-step confirm: first press arms ("Confirm?"), second purges.
                 let (label, color) = if s.trash_confirm_empty {
-                    ("Confirm?", tk.danger)
+                    (t.confirm_q, tk.danger)
                 } else {
-                    ("Empty", tk.text_secondary)
+                    (t.empty_trash_btn, tk.text_secondary)
                 };
                 row = row.child(text(label).key("trash-empty").font(type_::LABEL)
                     .color(color).px(6.0)
@@ -2840,7 +2863,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     #[cfg(desktop)]
     if s.trash_open {
         if s.trash_items.is_empty() {
-            list = list.child(text("  (trash is empty)").key("trash-empty-note")
+            list = list.child(text(t.trash_empty_note).key("trash-empty-note")
                 .font(type_::LABEL).color(tk.text_secondary));
         }
         for (i, p) in s.trash_items.iter().enumerate() {
@@ -2851,7 +2874,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                     .child(text(p.clone()).key(format!("trash-item-label-{i}"))
                         .font(type_::BODY).color(tk.text_secondary))
                     .child(el().key(format!("trash-item-spacer-{i}")).grow(1.0))
-                    .child(text("Restore").key(format!("trash-restore-{i}"))
+                    .child(text(t.restore).key(format!("trash-restore-{i}"))
                         .font(type_::LABEL).color(tk.accent).px(6.0)
                         .on_press(move |st: &mut State| {
                             st.restore_note(restore_path.clone())
@@ -2870,7 +2893,10 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                 .entries
                 .iter()
                 .find(|e| e.manifest.name == plugin)
-                .map(|e| e.permission_labels().join(", "))
+                .map(|e| e.permission_labels().iter()
+                    .map(|l| if l == "none" { String::from(t.perm_none) } else { l.clone() })
+                    .collect::<Vec<_>>()
+                    .join(", "))
                 .unwrap_or_default();
             list = list.child(
                 col().key(format!("plugin-panel-{}", panel.id)).w_full().gap(4.0)
@@ -2880,14 +2906,14 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                     .child(text(format!("{plugin} · {perms}"))
                         .key(format!("plugin-panel-perms-{}", panel.id))
                         .font(type_::LABEL).color(tk.text_secondary))
-                    .child(text("(panel content placeholder — plugin host)")
+                    .child(text(t.panel_placeholder)
                         .key(format!("plugin-panel-body-{}", panel.id))
                         .font(type_::LABEL).color(tk.text_secondary)),
             );
         }
         if !p.event_log.is_empty() {
             let mut log = col().key("plugin-events").w_full().gap(2.0)
-                .child(text("Plugin events (envelope round-trips)").key("plugin-events-title")
+                .child(text(t.plugin_events).key("plugin-events-title")
                     .font(type_::LABEL).color(tk.text_secondary));
             for (i, line) in p.event_log.iter().enumerate() {
                 log = log.child(text(line.clone()).key(format!("plugin-event-{i}"))
@@ -2898,7 +2924,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     }
     col().key("sidebar").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(tk.card)
-        .child(text("Contents").key("sidebar-title").font(type_::SECTION)
+        .child(text(s.t().contents).key("sidebar-title").font(type_::SECTION)
             .color(tk.text_secondary))
         .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0))
 }
@@ -2966,12 +2992,12 @@ fn preview_pane(s: &State, tk: TokenTable) -> El {
     let empty = doc.blocks.is_empty();
     let mut body = render_blocks(col().key("preview-body").w_full().gap(8.0), tk, &doc.blocks);
     if empty {
-        body = body.child(text("(empty document)").key("preview-empty").font(type_::BODY)
+        body = body.child(text(s.t().empty_document).key("preview-empty").font(type_::BODY)
             .color(tk.text_secondary));
     }
     col().key("preview").w_full().h_full().padding(8.0).gap(8.0)
         .radius(radius::MD).fill(tk.card)
-        .child(text("Preview").key("preview-title").font(type_::SECTION)
+        .child(text(s.t().preview_title).key("preview-title").font(type_::SECTION)
             .color(tk.text_secondary))
         .child(col().key("preview-scroll").w_full().grow(1.0).min_h(0.0).radius(radius::SM)
             .fill(tk.control_track).padding(8.0)
@@ -3008,7 +3034,8 @@ fn ai_entry(_s: &State, _tk: TokenTable) -> El {
 #[cfg(desktop)]
 fn plugins_entry(s: &State, tk: TokenTable) -> El {
     let open = s.plugins_menu_open;
-    text("Plugins").key("plugins-entry").font(type_::LABEL)
+    let t = s.t();
+    text(t.plugins_sec).key("plugins-entry").font(type_::LABEL)
         .color(if open { tk.accent } else { tk.text_secondary })
         .px(10.0).py(4.0).radius(radius::SM)
         .fill(if open { tk.card } else { Color::TRANSPARENT })
@@ -3028,16 +3055,17 @@ fn plugins_overlay(s: &State, tk: TokenTable) -> Option<El> {
     if !s.plugins_menu_open && toast.is_none() {
         return None;
     }
+    let t = s.t();
     let mut body = col().key("plugins-overlay").w_full().gap(8.0);
     if s.plugins_menu_open {
         let p = crate::plugins::lock_plugins(&s.plugins);
         let mut card = col().key("plugins-menu").w_full().padding(8.0).gap(6.0)
             .radius(radius::MD).fill(tk.card)
-            .child(text("Plugin commands").key("plugins-menu-title")
+            .child(text(t.plugins_sec).key("plugins-menu-title")
                 .font(type_::SECTION).color(tk.text_secondary));
         let cmds = p.enabled_commands();
         if cmds.is_empty() {
-            card = card.child(text("No plugin commands registered (disabled plugins are skipped).")
+            card = card.child(text(t.no_plugin_commands)
                 .key("plugins-menu-empty").font(type_::BODY).color(tk.text_secondary));
         }
         for (plugin, cmd) in &cmds {

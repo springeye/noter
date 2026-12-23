@@ -1,0 +1,543 @@
+//! UI copy dictionary (i18n): every user-visible string in the app shell,
+//! the settings page, the todo view, the trash UI, the sync banners/panel,
+//! the AI panel and the plugin panels, in English and Chinese.
+//!
+//! `Settings.lang` (0 = zh, 1 = en) selects the table through [`tr`]; the
+//! view layer looks strings up per build, so switching the language in the
+//! settings page takes effect on the next redraw (the settings write path
+//! already triggers one). Sample note content is user data, not UI copy,
+//! and is intentionally not translated.
+//!
+//! Not translated (by design, see the task report): transport/protocol
+//! error text produced by the sync client and the plugin host (diagnostic
+//! log lines), plugin manifest data (command/panel titles), and strings
+//! sent to the AI model (system prompt / action prompts).
+
+/// One language table. All fields are the copy for that language. Desktop
+/// sections (sync / AI / plugins) are only rendered on desktop, so on wasm
+/// the unread ones are allowed dead.
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub struct Tr {
+    // -- top bar ------------------------------------------------------------
+    pub edit: &'static str,
+    pub split: &'static str,
+    pub preview_mode: &'static str,
+    pub tasks: &'static str,
+    pub settings_btn: &'static str,
+    // sync chip
+    pub local_library: &'static str,
+    pub syncing: &'static str,
+    pub sync_failed_retry: &'static str,
+    pub sync_chip: &'static str,
+    /// wasm static status marker only.
+    #[cfg_attr(desktop, allow(dead_code))]
+    pub synced: &'static str,
+    // -- sync connection panel ----------------------------------------------
+    pub connect_server: &'static str,
+    pub collapse: &'static str,
+    pub server: &'static str,
+    pub email: &'static str,
+    pub password: &'static str,
+    pub signed_in_switch: &'static str,
+    pub sign_in: &'static str,
+    pub sign_out: &'static str,
+    pub conflict_files_title: &'static str,
+    // -- remote-change / lock banners ----------------------------------------
+    pub reload: &'static str,
+    pub dismiss: &'static str,
+    pub another_session: &'static str,
+    // -- generic pane chrome -------------------------------------------------
+    pub settings_title: &'static str,
+    pub close: &'static str,
+    pub preview_title: &'static str,
+    pub empty_document: &'static str,
+    // -- settings: appearance -------------------------------------------------
+    pub appearance: &'static str,
+    pub theme: &'static str,
+    pub follow_system: &'static str,
+    pub light: &'static str,
+    pub dark: &'static str,
+    pub body_font: &'static str,
+    pub lang_label: &'static str,
+    pub small: &'static str,
+    pub medium: &'static str,
+    pub large: &'static str,
+    pub theme_pack: &'static str,
+    pub builtin: &'static str,
+    pub note_lang_font: &'static str,
+    pub note_theme_packs: &'static str,
+    // -- settings: editor ------------------------------------------------------
+    pub editor_sec: &'static str,
+    pub font_size: &'static str,
+    pub autosave_interval: &'static str,
+    pub tab_width: &'static str,
+    pub markdown_deco: &'static str,
+    pub on: &'static str,
+    pub off: &'static str,
+    pub note_editor: &'static str,
+    // -- settings: sync ---------------------------------------------------------
+    pub sync_sec: &'static str,
+    pub server_address: &'static str,
+    pub auto_sync: &'static str,
+    pub sync_interval: &'static str,
+    pub sync_interval_value: &'static str,
+    pub data_directory: &'static str,
+    /// wasm "Data directory" value only.
+    #[cfg_attr(desktop, allow(dead_code))]
+    pub desktop_only: &'static str,
+    /// wasm `server_display` only.
+    #[cfg_attr(desktop, allow(dead_code))]
+    pub wasm_server_na: &'static str,
+    // -- settings: account --------------------------------------------------------
+    pub account: &'static str,
+    pub not_signed_in: &'static str,
+    pub local_library_mode: &'static str,
+    pub current_account: &'static str,
+    /// wasm Account section value only.
+    #[cfg_attr(desktop, allow(dead_code))]
+    pub wasm_no_sync_account: &'static str,
+    // -- settings: AI ---------------------------------------------------------------
+    pub provider: &'static str,
+    pub base_url: &'static str,
+    pub model: &'static str,
+    pub api_key: &'static str,
+    pub key_status: &'static str,
+    pub not_set: &'static str,
+    pub set: &'static str,
+    pub save_ai: &'static str,
+    pub note_ai: &'static str,
+    // -- settings: plugins ------------------------------------------------------------
+    pub plugins_sec: &'static str,
+    pub no_plugins: &'static str,
+    pub no_plugin_commands: &'static str,
+    pub note_plugins: &'static str,
+    /// wasm Plugins section note only.
+    #[cfg_attr(desktop, allow(dead_code))]
+    pub plugins_wasm_note: &'static str,
+    pub perm_none: &'static str,
+    // -- settings: shortcuts -------------------------------------------------------------
+    pub shortcuts_sec: &'static str,
+    pub shortcuts_note_label: &'static str,
+    pub shortcuts_note_value: &'static str,
+    pub bound: &'static str,
+    pub planned: &'static str,
+    pub key_save: &'static str,
+    pub key_cycle: &'static str,
+    pub key_tasks: &'static str,
+    pub key_settings_page: &'static str,
+    pub key_toggle_task: &'static str,
+    pub key_search: &'static str,
+    // -- settings: about -----------------------------------------------------------------
+    pub about: &'static str,
+    pub version: &'static str,
+    pub description: &'static str,
+    pub about_desc: &'static str,
+    pub source: &'static str,
+    // -- todo view --------------------------------------------------------------------------
+    pub filter_all: &'static str,
+    pub filter_open: &'static str,
+    pub filter_done: &'static str,
+    pub empty_all: &'static str,
+    pub empty_open: &'static str,
+    pub empty_done: &'static str,
+    // -- sidebar / trash ----------------------------------------------------------------------
+    pub contents: &'static str,
+    pub trash_empty_note: &'static str,
+    pub confirm_q: &'static str,
+    pub empty_trash_btn: &'static str,
+    pub restore: &'static str,
+    pub panel_placeholder: &'static str,
+    pub plugin_events: &'static str,
+    // -- AI panel -------------------------------------------------------------------------------
+    pub ai_configure: &'static str,
+    pub ai_empty_hint: &'static str,
+    pub you: &'static str,
+    pub assistant: &'static str,
+    pub thinking: &'static str,
+    pub insert_cursor: &'static str,
+    pub replace_note: &'static str,
+    pub copy: &'static str,
+    pub include_on: &'static str,
+    pub include_off: &'static str,
+    pub send: &'static str,
+    pub ai_placeholder: &'static str,
+    pub back_to_notes: &'static str,
+    pub ai_err_no_model: &'static str,
+    pub ai_err_no_key: &'static str,
+    pub ai_err_empty_note: &'static str,
+    pub src_selection: &'static str,
+    pub src_note: &'static str,
+    pub src_paragraph: &'static str,
+    pub translate: &'static str,
+    pub rewrite: &'static str,
+    pub continue_writing: &'static str,
+    pub summarize: &'static str,
+    // -- fragments (used only by the formatting helpers below) ----------------
+    pub click_sync_suffix: &'static str,
+    pub last_sync_failed_prefix: &'static str,
+    pub login_failed_prefix: &'static str,
+    pub signing_in: &'static str,
+    pub enter_email_and_password: &'static str,
+    pub banner_conflict_a: &'static str,
+    pub banner_conflict_b: &'static str,
+    pub banner_conflict_c: &'static str,
+    pub banner_reload_a: &'static str,
+    pub banner_reload_b: &'static str,
+    pub lock_a: &'static str,
+    pub lock_b: &'static str,
+    pub lock_c: &'static str,
+    pub plugin_cmd_done_prefix: &'static str,
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+impl Tr {
+    /// Sync chip after a successful round: `↑N ↓N 🗑N ⚠N · HH:MM:SS`.
+    pub fn sync_report(
+        &self,
+        pushed: usize,
+        pulled: usize,
+        removed: usize,
+        conflicts: usize,
+        clock: &str,
+    ) -> String {
+        format!("↑{pushed} ↓{pulled} 🗑{removed} ⚠{conflicts} · {clock}")
+    }
+
+    /// Sync chip while logged in without a fresh report.
+    pub fn click_to_sync(&self, email: &str) -> String {
+        format!("{email} · {}", self.click_sync_suffix)
+    }
+
+    /// Red line under the connection panel after a failed round.
+    pub fn last_sync_failed(&self, err: &str) -> String {
+        format!("{}{err}", self.last_sync_failed_prefix)
+    }
+
+    /// Banner: the remote copy was kept as a numbered conflict file.
+    pub fn banner_conflict(&self, path: &str, copy: &str) -> String {
+        format!(
+            "{}{path}{}{copy}{}",
+            self.banner_conflict_a, self.banner_conflict_b, self.banner_conflict_c
+        )
+    }
+
+    /// Banner: clean reload offered for a remotely updated note.
+    pub fn banner_reload(&self, path: &str) -> String {
+        format!("{}{path}{}", self.banner_reload_a, self.banner_reload_b)
+    }
+
+    /// Banner: the open note's edit-session lock is held elsewhere.
+    pub fn lock_banner(&self, path: &str, holder: &str) -> String {
+        format!("{}{path}{}{holder}{}", self.lock_a, self.lock_b, self.lock_c)
+    }
+
+    /// AI quick-action echo above the conversation, e.g. `改写 (选区, 120 chars)`.
+    pub fn action_echo(&self, label: &str, kind: &str, chars: usize) -> String {
+        format!("{label} ({kind}, {chars} chars)")
+    }
+
+    /// Toast after running a plugin command.
+    pub fn plugin_cmd_done(&self, title: &str) -> String {
+        format!("{}{title}", self.plugin_cmd_done_prefix)
+    }
+}
+
+/// English table (the original copy).
+pub const EN: Tr = Tr {
+    edit: "Edit",
+    split: "Split",
+    preview_mode: "Preview",
+    tasks: "Tasks",
+    settings_btn: "⚙ Settings",
+    local_library: "Local library",
+    syncing: "Syncing…",
+    sync_failed_retry: "Sync failed (click to retry)",
+    sync_chip: "Sync",
+    synced: "Synced",
+    connect_server: "Connect sync server",
+    collapse: "Collapse",
+    server: "Server",
+    email: "Email",
+    password: "Password",
+    signed_in_switch: "Signed in; sign in again to switch accounts",
+    sign_in: "Sign in",
+    sign_out: "Sign out",
+    conflict_files_title: "Conflict files (a copy kept on both the local side and the server):",
+    reload: "Reload",
+    dismiss: "Dismiss",
+    another_session: "another session",
+    settings_title: "Settings",
+    close: "Close",
+    preview_title: "Preview",
+    empty_document: "(empty document)",
+    appearance: "Appearance",
+    theme: "Theme",
+    follow_system: "Follow system",
+    light: "Light",
+    dark: "Dark",
+    body_font: "Body font size",
+    lang_label: "Language",
+    small: "Small",
+    medium: "Medium",
+    large: "Large",
+    theme_pack: "Theme pack",
+    builtin: "Built-in",
+    note_lang_font: "Body font size and language are persisted only this milestone; applying them to UI copy and rendering is deferred.",
+    note_theme_packs: "Theme packs are scanned once at startup from <data directory>/themes/*.json (desktop only). Unknown token names are ignored with a warning; a file with an invalid hex/oklch color is skipped. Contrast is validated per WCAG 2.x (body/text/text_secondary >= 4.5:1, accent >= 3:1 against the background): a pack failing it is tinted red, warned below the list and never applied.",
+    editor_sec: "Editor",
+    font_size: "Font size",
+    autosave_interval: "Autosave interval",
+    tab_width: "Tab width",
+    markdown_deco: "Markdown decorations",
+    on: "On",
+    off: "Off",
+    note_editor: "The autosave interval is the disk write-back debounce and takes effect immediately; font size and tab width are persisted only this milestone.",
+    sync_sec: "Sync",
+    server_address: "Server address",
+    auto_sync: "Auto sync",
+    sync_interval: "Sync interval",
+    sync_interval_value: "Every 5 minutes (placeholder; this milestone is manual + server-event triggered only)",
+    data_directory: "Data directory",
+    desktop_only: "Desktop only",
+    wasm_server_na: "Not available (wasm demo)",
+    account: "Account",
+    not_signed_in: "Not signed in",
+    local_library_mode: "Local library mode (sync not wired)",
+    current_account: "Current account",
+    wasm_no_sync_account: "Not signed in (wasm demo has no sync)",
+    provider: "Provider",
+    base_url: "Base URL",
+    model: "Model",
+    api_key: "API Key",
+    key_status: "Key status",
+    not_set: "Not set",
+    set: "Set",
+    save_ai: "Save AI settings",
+    note_ai: "Leave the key empty to keep it; no plaintext echo. This milestone is form + persistence only, no calls are made. The key is stored in the OS keyring on desktop (in memory on wasm).",
+    plugins_sec: "Plugins",
+    no_plugins: "No plugins found (each plugin lives in <data directory>/plugins/<id>/plugin.json).",
+    no_plugin_commands: "No plugin commands registered (disabled plugins are skipped).",
+    note_plugins: "Enable/disable is in-memory this milestone: disabled plugins' commands, panels and event hooks are skipped by the plugin host.",
+    plugins_wasm_note: "The plugin system is planned for M2 and not available in this version.",
+    perm_none: "none",
+    shortcuts_sec: "Shortcuts",
+    shortcuts_note_label: "Note",
+    shortcuts_note_value: "Window-level shortcuts; work while the editor is focused (Ctrl = the primary modifier, ⌘ on macOS)",
+    bound: "Bound",
+    planned: "Planned",
+    key_save: "Save the current note immediately",
+    key_cycle: "Cycle Edit / Split / Preview",
+    key_tasks: "Toggle the Tasks view",
+    key_settings_page: "Open the Settings page",
+    key_toggle_task: "Toggle the checkbox on the caret's task line",
+    key_search: "Focus search (deferred: no search field yet)",
+    about: "About",
+    version: "Version",
+    description: "Description",
+    about_desc: "noter — a local-first notes + todo app (built on rune)",
+    source: "Source",
+    filter_all: "All",
+    filter_open: "Open",
+    filter_done: "Done",
+    empty_all: "No tasks in any notes yet; write a - [ ] todo line in a note.",
+    empty_open: "No open tasks; all done 🎉",
+    empty_done: "No completed tasks yet.",
+    contents: "Contents",
+    trash_empty_note: "  (trash is empty)",
+    confirm_q: "Confirm?",
+    empty_trash_btn: "Empty",
+    restore: "Restore",
+    panel_placeholder: "(panel content placeholder — plugin host)",
+    plugin_events: "Plugin events (envelope round-trips)",
+    ai_configure: "Configure AI in Settings",
+    ai_empty_hint: "Chat with noter, or use the quick actions below; they run on the current note or selection.",
+    you: "You",
+    assistant: "Assistant",
+    thinking: "Thinking…",
+    insert_cursor: "Insert at cursor",
+    replace_note: "Replace note",
+    copy: "Copy",
+    include_on: "Include current note: on",
+    include_off: "Include current note: off",
+    send: "Send",
+    ai_placeholder: "Ask, or /summarize /translate /continue /rewrite",
+    back_to_notes: "Notes",
+    ai_err_no_model: "Set a model in Settings first.",
+    ai_err_no_key: "Configure AI in Settings (provider and API key).",
+    ai_err_empty_note: "Nothing to work on: the note is empty.",
+    src_selection: "selection",
+    src_note: "note",
+    src_paragraph: "paragraph at cursor",
+    translate: "Translate",
+    rewrite: "Rewrite",
+    continue_writing: "Continue",
+    summarize: "Summarize",
+    // fragments
+    click_sync_suffix: "Click to sync",
+    last_sync_failed_prefix: "Last sync failed: ",
+    login_failed_prefix: "Login failed: ",
+    signing_in: "Signing in…",
+    enter_email_and_password: "Please enter the email and password",
+    banner_conflict_a: "",
+    banner_conflict_b: " was updated remotely; your version was kept and the remote copy saved as ",
+    banner_conflict_c: ".",
+    banner_reload_a: "",
+    banner_reload_b: " was updated remotely. Reload? (your unsaved edits are kept)",
+    lock_a: "",
+    lock_b: " is locked by ",
+    lock_c: "; you can edit locally, but the server will reject your pushes until the lock is released.",
+    plugin_cmd_done_prefix: "plugin command executed: ",
+};
+
+/// Chinese table (运行时 UI 语言数据).
+pub const ZH: Tr = Tr {
+    edit: "编辑",
+    split: "分栏",
+    preview_mode: "预览",
+    tasks: "任务",
+    settings_btn: "⚙ 设置",
+    local_library: "本地笔记库",
+    syncing: "同步中…",
+    sync_failed_retry: "同步失败（点击重试）",
+    sync_chip: "同步",
+    synced: "已同步",
+    connect_server: "连接同步服务器",
+    collapse: "收起",
+    server: "服务器",
+    email: "邮箱",
+    password: "密码",
+    signed_in_switch: "已登录；再次登录可切换账号",
+    sign_in: "登录",
+    sign_out: "退出登录",
+    conflict_files_title: "冲突文件（本地与服务器各保留了一份副本）：",
+    reload: "重新加载",
+    dismiss: "忽略",
+    another_session: "另一个会话",
+    settings_title: "设置",
+    close: "关闭",
+    preview_title: "预览",
+    empty_document: "（空文档）",
+    appearance: "外观",
+    theme: "主题",
+    follow_system: "跟随系统",
+    light: "浅色",
+    dark: "深色",
+    body_font: "正文字号",
+    lang_label: "语言",
+    small: "小",
+    medium: "中",
+    large: "大",
+    theme_pack: "主题包",
+    builtin: "内置",
+    note_lang_font: "正文字号与语言当前仅持久化保存，应用到界面文案与渲染推迟到后续版本。",
+    note_theme_packs: "主题包在启动时从 <数据目录>/themes/*.json 扫描一次（仅桌面端）。未知 token 名称会忽略并告警；hex/oklch 颜色非法的文件会被跳过。对比度按 WCAG 2.x 校验（body/text/text_secondary 对背景 ≥ 4.5:1，accent ≥ 3:1）：不达标的主题包显示为红色、在列表下方告警且永不应用。",
+    editor_sec: "编辑器",
+    font_size: "字号",
+    autosave_interval: "自动保存间隔",
+    tab_width: "Tab 宽度",
+    markdown_deco: "Markdown 装饰",
+    on: "开",
+    off: "关",
+    note_editor: "自动保存间隔即磁盘写回的去抖时间，立即生效；字号与 Tab 宽度当前仅持久化保存。",
+    sync_sec: "同步",
+    server_address: "服务器地址",
+    auto_sync: "自动同步",
+    sync_interval: "同步间隔",
+    sync_interval_value: "每 5 分钟（占位；本版本仅支持手动 + 服务器事件触发）",
+    data_directory: "数据目录",
+    desktop_only: "仅桌面端",
+    wasm_server_na: "不可用（wasm 演示）",
+    account: "账号",
+    not_signed_in: "未登录",
+    local_library_mode: "本地笔记库模式（同步未接入）",
+    current_account: "当前账号",
+    wasm_no_sync_account: "未登录（wasm 演示无同步）",
+    provider: "提供商",
+    base_url: "Base URL",
+    model: "模型",
+    api_key: "API 密钥",
+    key_status: "密钥状态",
+    not_set: "未设置",
+    set: "已设置",
+    save_ai: "保存 AI 设置",
+    note_ai: "密钥留空则保持不变；不明文回显。本版本仅表单 + 持久化，不发起调用。密钥在桌面端存于操作系统凭据管理器（wasm 端仅存内存）。",
+    plugins_sec: "插件",
+    no_plugins: "未发现插件（每个插件位于 <数据目录>/plugins/<id>/plugin.json）。",
+    no_plugin_commands: "没有已注册的插件命令（被禁用的插件会被跳过）。",
+    note_plugins: "本版本启用/禁用仅存内存：被禁用插件的命令、面板与事件钩子会被插件宿主跳过。",
+    plugins_wasm_note: "插件系统规划于 M2，本版本不可用。",
+    perm_none: "无",
+    shortcuts_sec: "快捷键",
+    shortcuts_note_label: "说明",
+    shortcuts_note_value: "窗口级快捷键；编辑器获得焦点时同样生效（Ctrl = 主修饰键，macOS 为 ⌘）",
+    bound: "已绑定",
+    planned: "计划中",
+    key_save: "立即保存当前笔记",
+    key_cycle: "循环切换 编辑 / 分栏 / 预览",
+    key_tasks: "打开/关闭任务视图",
+    key_settings_page: "打开设置页",
+    key_toggle_task: "切换光标所在任务行的勾选状态",
+    key_search: "聚焦搜索（暂缓：搜索框尚未实现）",
+    about: "关于",
+    version: "版本",
+    description: "描述",
+    about_desc: "noter — 本地优先的笔记 + 待办应用（基于 rune 构建）",
+    source: "源码",
+    filter_all: "全部",
+    filter_open: "未完成",
+    filter_done: "已完成",
+    empty_all: "还没有任何笔记包含任务；在笔记里写一行 - [ ] 待办即可。",
+    empty_open: "没有未完成的任务；全部完成 🎉",
+    empty_done: "还没有已完成的任务。",
+    contents: "目录",
+    trash_empty_note: "  （回收站为空）",
+    confirm_q: "确认？",
+    empty_trash_btn: "清空",
+    restore: "恢复",
+    panel_placeholder: "（面板内容占位 — 插件宿主）",
+    plugin_events: "插件事件（信封往返日志）",
+    ai_configure: "请先在设置中配置 AI",
+    ai_empty_hint: "与 noter 对话，或使用下方快捷操作；它们作用于当前笔记或选区。",
+    you: "你",
+    assistant: "助手",
+    thinking: "思考中…",
+    insert_cursor: "插入到光标处",
+    replace_note: "替换笔记",
+    copy: "复制",
+    include_on: "附带当前笔记：开",
+    include_off: "附带当前笔记：关",
+    send: "发送",
+    ai_placeholder: "提问，或 /summarize /translate /continue /rewrite",
+    back_to_notes: "笔记",
+    ai_err_no_model: "请先在设置中填写模型。",
+    ai_err_no_key: "请在设置中配置 AI（提供商与 API 密钥）。",
+    ai_err_empty_note: "没有可处理的内容：笔记为空。",
+    src_selection: "选区",
+    src_note: "整篇笔记",
+    src_paragraph: "光标所在段落",
+    translate: "翻译",
+    rewrite: "改写",
+    continue_writing: "续写",
+    summarize: "总结",
+    // fragments
+    click_sync_suffix: "点击同步",
+    last_sync_failed_prefix: "上次同步失败：",
+    login_failed_prefix: "登录失败：",
+    signing_in: "登录中…",
+    enter_email_and_password: "请输入邮箱和密码",
+    banner_conflict_a: "",
+    banner_conflict_b: " 已被远端更新；已保留你的版本，远端副本另存为 ",
+    banner_conflict_c: "。",
+    banner_reload_a: "",
+    banner_reload_b: " 已被远端更新。重新加载？（未保存的本地编辑会保留）",
+    lock_a: "",
+    lock_b: " 正被 ",
+    lock_c: " 锁定；你可以继续本地编辑，但在锁释放前服务器会拒绝你的推送。",
+    plugin_cmd_done_prefix: "插件命令已执行：",
+};
+
+/// Map `Settings.lang` (0 = zh, 1 = en) to its copy table. Any other value
+/// falls back to Chinese (the app's default language).
+pub fn tr(lang: u8) -> &'static Tr {
+    if lang == 1 { &EN } else { &ZH }
+}

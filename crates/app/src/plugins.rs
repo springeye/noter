@@ -687,7 +687,9 @@ impl Plugins {
     /// and report the result in a toast.
     pub fn run_command(&mut self, plugin: &str, command: &CommandDef) -> String {
         self.dispatch_and_log(plugin, "notes.read", serde_json::json!({ "path": "current" }));
-        format!("plugin command executed: {}", command.title)
+        // Only the command title; the caller wraps it with the localized
+        // "command executed" prefix for the toast.
+        command.title.clone()
     }
 
     /// Build a request envelope, push it through the plugin's wasmtime

@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt as _;
 
-use crate::{State, theme::TokenTable};
+use crate::{State, i18n::Tr, theme::TokenTable};
 
 /// Built-in system prompt for the assistant.
 const SYSTEM_PROMPT: &str = "You are the noter note assistant. You help the user with their notes: \
@@ -47,16 +47,18 @@ pub(crate) enum AiAction {
 }
 
 impl AiAction {
-    fn label(self) -> &'static str {
+    /// Visible pill label (from the i18n table).
+    fn label(self, t: &Tr) -> &'static str {
         match self {
-            AiAction::Rewrite => "Rewrite",
-            AiAction::Continue => "Continue",
-            AiAction::Summarize => "Summarize",
-            AiAction::Translate => "Translate",
+            AiAction::Rewrite => t.rewrite,
+            AiAction::Continue => t.continue_writing,
+            AiAction::Summarize => t.summarize,
+            AiAction::Translate => t.translate,
         }
     }
 
-    /// The user-facing instruction sent to the model.
+    /// The user-facing instruction sent to the model. Kept in English on
+    /// purpose: this is a model prompt, not UI copy.
     fn prompt(self, source: &str, target_lang: usize) -> String {
         let head = match self {
             AiAction::Rewrite => {
@@ -262,15 +264,16 @@ fn provider_kind(idx: u8) -> ProviderKind {
 /// Build the runtime [`AiSettings`] from the persisted user settings, or a
 /// human-readable configuration error (never panic, never log the key).
 fn ai_settings(s: &State) -> Result<AiSettings, String> {
+    let t = s.t();
     let g = &s.settings;
     let model = g.ai_model.trim().to_string();
     if model.is_empty() {
-        return Err("Set a model in Settings first.".to_string());
+        return Err(String::from(t.ai_err_no_model));
     }
     let kind = provider_kind(g.ai_provider);
     let key = g.ai_key.trim();
     if kind != ProviderKind::Ollama && key.is_empty() {
-        return Err("Configure AI in Settings (provider and API key).".to_string());
+        return Err(String::from(t.ai_err_no_key));
     }
     let base = g.ai_base_url.trim();
     Ok(AiSettings {
@@ -448,6 +451,15 @@ pub(crate) fn chat_send(s: &mut State) {
     dispatch(s, raw.clone(), raw);
 }
 
+/// Map `source_text`'s English kind tag to its localized copy.
+fn kind_label(t: &Tr, kind: &str) -> &'static str {
+    match kind {
+        "selection" => t.src_selection,
+        "paragraph at cursor" => t.src_paragraph,
+        _ => t.src_note,
+    }
+}
+
 /// Run a quick action button against the current note/selection and append
 /// the result to the conversation.
 pub(crate) fn run_action(s: &mut State, action: AiAction) {
@@ -459,12 +471,12 @@ pub(crate) fn run_action(s: &mut State, action: AiAction) {
         source_text(edit)
     };
     if source.trim().is_empty() {
-        s.ai.error = Some("Nothing to work on: the note is empty.".to_string());
+        s.ai.error = Some(String::from(s.t().ai_err_empty_note));
         return;
     }
     let lang = s.ai.translate_lang;
     let prompt = action.prompt(&source, lang);
-    let echo = format!("{} ({kind}, {} chars)", action.label(), source.len());
+    let echo = s.t().action_echo(action.label(s.t()), kind_label(s.t(), kind), source.len());
     dispatch(s, prompt, echo);
 }
 
@@ -550,26 +562,27 @@ pub(crate) fn ai_entry(s: &State, tk: TokenTable) -> El {
 
 /// The sidebar AI panel (fills the 260 pt sidebar slot while open).
 pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
     let mut body = col().key("ai-body").w_full().gap(6.0);
 
     // Unconfigured notice: no provider config / key yet.
     let configured = ai_settings(s).is_ok();
     if !configured {
-        body = body.child(text("Configure AI in Settings").key("ai-unconfigured")
+        body = body.child(text(t.ai_configure).key("ai-unconfigured")
             .font(type_::LABEL).color(tk.danger).w_full());
     }
 
     // Conversation history (in-memory, newest at the bottom).
     let mut list = col().key("ai-history").w_full().gap(6.0);
     if s.ai.history.is_empty() && !s.ai.busy {
-        list = list.child(text("Chat with noter, or use the quick actions below; they run on the current note or selection.").key("ai-empty")
+        list = list.child(text(t.ai_empty_hint).key("ai-empty")
             .font(type_::BODY).color(tk.text_secondary).w_full());
     }
     for (i, msg) in s.ai.history.iter().enumerate() {
         let (who, color) = if msg.user {
-            ("You", tk.text)
+            (t.you, tk.text)
         } else {
-            ("Assistant", tk.text_secondary)
+            (t.assistant, tk.text_secondary)
         };
         let mut card = col().key(format!("ai-msg-{i}")).w_full().gap(2.0)
             .padding(6.0).radius(radius::SM).fill(tk.control_track);
@@ -581,11 +594,11 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
         if !msg.user && s.ai.last_result.as_deref() == Some(msg.content.as_str()) {
             let enabled = configured && !s.ai.busy;
             card = card.child(row().key("ai-result-actions").w_full().gap(4.0)
-                .child(pill("Insert at cursor", "ai-insert", false, tk, enabled,
+                .child(pill(t.insert_cursor, "ai-insert", false, tk, enabled,
                     |st: &mut State| insert_result(st)))
-                .child(pill("Replace note", "ai-replace", false, tk, enabled,
+                .child(pill(t.replace_note, "ai-replace", false, tk, enabled,
                     |st: &mut State| replace_note(st)))
-                .child(pill("Copy", "ai-copy", false, tk, enabled,
+                .child(pill(t.copy, "ai-copy", false, tk, enabled,
                     |st: &mut State| copy_result(st))));
         }
         list = list.child(card);
@@ -595,10 +608,10 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
         // only until the first fragment lands.
         let mut card = col().key("ai-streaming").w_full().gap(2.0)
             .padding(6.0).radius(radius::SM).fill(tk.control_track);
-        card = card.child(text("Assistant").key("ai-streaming-who")
+        card = card.child(text(t.assistant).key("ai-streaming-who")
             .font(type_::LABEL).color(tk.text_secondary));
         if s.ai.streaming.is_empty() {
-            card = card.child(text("Thinking…").key("ai-thinking")
+            card = card.child(text(t.thinking).key("ai-thinking")
                 .font(type_::LABEL).color(tk.text_secondary));
         } else {
             card = card.child(text(s.ai.streaming.clone())
@@ -621,18 +634,17 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
     let actions_enabled = configured && !s.ai.busy;
     let mut actions = row().key("ai-actions").w_full().gap(4.0);
     for action in [AiAction::Rewrite, AiAction::Continue, AiAction::Summarize] {
-        actions = actions.child(pill(action.label(), "ai-act", false, tk,
+        actions = actions.child(pill(action.label(t), "ai-act", false, tk,
             actions_enabled, move |st: &mut State| run_action(st, action)));
     }
     let translate = AiAction::Translate;
-    actions = actions.child(pill("Translate", "ai-act-translate", false, tk,
+    actions = actions.child(pill(translate.label(t), "ai-act-translate", false, tk,
         actions_enabled, move |st: &mut State| run_action(st, translate)));
     body = body.child(actions);
 
     // Options row: context toggle + translation target language.
     body = body.child(row().key("ai-opts").w_full().gap(4.0).center_y()
-        .child(pill(if s.ai.include_note { "Include current note: on" }
-            else { "Include current note: off" },
+        .child(pill(if s.ai.include_note { t.include_on } else { t.include_off },
             "ai-include", s.ai.include_note, tk, !s.ai.busy,
             |st: &mut State| st.ai.include_note = !st.ai.include_note))
         .child(pill("EN", "ai-lang-en", s.ai.translate_lang == 0, tk, true,
@@ -647,10 +659,10 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
         .child(text_input(&s.ai.input, type_::BODY).key("ai-input")
             .w_full().h(30.0).px(8.0).radius(radius::SM)
             .fill(tk.control_track).color(tk.text)
-            .placeholder("Ask, or /summarize /translate /continue /rewrite", tk.text_secondary)
+            .placeholder(t.ai_placeholder, tk.text_secondary)
             .on_edit(|st: &mut State| &mut st.ai.input)
             .on_submit(|st: &mut State, _tx: &mut Tx| chat_send(st)))
-        .child(text("Send").key("ai-send").font(type_::LABEL)
+        .child(text(t.send).key("ai-send").font(type_::LABEL)
             .color(if disabled { tk.text_secondary } else { tk.accent })
             .px(10.0).py(4.0).radius(radius::SM).fill(tk.control_track)
             .on_press(|st: &mut State| chat_send(st))));
@@ -660,7 +672,7 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
         .child(row().key("ai-head").w_full().gap(8.0).center_y()
             .child(text("AI").key("ai-title").font(type_::SECTION).color(tk.text_secondary))
             .child(el().key("ai-head-spacer").grow(1.0))
-            .child(text("Notes").key("ai-close").font(type_::LABEL)
+            .child(text(t.back_to_notes).key("ai-close").font(type_::LABEL)
                 .color(tk.text_secondary).px(10.0).py(4.0)
                 .on_press(|st: &mut State| close_ai(st))))
         .child(body)
