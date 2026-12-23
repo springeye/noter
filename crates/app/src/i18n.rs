@@ -234,6 +234,22 @@ pub struct Tr {
     pub outline: &'static str,
     // -- shortcuts ------------------------------------------------------------------
     pub key_new_note: &'static str,
+    // -- editor Markdown toolbar (glyph buttons; tooltips only) ---------------
+    pub tb_heading1: &'static str,
+    pub tb_heading2: &'static str,
+    pub tb_bold: &'static str,
+    pub tb_italic: &'static str,
+    pub tb_strike: &'static str,
+    pub tb_code: &'static str,
+    pub tb_code_block: &'static str,
+    pub tb_quote: &'static str,
+    pub tb_bullet: &'static str,
+    pub tb_numbered: &'static str,
+    pub tb_task: &'static str,
+    pub tb_link: &'static str,
+    pub tb_table: &'static str,
+    /// Placeholder word inserted for empty selections (bold/italic/link...).
+    pub tb_text: &'static str,
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -471,6 +487,20 @@ pub const EN: Tr = Tr {
     rename_hint: "Enter to confirm, Esc to cancel",
     outline: "Outline",
     key_new_note: "New note",
+    tb_heading1: "Toggle heading 1 (# )",
+    tb_heading2: "Toggle heading 2 (## )",
+    tb_bold: "Toggle bold (**)",
+    tb_italic: "Toggle italic (*)",
+    tb_strike: "Toggle strikethrough (~~)",
+    tb_code: "Toggle inline code (`)",
+    tb_code_block: "Fenced code block",
+    tb_quote: "Toggle blockquote (> )",
+    tb_bullet: "Toggle bullet list (- )",
+    tb_numbered: "Toggle numbered list (1. )",
+    tb_task: "Toggle task item (- [ ] )",
+    tb_link: "Insert link ([text](url))",
+    tb_table: "Insert table",
+    tb_text: "text",
 };
 
 /// Chinese table (运行时 UI 语言数据).
@@ -645,6 +675,20 @@ pub const ZH: Tr = Tr {
     rename_hint: "回车确认，Esc 取消",
     outline: "大纲",
     key_new_note: "新建笔记",
+    tb_heading1: "切换一级标题（# ）",
+    tb_heading2: "切换二级标题（## ）",
+    tb_bold: "切换加粗（**）",
+    tb_italic: "切换斜体（*）",
+    tb_strike: "切换删除线（~~）",
+    tb_code: "切换行内代码（`）",
+    tb_code_block: "围栏代码块",
+    tb_quote: "切换引用（> ）",
+    tb_bullet: "切换无序列表（- ）",
+    tb_numbered: "切换有序列表（1. ）",
+    tb_task: "切换任务项（- [ ] ）",
+    tb_link: "插入链接（[文字](url)）",
+    tb_table: "插入表格",
+    tb_text: "文字",
 };
 
 /// Map `Settings.lang` (0 = zh, 1 = en) to its copy table. Any other value

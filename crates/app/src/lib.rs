@@ -4891,11 +4891,7 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
                             .font(type_::LABEL).color(tk.text_secondary)),
                 ),
         )
-        .child(el().key("toolbar-reserve").w_full().h(44.0)
-            // EdgeEver rhythm: a 44 pt toolbar band sits between the title
-            // head and the body; the buttons themselves land here later —
-            // only the spacing structure is reserved now.
-            .fill(tk.card))
+        .child(editor_toolbar(s, tk))
         .child(el().key("editor-body").w_full().grow(1.0).min_h(0.0)
             .fill(tk.card)
             .child({
@@ -4931,6 +4927,207 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
                     None => input,
                 }
             }))
+}
+
+// ---------------------------------------------------------------------------
+// Editor Markdown toolbar
+// ---------------------------------------------------------------------------
+
+/// One glyph button in the editor Markdown toolbar: a 28 px square that
+/// wraps/inserts Markdown syntax at the editor's primary caret. Tooltips come
+/// from i18n (glyphs need no translation); hover/press follow the shared
+/// control conventions.
+fn toolbar_button(
+    key: &'static str,
+    glyph: &'static str,
+    tip: &'static str,
+    glyph_size: f32,
+    tk: TokenTable,
+    act: impl Fn(&mut State) + 'static,
+) -> El {
+    row().key(key).w(28.0).h(28.0).center_y().justify_center()
+        .radius(radius::SM)
+        .hover(tk.control_track)
+        .hover_motion(hover_in(), hover_out())
+        .press_scale(0.94).press_motion(hover_in(), hover_out())
+        .help(tip)
+        .on_press(move |st: &mut State| act(st))
+        .child(text(glyph).font(TextStyle::new(glyph_size, 600.0)).color(tk.text_secondary))
+}
+
+/// The Markdown toolbar band between the editor head and the body (replaces
+/// the earlier `toolbar-reserve` spacer). It lives inside `editor_pane`, so it
+/// appears whenever the editor pane does (Edit / Split) and never over the
+/// preview side. Every insert targets the primary caret of the selected
+/// note's editor; the insertion helpers below match the noter-markdown
+/// (comrak, GFM strikethrough/table/tasklist) syntax set, so what lands in
+/// the source renders in the preview as-is.
+fn editor_toolbar(s: &State, tk: TokenTable) -> El {
+    let t = s.t();
+    row().key("editor-toolbar").w_full().h(40.0).px(16.0).gap(4.0).center_y()
+        .fill(tk.card)
+        .child(toolbar_button("tb-h1", "H1", t.tb_heading1, 10.5, tk,
+            |st| toggle_heading(st.editor_lens(), 1)))
+        .child(toolbar_button("tb-h2", "H2", t.tb_heading2, 10.5, tk,
+            |st| toggle_heading(st.editor_lens(), 2)))
+        .child(toolbar_button("tb-bold", "B", t.tb_bold, 12.5, tk, |st| {
+            let ph = st.t().tb_text;
+            toggle_wrap_marker(st.editor_lens(), "**", ph);
+        }))
+        .child(toolbar_button("tb-italic", "I", t.tb_italic, 12.5, tk, |st| {
+            let ph = st.t().tb_text;
+            toggle_wrap_marker(st.editor_lens(), "*", ph);
+        }))
+        .child(toolbar_button("tb-strike", "S", t.tb_strike, 12.5, tk, |st| {
+            let ph = st.t().tb_text;
+            toggle_wrap_marker(st.editor_lens(), "~~", ph);
+        }))
+        .child(toolbar_button("tb-code", "`", t.tb_code, 12.5, tk, |st| {
+            let ph = st.t().tb_text;
+            toggle_wrap_marker(st.editor_lens(), "`", ph);
+        }))
+        .child(toolbar_button("tb-code-block", "```", t.tb_code_block, 9.5, tk,
+            |st| insert_code_block(st.editor_lens())))
+        .child(toolbar_button("tb-quote", ">", t.tb_quote, 12.5, tk,
+            |st| toggle_line_prefix(st.editor_lens(), "> ")))
+        .child(toolbar_button("tb-bullet", "•", t.tb_bullet, 13.0, tk,
+            |st| toggle_line_prefix(st.editor_lens(), "- ")))
+        .child(toolbar_button("tb-numbered", "1.", t.tb_numbered, 10.5, tk,
+            |st| toggle_line_prefix(st.editor_lens(), "1. ")))
+        .child(toolbar_button("tb-task", "[ ]", t.tb_task, 9.5, tk,
+            |st| toggle_line_prefix(st.editor_lens(), "- [ ] ")))
+        .child(toolbar_button("tb-link", "@", t.tb_link, 12.5, tk, |st| {
+            let ph = st.t().tb_text;
+            insert_link(st.editor_lens(), ph);
+        }))
+        .child(toolbar_button("tb-table", "⊞", t.tb_table, 12.5, tk,
+            |st| insert_table(st.editor_lens())))
+}
+
+/// Ordered byte range of the line (excluding its `\n`) containing the
+/// primary caret.
+fn primary_line_range(edit: &TextEdit) -> (usize, usize) {
+    let at = edit.carets().first().map(|c| c.range().1).unwrap_or(0);
+    let r = edit.line_range(edit.line_of_byte(at));
+    (r.start, r.end)
+}
+
+/// Primary caret as an ordered `(anchor, focus)` range (0 when no caret).
+fn primary_range(edit: &TextEdit) -> (usize, usize) {
+    edit.carets().first().map(|c| c.range()).unwrap_or((0, 0))
+}
+
+/// Strips a leading ATX heading marker (`#`×1..=6 plus one space); a `#` run
+/// without the separating space is not a heading and stays untouched.
+fn strip_atx_heading(line: &str) -> &str {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return line;
+    }
+    let rest = &line[hashes..];
+    match rest.strip_prefix(' ') {
+        Some(body) => body,
+        None if rest.is_empty() => "",
+        None => line,
+    }
+}
+
+/// Toggle an ATX heading of `level` (1 = `# `, 2 = `## `) on the line under
+/// the primary caret: same level removes it, another level replaces it,
+/// plain text gets the prefix. The caret keeps its offset in the line.
+fn toggle_heading(edit: &mut TextEdit, level: u8) {
+    let (a, b) = primary_line_range(edit);
+    let at = primary_range(edit).1;
+    let line = edit.text[a..b].to_owned();
+    let body = strip_atx_heading(&line);
+    let marker = format!("{} ", "#".repeat(level as usize));
+    let new = if line.starts_with(&marker) {
+        body.to_owned()
+    } else {
+        format!("{marker}{body}")
+    };
+    edit.set_selection(a, b);
+    edit.insert(&new);
+    let rel = (at - a).min(new.len());
+    edit.set_selection(a + rel, a + rel);
+}
+
+/// Toggle a literal line prefix (blockquote `> `, bullet `- `, ordered
+/// `1. `, task `- [ ] `) on the line under the primary caret.
+fn toggle_line_prefix(edit: &mut TextEdit, prefix: &str) {
+    let (a, b) = primary_line_range(edit);
+    let at = primary_range(edit).1;
+    let line = edit.text[a..b].to_owned();
+    let (new, delta) = match line.strip_prefix(prefix) {
+        Some(rest) => (rest.to_owned(), -(prefix.len() as isize)),
+        None => (format!("{prefix}{line}"), prefix.len() as isize),
+    };
+    edit.set_selection(a, b);
+    edit.insert(&new);
+    let rel = ((at - a) as isize + delta).clamp(0, new.len() as isize) as usize;
+    edit.set_selection(a + rel, a + rel);
+}
+
+/// Toggle a wrap marker (`**`, `*`, `` ` ``, `~~`) around the primary
+/// selection: a selection already fully wrapped unwraps (toggle); otherwise
+/// it is wrapped and stays selected. A collapsed caret inserts
+/// `marker placeholder marker` with the placeholder selected, so typing
+/// replaces it.
+fn toggle_wrap_marker(edit: &mut TextEdit, marker: &str, placeholder: &str) {
+    let (a, b) = primary_range(edit);
+    let sel = edit.text[a..b].to_owned();
+    let m = marker.len();
+    if sel.len() >= 2 * m && sel.starts_with(marker) && sel.ends_with(marker) {
+        let inner = sel[m..sel.len() - m].to_owned();
+        edit.set_selection(a, b);
+        edit.insert(&inner);
+        edit.set_selection(a, a + inner.len());
+    } else {
+        let body = if sel.is_empty() { placeholder.to_owned() } else { sel };
+        edit.set_selection(a, b);
+        edit.insert(&format!("{marker}{body}{marker}"));
+        edit.set_selection(a + m, a + m + body.len());
+    }
+}
+
+/// Wrap the primary selection (or an empty body) in a triple-backtick fence,
+/// breaking onto fresh lines first when the caret sits mid-line so the fence
+/// is a real block. The caret lands on the code's first line.
+fn insert_code_block(edit: &mut TextEdit) {
+    let (a, b) = primary_range(edit);
+    let body = edit.text[a..b].trim_matches('\n').to_owned();
+    let pre = if a > 0 && edit.text.as_bytes()[a - 1] != b'\n' { "\n" } else { "" };
+    let post = if b < edit.text.len() && edit.text.as_bytes()[b] != b'\n' { "\n" } else { "" };
+    let ins = format!("{pre}```\n{body}\n```{post}");
+    edit.set_selection(a, b);
+    edit.insert(&ins);
+    let caret = a + pre.len() + 4; // just past the opening "```\n"
+    edit.set_selection(caret, caret);
+}
+
+/// Wrap the primary selection as `[text](url)`; without a selection insert
+/// `[placeholder](url)`. The `url` segment is selected so typing replaces it.
+fn insert_link(edit: &mut TextEdit, placeholder: &str) {
+    let (a, b) = primary_range(edit);
+    let sel = edit.text[a..b].to_owned();
+    let body = if sel.is_empty() { placeholder.to_owned() } else { sel };
+    edit.set_selection(a, b);
+    edit.insert(&format!("[{body}](url)"));
+    let url_start = a + 1 + body.len() + 2; // "[" body "]("
+    edit.set_selection(url_start, url_start + 3);
+}
+
+/// Insert a GFM table template at the primary caret (a newline is added
+/// first when the caret is mid-line, so the pipe rows start on fresh lines).
+fn insert_table(edit: &mut TextEdit) {
+    let (a, b) = primary_range(edit);
+    let pre = if a > 0 && edit.text.as_bytes()[a - 1] != b'\n' { "\n" } else { "" };
+    let post = if b < edit.text.len() && edit.text.as_bytes()[b] != b'\n' { "\n" } else { "" };
+    let tpl = "| Header | Header |\n| --- | --- |\n| Cell | Cell |";
+    edit.set_selection(a, b);
+    edit.insert(&format!("{pre}{tpl}{post}"));
+    let caret = a + pre.len() + 2; // inside the first header cell
+    edit.set_selection(caret, caret);
 }
 
 /// Right pane: "Preview" header + noter-markdown tree rendered as styled blocks.
@@ -5376,5 +5573,108 @@ mod list_helpers_tests {
         s.delete_pending_dir("zzq/docs");
         assert!(s.pending_dirs.is_empty());
         assert!(!s.tree.iter().any(|r| r.key == "zzq/docs"));
+    }
+}
+
+#[cfg(test)]
+mod toolbar_tests {
+    use super::*;
+
+    /// Wrap: a selection gains markers and stays selected as the body.
+    #[test]
+    fn wrap_marker_wraps_and_selects_the_body() {
+        let mut e = TextEdit::new(String::from("hello"));
+        e.set_selection(0, 5);
+        toggle_wrap_marker(&mut e, "**", "text");
+        assert_eq!(e.text, "**hello**");
+        let (a, b) = primary_range(&e);
+        assert_eq!((a, b), (2, 7));
+    }
+
+    /// Toggle: a fully wrapped selection unwraps.
+    #[test]
+    fn wrap_marker_unwraps_a_fully_wrapped_selection() {
+        let mut e = TextEdit::new(String::from("**hello**"));
+        e.set_selection(0, 9);
+        toggle_wrap_marker(&mut e, "**", "text");
+        assert_eq!(e.text, "hello");
+        let (a, b) = primary_range(&e);
+        assert_eq!((a, b), (0, 5));
+    }
+
+    /// Empty selection: marker + placeholder, placeholder selected.
+    #[test]
+    fn wrap_marker_empty_selection_inserts_a_selected_placeholder() {
+        let mut e = TextEdit::new(String::from("ab"));
+        e.set_selection(1, 1);
+        toggle_wrap_marker(&mut e, "*", "text");
+        assert_eq!(e.text, "a*text*b");
+        let (a, b) = primary_range(&e);
+        assert_eq!((a, b), (2, 6));
+    }
+
+    /// Heading toggles on and off on the caret's line.
+    #[test]
+    fn heading_toggles_on_and_off() {
+        let mut e = TextEdit::new(String::from("Title\nbody"));
+        e.set_selection(2, 2);
+        toggle_heading(&mut e, 1);
+        assert!(e.text.starts_with("# Title\n"));
+        toggle_heading(&mut e, 1);
+        assert!(e.text.starts_with("Title\n"));
+    }
+
+    /// Heading on another level is replaced, not stacked.
+    #[test]
+    fn heading_upgrade_replaces_a_lower_level() {
+        let mut e = TextEdit::new(String::from("# Title\n"));
+        e.set_selection(0, 0);
+        toggle_heading(&mut e, 2);
+        assert!(e.text.starts_with("## Title\n"), "actual: {:?}", e.text);
+    }
+
+    /// Line prefixes (quote/list markers) toggle on and off.
+    #[test]
+    fn line_prefix_toggles() {
+        let mut e = TextEdit::new(String::from("item"));
+        toggle_line_prefix(&mut e, "- ");
+        assert_eq!(e.text, "- item");
+        toggle_line_prefix(&mut e, "- ");
+        assert_eq!(e.text, "item");
+    }
+
+    /// Code block and table inserts start on a fresh line when the caret is
+    /// mid-line.
+    #[test]
+    fn code_block_and_table_start_on_fresh_lines() {
+        let mut e = TextEdit::new(String::from("abc"));
+        e.set_selection(1, 1);
+        insert_code_block(&mut e);
+        assert!(e.text.starts_with("a\n```\n\n```\n"), "{}", e.text);
+        let mut t = TextEdit::new(String::from("abc"));
+        t.set_selection(1, 1);
+        insert_table(&mut t);
+        assert!(t.text.starts_with("a\n| Header | Header |\n| --- | --- |"), "{}", t.text);
+    }
+
+    /// Link: the selection becomes the label, the url segment is selected.
+    #[test]
+    fn link_wraps_the_selection_and_selects_the_url() {
+        let mut e = TextEdit::new(String::from("doc"));
+        e.set_selection(0, 3);
+        insert_link(&mut e, "text");
+        assert_eq!(e.text, "[doc](url)");
+        let (a, b) = primary_range(&e);
+        assert_eq!(&e.text[a..b], "url");
+    }
+
+    /// ATX stripping only accepts real headings (space after the hashes).
+    #[test]
+    fn strip_atx_heading_only_takes_real_headings() {
+        assert_eq!(strip_atx_heading("# H"), "H");
+        assert_eq!(strip_atx_heading("### H"), "H");
+        assert_eq!(strip_atx_heading("#htag"), "#htag");
+        assert_eq!(strip_atx_heading("plain"), "plain");
+        assert_eq!(strip_atx_heading("#"), "");
     }
 }
