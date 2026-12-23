@@ -20,7 +20,14 @@ use rune::{Color, oklch};
 /// theme fields plus noter's own accent / status colors (MASTER.md token
 /// list: accent, text, text_secondary, card, background, control_track and
 /// the status colors sync_ok / danger), extended with the design-mockup
-/// `--color-*` set: muted, border, primary/on-primary and the SSE-live blue.
+/// `--color-*` set: muted, border, primary/on-primary and the SSE-live blue,
+/// plus the EdgeEver workspace interaction colors (`selection`, `hover`).
+///
+/// Surface mapping (EdgeEver spec section 1.1, four distinct pane surfaces):
+/// `background` = workspace canvas, `muted` = sidebar pane, `control_track`
+/// = memo-list pane, `card` = editor / elevated surfaces. The brand accent
+/// is single-use: it colors only the "New note" primary button; every other
+/// control uses the neutral `selection` / `hover` / text tokens.
 #[derive(Clone, Copy)]
 pub(crate) struct TokenTable {
     pub background: Color,
@@ -28,17 +35,26 @@ pub(crate) struct TokenTable {
     pub text: Color,
     pub text_secondary: Color,
     pub control_track: Color,
-    /// Secondary surface (`--color-muted`): inputs, chips, group headers.
+    /// Secondary surface (`--color-muted`): the sidebar pane, inputs, chips,
+    /// group headers.
     pub muted: Color,
     /// Hairline separator (`--color-border`).
     pub border: Color,
-    /// Stone switch color (`--color-primary`) for active segmented buttons.
+    /// Neutral charcoal switch color (`--color-primary`) for active
+    /// segmented buttons and primary non-brand actions.
     pub primary: Color,
     /// Text drawn over [`TokenTable::primary`].
     pub on_primary: Color,
+    /// Brand accent (single-use: "New note" button only).
     pub accent: Color,
-    /// Text drawn over [`TokenTable::accent`] (primary action buttons).
+    /// Text drawn over [`TokenTable::accent`] (the New-note button label).
     pub on_accent: Color,
+    /// List-selected row wash (`--workspace-selection`, light #e4e7ea /
+    /// dark #333638): the neutral selected fill for rows and cards.
+    pub selection: Color,
+    /// Row hover wash (`--workspace-hover`): a neutral light/dark tint,
+    /// translucent so it composites over any pane surface.
+    pub hover: Color,
     /// Success green for the sync status chip.
     pub sync_ok: Color,
     /// SSE-live blue for the sync status chip.
@@ -48,41 +64,49 @@ pub(crate) struct TokenTable {
 }
 
 /// Built-in Light / Dark theme expressed as a token table. Values are the
-/// design-mockup `--color-*` set (warm cream background, stone primary,
-/// amber accent; dark variant is the #1C1917 stone scale). The light accent
-/// #D97706 measures 3.07:1 against #FFFBEB, inside the 3:1 WCAG minimum the
-/// contrast gate enforces; the dark accent #F59E0B measures 8.1:1.
+/// EdgeEver workspace palette (docs/agents/edgeever-ui-spec.md section 1):
+/// cool neutral charcoal surfaces (canvas #eef0f2 / sidebar #ebedf0 / list
+/// #f5f6f7 / editor #fcfcfd; dark: #121315 / #17181a / #1d1e20 / #222325),
+/// slate text (light primary #24292f, secondary #595959; dark #f4f4f4 /
+/// #a1a1a1) and the single-use brand green accent #16a06e (light uses the
+/// darker hover variant #12845b to clear the 3:1 gate at 4.1:1; dark
+/// #24b986 measures 7.4:1). `selection` / `hover` are the spec's neutral
+/// interaction colors, replacing the old full-surface accent derivations.
 pub(crate) fn builtin_tokens(dark: bool) -> TokenTable {
     if dark {
         TokenTable {
-            background: rune::hex("#1C1917").expect("valid hex"),
-            card: rune::hex("#292524").expect("valid hex"),
-            text: rune::hex("#F5F5F4").expect("valid hex"),
-            text_secondary: rune::hex("#A8A29E").expect("valid hex"),
-            control_track: rune::hex("#292524").expect("valid hex"),
-            muted: rune::hex("#292524").expect("valid hex"),
-            border: rune::hex("#44403C").expect("valid hex"),
-            primary: rune::hex("#A8A29E").expect("valid hex"),
-            on_primary: rune::hex("#0F172A").expect("valid hex"),
-            accent: rune::hex("#F59E0B").expect("valid hex"),
-            on_accent: rune::hex("#0F172A").expect("valid hex"),
+            background: rune::hex("#121315").expect("valid hex"),
+            card: rune::hex("#222325").expect("valid hex"),
+            text: rune::hex("#F4F4F4").expect("valid hex"),
+            text_secondary: rune::hex("#A1A1A1").expect("valid hex"),
+            control_track: rune::hex("#1D1E20").expect("valid hex"),
+            muted: rune::hex("#17181A").expect("valid hex"),
+            border: rune::hex("#323437").expect("valid hex"),
+            primary: rune::hex("#2E3134").expect("valid hex"),
+            on_primary: rune::hex("#EDEEEE").expect("valid hex"),
+            accent: rune::hex("#24B986").expect("valid hex"),
+            on_accent: rune::hex("#0B2018").expect("valid hex"),
+            selection: rune::hex("#333638").expect("valid hex"),
+            hover: rune::hex("#FFFFFF").expect("valid hex").alpha(0.06),
             sync_ok: rune::hex("#16A34A").expect("valid hex"),
             live: rune::hex("#2563EB").expect("valid hex"),
             danger: rune::hex("#DC2626").expect("valid hex"),
         }
     } else {
         TokenTable {
-            background: rune::hex("#FFFBEB").expect("valid hex"),
-            card: rune::hex("#FFFFFF").expect("valid hex"),
-            text: rune::hex("#0F172A").expect("valid hex"),
-            text_secondary: rune::hex("#475569").expect("valid hex"),
-            control_track: rune::hex("#F6F6F6").expect("valid hex"),
-            muted: rune::hex("#F6F6F6").expect("valid hex"),
-            border: rune::hex("#EEEDED").expect("valid hex"),
-            primary: rune::hex("#78716C").expect("valid hex"),
+            background: rune::hex("#EEF0F2").expect("valid hex"),
+            card: rune::hex("#FCFCFD").expect("valid hex"),
+            text: rune::hex("#24292F").expect("valid hex"),
+            text_secondary: rune::hex("#595959").expect("valid hex"),
+            control_track: rune::hex("#F5F6F7").expect("valid hex"),
+            muted: rune::hex("#EBEDF0").expect("valid hex"),
+            border: rune::hex("#E3E5E8").expect("valid hex"),
+            primary: rune::hex("#2A3037").expect("valid hex"),
             on_primary: rune::hex("#FFFFFF").expect("valid hex"),
-            accent: rune::hex("#D97706").expect("valid hex"),
-            on_accent: rune::hex("#000000").expect("valid hex"),
+            accent: rune::hex("#12845B").expect("valid hex"),
+            on_accent: rune::hex("#FFFFFF").expect("valid hex"),
+            selection: rune::hex("#E4E7EA").expect("valid hex"),
+            hover: rune::hex("#2A3037").expect("valid hex").alpha(0.05),
             sync_ok: rune::hex("#16A34A").expect("valid hex"),
             live: rune::hex("#2563EB").expect("valid hex"),
             danger: rune::hex("#DC2626").expect("valid hex"),
@@ -104,6 +128,8 @@ pub(crate) struct TokenOverrides {
     pub on_primary: Option<Color>,
     pub accent: Option<Color>,
     pub on_accent: Option<Color>,
+    pub selection: Option<Color>,
+    pub hover: Option<Color>,
     pub sync_ok: Option<Color>,
     pub live: Option<Color>,
     pub danger: Option<Color>,
@@ -123,6 +149,8 @@ impl TokenOverrides {
         if let Some(v) = self.on_primary { base.on_primary = v; }
         if let Some(v) = self.accent { base.accent = v; }
         if let Some(v) = self.on_accent { base.on_accent = v; }
+        if let Some(v) = self.selection { base.selection = v; }
+        if let Some(v) = self.hover { base.hover = v; }
         if let Some(v) = self.sync_ok { base.sync_ok = v; }
         if let Some(v) = self.live { base.live = v; }
         if let Some(v) = self.danger { base.danger = v; }
@@ -144,6 +172,8 @@ impl TokenOverrides {
             "on_primary" => &mut self.on_primary,
             "accent" => &mut self.accent,
             "on_accent" => &mut self.on_accent,
+            "selection" => &mut self.selection,
+            "hover" => &mut self.hover,
             "sync_ok" => &mut self.sync_ok,
             "live" => &mut self.live,
             "danger" => &mut self.danger,
@@ -279,18 +309,23 @@ pub(crate) struct AccentPreset {
     pub dark: &'static str,
 }
 
-/// The preset palette offered in the settings page. The first entry is the
-/// built-in amber family (same values as the base token tables), so picking
-/// it is visually identical to "默认" but persists an explicit choice.
+/// The preset palette offered in the settings page, retuned for the cool
+/// neutral charcoal bases (EdgeEver batch A). The first entry is the
+/// built-in brand-green family (light #12845b, the spec's hover variant of
+/// #16a06e, so it clears the 3:1 gate at 4.1:1; dark #24b986, the spec's
+/// dark hover variant). Each light/dark pair was verified ≥ 3:1 against its
+/// matching page background and ≥ 4.5:1 for the derived on_accent label
+/// (`accent_presets_meet_contrast_rules` enforces this). The chosen accent
+/// colors only the "New note" primary button (single-use brand rule).
 pub(crate) const ACCENT_PRESETS: &[AccentPreset] = &[
-    AccentPreset { id: "amber", light: "#D97706", dark: "#F59E0B" },
-    AccentPreset { id: "amber-bright", light: "#B45309", dark: "#FBBF24" },
-    AccentPreset { id: "green", light: "#15803D", dark: "#22C55E" },
+    AccentPreset { id: "evergreen", light: "#12845B", dark: "#24B986" },
     AccentPreset { id: "blue", light: "#2563EB", dark: "#3B82F6" },
+    AccentPreset { id: "indigo", light: "#4F46E5", dark: "#6366F1" },
     AccentPreset { id: "violet", light: "#7C3AED", dark: "#8B5CF6" },
     AccentPreset { id: "rose", light: "#E11D48", dark: "#F43F5E" },
-    AccentPreset { id: "cyan", light: "#0891B2", dark: "#06B6D4" },
-    AccentPreset { id: "stone", light: "#57534E", dark: "#A8A29E" },
+    AccentPreset { id: "cyan", light: "#0E7490", dark: "#06B6D4" },
+    AccentPreset { id: "teal", light: "#0F766E", dark: "#14B8A6" },
+    AccentPreset { id: "slate", light: "#475569", dark: "#94A3B8" },
 ];
 
 /// Look up a preset by its persisted id and resolve its hex for the active
@@ -396,6 +431,26 @@ mod tests {
         assert!((contrast_ratio(Color::WHITE, Color::BLACK) - 21.0).abs() < 0.01);
         let c = oklch(0.6, 0.1, 120.0);
         assert!((contrast_ratio(c, c) - 1.0).abs() < 1e-5);
+    }
+
+    /// The builtin interaction colors (`selection`, `hover`) stay neutral
+    /// and distinct from the brand accent: hover is a translucent wash and
+    /// selection is an opaque neutral in both themes (EdgeEver single-use
+    /// brand rule, batch A).
+    #[test]
+    fn interaction_colors_are_neutral() {
+        for dark in [false, true] {
+            let t = builtin_tokens(dark);
+            // Selection is a neutral grey (channels within a hair of each
+            // other and of the grey axis), never tinted with the accent.
+            let [r, g, b] = [t.selection.r, t.selection.g, t.selection.b];
+            assert!((r - g).abs() < 0.03 && (g - b).abs() < 0.03,
+                "{dark} selection not neutral: {r} {g} {b}");
+            // Hover is translucent so it composites over any pane surface.
+            assert!(t.hover.a < 1.0);
+            assert!(contrast_ratio(t.selection, t.background) < 1.6,
+                "{dark} selection should be a subtle wash, not a loud block");
+        }
     }
 
     /// A token far too close to the background fails with a message in the

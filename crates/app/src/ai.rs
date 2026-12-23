@@ -537,13 +537,13 @@ fn pill(label: &str, key: &str, active: bool, tk: TokenTable, enabled: bool,
     let color = if !enabled {
         tk.text_secondary
     } else if active {
-        tk.accent
+        tk.text
     } else {
         tk.text_secondary
     };
     text(label.to_string()).key(key.to_string()).font(type_::LABEL).color(color)
         .px(8.0).py(3.0).radius(radius::SM)
-        .fill(if active { tk.control_track } else { Color::TRANSPARENT })
+        .fill(if active { tk.selection } else { Color::TRANSPARENT })
         .on_press(move |st: &mut State| {
             if enabled {
                 on_press(st);
@@ -554,9 +554,9 @@ fn pill(label: &str, key: &str, active: bool, tk: TokenTable, enabled: bool,
 /// Top-bar "AI" entry (desktop): switches the sidebar to the AI panel.
 pub(crate) fn ai_entry(s: &State, tk: TokenTable) -> El {
     text("AI").key("ai-entry").font(type_::LABEL)
-        .color(if s.ai.open { tk.accent } else { tk.text_secondary })
+        .color(if s.ai.open { tk.text } else { tk.text_secondary })
         .px(10.0).py(4.0).radius(radius::SM)
-        .fill(if s.ai.open { tk.card } else { Color::TRANSPARENT })
+        .fill(if s.ai.open { tk.selection } else { Color::TRANSPARENT })
         .on_press(|st: &mut State| toggle_ai(st))
 }
 
@@ -672,8 +672,8 @@ pub(crate) fn ai_panel(s: &State, tk: TokenTable) -> El {
             .on_edit(|st: &mut State| &mut st.ai.input)
             .on_submit(|st: &mut State, _tx: &mut Tx| chat_send(st)))
         .child(text(t.send).key("ai-send").font(type_::LABEL)
-            .color(if disabled { tk.text_secondary } else { tk.accent })
-            .px(10.0).py(4.0).radius(radius::SM).fill(tk.control_track)
+            .color(if disabled { tk.text_secondary } else { tk.text })
+            .px(10.0).py(4.0).radius(radius::SM).fill(if disabled { Color::TRANSPARENT } else { tk.selection })
             .on_press(|st: &mut State| chat_send(st))));
 
     col().key("ai-panel").w_full().h_full().padding(8.0).gap(8.0)

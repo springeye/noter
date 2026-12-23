@@ -58,13 +58,13 @@ fn hover_out() -> Anim {
 }
 
 /// Shared hover fill for row-like controls (tree rows, note cards, outline
-/// rows, todo rows, group rows): a faint wash of the accent so hover and the
-/// 14% accent selection read as one hue family instead of hover being grey
-/// and selected being accent. Works on both built-in themes — the accent
-/// already passes the theme's contrast validation, and hover only changes
-/// the row fill, never the text color, so WCAG text contrast is unchanged.
+/// rows, todo rows, group rows): the theme's neutral hover wash (EdgeEver
+/// `--workspace-hover`, batch A), no longer an accent derivation — brand
+/// green is reserved for the "New note" primary button. Works on both
+/// built-in themes; hover only changes the row fill, never the text color,
+/// so WCAG text contrast is unchanged.
 fn row_hover(tk: TokenTable) -> Color {
-    tk.accent.alpha(0.07)
+    tk.hover
 }
 
 /// Presence enter curve (panel/menu appearance).
@@ -1452,7 +1452,7 @@ struct Settings {
     /// Selected theme pack name (None = built-in Light/Dark/system theme);
     /// a chosen pack overrides the built-in token table.
     theme_pack: Option<String>,
-    /// Accent preset id (`crate::theme::ACCENT_PRESETS`, e.g. "amber");
+    /// Accent preset id (`crate::theme::ACCENT_PRESETS`, e.g. "evergreen");
     /// None = the theme's built-in accent. Applied on top of the resolved
     /// token table (winning over theme packs) with `on_accent` re-derived
     /// by contrast; theme switching (light/dark) keeps the choice and each
@@ -1492,10 +1492,10 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            // First launch defaults to the built-in Light base (warm
-            // cream/stone/amber tokens per the design); "Follow system" (0)
-            // and Dark (2) stay selectable in the settings page — a chosen
-            // value persists and wins.
+            // First launch defaults to the built-in Light base (cool
+            // neutral charcoal tokens per the EdgeEver spec); "Follow
+            // system" (0) and Dark (2) stay selectable in the settings
+            // page — a chosen value persists and wins.
             theme: 1,
             theme_pack: None,
             accent: None,
@@ -3399,13 +3399,14 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
             body.child(list)
         }
         Block::BlockQuote { blocks } => {
-            // Mockup blockquote: accent left bar, muted surface, rounded
-            // right corners, muted-foreground text.
+            // Mockup blockquote: neutral charcoal left bar (EdgeEver editor
+            // spec: filled card, slate bar — not brand green), muted surface,
+            // rounded right corners, muted-foreground text.
             let mut inner = col().gap(6.0);
             inner = render_blocks(inner, tk, blocks, tab_width);
             body.child(el().pl(16.0).pr(16.0).py(8.0)
                 .corners([0.0, 8.0, 8.0, 0.0])
-                .border_sides([0.0, 0.0, 0.0, 3.0], tk.accent)
+                .border_sides([0.0, 0.0, 0.0, 3.0], tk.text_secondary)
                 .fill(tk.muted)
                 .child(inner))
         }
@@ -3552,10 +3553,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 /// capsule, entry pills on the right — per design mockups/workspace.html.
 fn top_bar(s: &State, tk: TokenTable) -> El {
     let t = s.t();
-    // Brand: a small accent "book" mark + the bold wordmark. Rune has no SVG
-    // icon set; the mark approximates the mockup's book glyph.
+    // Brand: a small neutral charcoal "book" mark + the bold wordmark. Rune
+    // has no SVG icon set; the mark approximates the mockup's book glyph
+    // (EdgeEver brand rule: the wordmark is neutral, green stays on the
+    // New-note button only).
     let book_mark = el().key("brand-mark").w(15.0).h(12.0)
-        .corners([3.0, 6.0, 6.0, 3.0]).border(1.5, tk.accent);
+        .corners([3.0, 6.0, 6.0, 3.0]).border(1.5, tk.text);
     let mode_label = |mode: Mode| match mode {
         Mode::Edit => t.edit,
         Mode::Split => t.split,
@@ -3575,12 +3578,15 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
             })
     };
     // Bordered pill entries (the mockup's `.topbar-link`): Todo, Settings.
+    // Active state is the neutral charcoal pill (EdgeEver: active nav rows
+    // use the sidebar-selection surface + slate-950 text), not brand green.
     let pill = |label: &'static str, key: &'static str, active: bool, press: fn(&mut State)| {
         text(label).key(key).font(type_::LABEL)
-            .color(if active { tk.accent } else { tk.text_secondary })
+            .color(if active { tk.text } else { tk.text_secondary })
             .px(12.0).py(5.0).radius(radius::MD)
-            .border(1.0, if active { tk.accent } else { tk.border })
-            .hover_border(tk.accent)
+            .fill(if active { tk.selection } else { Color::TRANSPARENT })
+            .border(1.0, if active { tk.text_secondary } else { tk.border })
+            .hover_border(tk.text_secondary)
             .hover_motion(hover_in(), hover_out())
             .on_press(press)
     };
@@ -3632,7 +3638,7 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
         return chip(t.local_library.to_string(), tk.text_secondary, false, SyncPress::TogglePanel);
     };
     if ui.syncing {
-        chip(String::from(t.syncing), tk.accent, true, SyncPress::TogglePanel)
+        chip(String::from(t.syncing), tk.text_secondary, true, SyncPress::TogglePanel)
     } else if ui.error.is_some() {
         chip(String::from(t.sync_failed_retry), tk.danger, false, SyncPress::Retry)
     } else if ui.sse_live {
@@ -3650,7 +3656,7 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
     } else if let Some(email) = &ui.email {
         chip(t.click_to_sync(email), tk.sync_ok, false, SyncPress::SyncNow)
     } else {
-        chip(String::from(t.sync_chip), tk.accent, false, SyncPress::TogglePanel)
+        chip(String::from(t.sync_chip), tk.text_secondary, false, SyncPress::TogglePanel)
     }
 }
 
@@ -3676,7 +3682,7 @@ fn sync_panel_open(_s: &State) -> bool {
 }
 
 /// Connection panel per design mockups/login.html: a centered card (max
-/// 420 px) with brand + tagline, labeled fields and a full-width accent
+/// 420 px) with brand + tagline, labeled fields and a full-width primary
 /// sign-in button; the server field sits in a muted box. Rune has no dashed
 /// borders (solid hairline instead) and no modal layer, so the card renders
 /// as a row under the top bar.
@@ -3698,7 +3704,7 @@ fn sync_panel(s: &State, tk: TokenTable) -> El {
         .radius(16.0).fill(tk.card).border(1.0, tk.border)
         .child(row().key("sync-brand").w_full().gap(8.0).justify_center().center_y()
             .child(el().key("sync-brand-mark").w(20.0).h(16.0)
-                .corners([4.0, 8.0, 8.0, 4.0]).border(2.0, tk.accent))
+                .corners([4.0, 8.0, 8.0, 4.0]).border(2.0, tk.text))
             .child(text("noter").font(TextStyle::new(20.0, 700.0)).color(tk.text)))
         .child(col().key("sync-tagline-row").w_full().center_y()
             .child(text(t.login_tagline).font(type_::LABEL).color(tk.text_secondary)))
@@ -3715,13 +3721,15 @@ fn sync_panel(s: &State, tk: TokenTable) -> El {
                 .on_edit(|st: &mut State| &mut st.sync_server))
             .child(text(t.server_hint).key("sync-server-hint")
                 .font(TextStyle::new(12.0, 400.0)).color(tk.text_secondary)))
-        // Full-width accent primary button (mockup `.btn-primary`).
+        // Full-width primary button (mockup `.btn-primary`): neutral
+        // charcoal per the EdgeEver brand rule — green is reserved for the
+        // New-note control only.
         .child(el().key("sync-login").w_full().py(10.0)
-            .radius(radius::MD).fill(tk.accent)
+            .radius(radius::MD).fill(tk.primary)
             .justify_center().center_y()
             .on_press(|st: &mut State| st.desktop_login())
             .child(text(if ui.email.is_some() { t.signed_in_switch } else { t.sign_in })
-                .font(TextStyle::new(15.0, 600.0)).color(tk.on_accent)))
+                .font(TextStyle::new(15.0, 600.0)).color(tk.on_primary)))
         .child(row().key("sync-panel-actions").w_full().justify_center()
             .children(if ui.email.is_some() {
                 Some(text(t.sign_out).key("sync-logout").font(type_::LABEL)
@@ -3783,8 +3791,8 @@ fn remote_banners_overlay(s: &State, tk: TokenTable) -> Option<El> {
                     .font(type_::LABEL).color(tk.text).wrap())
                 .child(el().key(format!("remote-banner-spacer-{i}")).grow(1.0))
                 .child(text(t.reload).key(format!("remote-banner-reload-{i}"))
-                    .font(type_::LABEL).color(tk.accent).px(10.0).py(4.0)
-                    .radius(radius::SM).fill(tk.control_track)
+                    .font(type_::LABEL).color(tk.text).px(10.0).py(4.0)
+                    .radius(radius::SM).fill(tk.selection)
                     .on_press(move |st: &mut State| st.remote_reload(&reload_path)))
                 .child(text(t.dismiss).key(format!("remote-banner-dismiss-{i}"))
                     .font(type_::LABEL).color(tk.text_secondary).px(10.0).py(4.0)
@@ -3850,9 +3858,11 @@ fn settings_opt_row(
         pills = pills.child(
             text((*opt).to_string()).key(format!("{key}-opt-{i}"))
                 .font(type_::LABEL)
-                .color(if active { tk.accent } else { tk.text_secondary })
+                // Neutral active state (EdgeEver: selection surface +
+                // primary text), not the brand accent.
+                .color(if active { tk.text } else { tk.text_secondary })
                 .px(8.0).py(3.0).radius(radius::SM)
-                .fill(if active { tk.control_track } else { Color::TRANSPARENT })
+                .fill(if active { tk.selection } else { Color::TRANSPARENT })
                 .hover(row_hover(tk))
                 .hover_motion(hover_in(), hover_out())
                 .on_press(move |st: &mut State| st.set_settings(|g| pick(g, i))),
@@ -3925,9 +3935,9 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
                 .font(type_::LABEL).color(tk.text_secondary).w(120.0))
             .child(row().key("set-accent-pills").gap(6.0).center_y()
                 .child(text(t.builtin).key("set-accent-default").font(type_::LABEL)
-                    .color(if g.accent.is_none() { tk.accent } else { tk.text_secondary })
+                    .color(if g.accent.is_none() { tk.text } else { tk.text_secondary })
                     .px(8.0).py(3.0).radius(radius::SM)
-                    .fill(if g.accent.is_none() { tk.control_track } else { Color::TRANSPARENT })
+                    .fill(if g.accent.is_none() { tk.selection } else { Color::TRANSPARENT })
                     .hover(row_hover(tk))
                     .hover_motion(hover_in(), hover_out())
                     .on_press(|st: &mut State| st.set_settings(|gg| gg.accent = None)))
@@ -3963,9 +3973,9 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
                 .color(tk.text_secondary).w(120.0))
             .child(row().key("set-pack-pills").gap(4.0).center_y()
                 .child(text(t.builtin).key("set-pack-builtin").font(type_::LABEL)
-                    .color(if g.theme_pack.is_none() { tk.accent } else { tk.text_secondary })
+                    .color(if g.theme_pack.is_none() { tk.text } else { tk.text_secondary })
                     .px(8.0).py(3.0).radius(radius::SM)
-                    .fill(if g.theme_pack.is_none() { tk.control_track } else { Color::TRANSPARENT })
+                    .fill(if g.theme_pack.is_none() { tk.selection } else { Color::TRANSPARENT })
                     .hover(row_hover(tk))
                     .hover_motion(hover_in(), hover_out())
                     .on_press(|st: &mut State| st.set_settings(|g| g.theme_pack = None)))
@@ -3977,10 +3987,10 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
                     let invalid = !pack.warnings.is_empty();
                     text(name.clone()).key(format!("set-pack-{i}")).font(type_::LABEL)
                         .color(if invalid { tk.danger }
-                            else if active { tk.accent }
+                            else if active { tk.text }
                             else { tk.text_secondary })
                         .px(8.0).py(3.0).radius(radius::SM)
-                        .fill(if active { tk.control_track } else { Color::TRANSPARENT })
+                        .fill(if active { tk.selection } else { Color::TRANSPARENT })
                         .hover(row_hover(tk))
                         .hover_motion(hover_in(), hover_out())
                         .on_press(move |st: &mut State| {
@@ -4083,8 +4093,8 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
             if g.ai_key.is_empty() { String::from(t.not_set) } else { String::from(t.set) }, tk),
         row().key("set-ai-actions").w_full().gap(8.0).center_y()
             .child(text(t.save_ai.to_string()).key("set-ai-save")
-                .font(type_::LABEL).color(tk.accent).px(10.0).py(4.0)
-                .radius(radius::SM).fill(tk.control_track)
+                .font(type_::LABEL).color(tk.text).px(10.0).py(4.0)
+                .radius(radius::SM).fill(tk.selection)
                 .on_press(|st: &mut State| st.save_ai_settings()))
             .child(settings_note(t.note_ai, tk)),
     ], tk));
@@ -4113,8 +4123,8 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
                     .child(el().key(format!("set-plugin-spacer-{i}")).grow(1.0))
                     .child(text(if enabled { t.on } else { t.off })
                         .key(format!("set-plugin-toggle-{i}")).font(type_::LABEL)
-                        .color(if enabled { tk.accent } else { tk.text_secondary })
-                        .px(8.0).py(3.0).radius(radius::SM).fill(tk.control_track)
+                        .color(if enabled { tk.text } else { tk.text_secondary })
+                        .px(8.0).py(3.0).radius(radius::SM).fill(tk.selection)
                         .on_press(move |st: &mut State| {
                             crate::plugins::lock_plugins(&st.plugins)
                                 .set_enabled(&name, !enabled);
@@ -4267,16 +4277,19 @@ fn todo_pane(s: &State, tk: TokenTable, dark: bool) -> El {
                     tk.border)
                 .child({
                     // Real checkbox widget (rune-kit-core), tinted to the
-                    // noter palette: checked = accent fill, mark = on_accent;
-                    // unchecked = card fill with the token border. Toggling
-                    // rewrites `- [ ]` <-> `- [x]` in the Markdown source
-                    // through the same programmatic-edit path as Ctrl+L
-                    // (autosave/snapshot hooks included).
+                    // neutral palette: checked = charcoal fill + white mark
+                    // (EdgeEver selection checkbox: `bg-slate-700
+                    // text-white`), unchecked = card fill with the token
+                    // border — not brand green, which stays single-use on
+                    // the New-note button. Toggling rewrites `- [ ]` <->
+                    // `- [x]` in the Markdown source through the same
+                    // programmatic-edit path as Ctrl+L (autosave/snapshot
+                    // hooks included).
                     let mut k = rune_kit::Kit::neutral(dark);
                     k.metrics.checkbox = Some(rune_kit::CheckboxColors {
-                        fill: tk.accent,
-                        border: tk.accent,
-                        mark: tk.on_accent,
+                        fill: tk.primary,
+                        border: tk.primary,
+                        mark: tk.on_primary,
                         unchecked_fill: Some(tk.card),
                         unchecked_border: Some(tk.border),
                         size: 15.0,
@@ -4338,7 +4351,7 @@ fn todo_pane(s: &State, tk: TokenTable, dark: bool) -> El {
 /// Left pane: the notebook tree (EdgeEver convention) — an "All notes"
 /// root, one row per directory (ghost rows for pending empty ones) and the
 /// `.trash` entry. Notes never appear here: the middle column lists them.
-/// Head, per the EdgeEver reference: sync status row, full-width accent
+/// Head, per the EdgeEver reference: sync status row, full-width brand-green
 /// "New note ▾" button (dropdown: new note / new root directory), then the
 /// search box (opens the Ctrl+K panel); the tree section carries a muted
 /// "Notebooks" group title. The `.trash` node keeps the whole-trash
@@ -4350,15 +4363,23 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     let sync_row = row().key("sidebar-sync").w_full().px(16.0).py(8.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
         .child(sync_area(s, tk));
-    // Full-width accent "New note" primary with a caret zone; pressing it
+    // Full-width brand-green "New note" primary with a caret zone; pressing it
     // opens an anchored pop-up menu under the button (desktop: the native
     // `Tx::popup_menu` anchored to this element's `new-note-btn` key; wasm
     // keeps the centered modal fallback, since popup menus are a
     // macOS/Windows shell capability — see `popup_menu_supported()`).
     #[cfg(desktop)]
     let dark_now = s.dark.get();
+    // Brand accent: the single green control (EdgeEver brand rule). The
+    // gradient is the spec's New-note container `135deg #36d98e → #12c578`
+    // (rune's `gradient(top, bottom)` is vertical; rune has no diagonal
+    // gradient API, so 180deg is the closest match). rune also supports a
+    // solid fallback via `fill`, but the gradient is fully supported.
+    let green_top = rune::hex("#36D98E").expect("valid hex");
+    let green_bottom = rune::hex("#12C578").expect("valid hex");
     let new_btn = row().key("new-note-btn").w_full().h(40.0).px(12.0).gap(6.0)
-        .center_y().radius(radius::MD).fill(tk.accent).hover(tk.accent)
+        .center_y().radius(radius::MD).fill(green_bottom)
+        .gradient(green_top, green_bottom)
         .hover_brightness(1.08).hover_motion(hover_in(), hover_out())
         .press_scale(0.97).press_motion(hover_in(), hover_out())
         .on_press(move |st: &mut State, tx: &mut Tx| {
@@ -4386,10 +4407,12 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             }
         })
         .child(text(t.new_note).key("new-note").font(TextStyle::new(13.0, 600.0))
-            .color(tk.on_accent))
+            // Dark-green label: ≥ 5.5:1 against both gradient stops, where
+            // white would only manage ~2:1 on the bright end.
+            .color(rune::hex("#052E1F").expect("valid hex")))
         .child(el().key("new-note-spacer").grow(1.0))
         .child(text("▾").key("new-note-caret").font(type_::LABEL)
-            .color(tk.on_accent));
+            .color(rune::hex("#052E1F").expect("valid hex")));
     // Search box: a real text input styled as the mockup's muted rounded
     // field — click focuses it, typing filters the tree live (the Ctrl+K
     // panel stays available through the keyboard shortcut).
@@ -4431,7 +4454,10 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     k.c.text_muted = tk.text_secondary;
     k.c.icon_muted = tk.text_secondary;
     k.c.border_muted = tk.border;
-    k.c.text_accent = tk.accent;
+    // Neutral kit accent: the tree's accent slot drives only its chevron /
+    // focus ring tints; brand green stays single-use on the New-note button,
+    // so the tree gets the neutral charcoal instead (EdgeEver batch A).
+    k.c.text_accent = tk.primary;
     k.c.hover = row_hover(tk);
     let style = rune_kit::TreeStyle::from_kit(&k)
         .label(TextStyle::new(12.0, 500.0), tk.text, tk.text)
@@ -4443,7 +4469,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     style.row_height = 30.0;
     style.indent = 20.0;
     style.padding = 8.0;
-    style.selected = tk.accent.alpha(0.14);
+    style.selected = tk.selection;
     style.guide = tk.border;
 
     // Row content: folder glyph + name + trailing note count; ghost rows
@@ -4602,9 +4628,9 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         let arrow = if active && s.list_sort_desc { " ↓" } else if active { " ↑" } else { "" };
         second = second.child(
             text(format!("{label}{arrow}")).key(key).font(type_::LABEL)
-                .color(if active { tk.accent } else { tk.text_secondary })
+                .color(if active { tk.text } else { tk.text_secondary })
                 .px(8.0).py(3.0).radius(radius::SM)
-                .fill(if active { tk.control_track } else { Color::TRANSPARENT })
+                .fill(if active { tk.selection } else { Color::TRANSPARENT })
                 .hover(row_hover(tk))
                 .hover_motion(hover_in(), hover_out())
                 .on_press(move |st: &mut State| {
@@ -4642,7 +4668,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
             .px(10.0).py(7.0).radius(radius::SM)
             .hover(row_hover(tk))
             .hover_motion(hover_in(), hover_out())
-            .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
+            .fill(if selected { tk.selection } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| {
                 st.select_note(&open_path);
                 st.outline_sel = None;
@@ -4665,7 +4691,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
             // DiskBackend only exposes the whole-trash purge).
             let restore_path = p.clone();
             card = card.child(text(t.restore).key(format!("card-restore-{i}-{p}"))
-                .font(type_::LABEL).color(tk.accent)
+                .font(type_::LABEL).color(tk.text)
                 .on_press(move |st: &mut State| st.ctx_restore_note(restore_path.clone())));
         }
         card = card.on_secondary_press(move |st: &mut State, pp: PointerPress, tx: &mut Tx| {
@@ -4728,7 +4754,7 @@ fn outline_rail(s: &State, tk: TokenTable, allow_open: bool) -> El {
             .pl(4.0 + (*lvl as f32 - 1.0) * 12.0).pr(4.0).py(3.0)
             .radius(radius::SM).hover(row_hover(tk))
             .hover_motion(hover_in(), hover_out())
-            .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
+            .fill(if selected { tk.selection } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| st.outline_sel = Some(i))
             .child(text(txt.clone()).key(format!("outline-txt-{i}"))
                 .font(TextStyle::new(12.0, if selected { 600.0 } else { 400.0 }))
@@ -4808,7 +4834,7 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
 /// noter's wasm fallback is the themed modal card — so this is a no-op for
 /// both current presenters, kept so future styled presenters inherit the
 /// palette. Field mapping: background=muted surface, text=text,
-/// muted=text_secondary, separator/border=border, highlight=row hover accent.
+/// muted=text_secondary, separator/border=border, highlight=row hover wash.
 #[cfg(desktop)]
 fn theme_styled(menu: PopupMenu, dark: bool) -> PopupMenu {
     let tk = crate::theme::builtin_tokens(dark);
@@ -4817,7 +4843,7 @@ fn theme_styled(menu: PopupMenu, dark: bool) -> PopupMenu {
         .text(tk.text)
         .muted(tk.text_secondary)
         .separator(tk.border)
-        .highlight(tk.accent.alpha(0.07)))
+        .highlight(tk.hover))
 }
 
 /// Dispatch a picked context-menu item. `at` is the anchor point, kept so the
@@ -5474,9 +5500,9 @@ fn plugins_entry(s: &State, tk: TokenTable) -> El {
     let open = s.plugins_menu_open;
     let t = s.t();
     text(t.plugins_sec).key("plugins-entry").font(type_::LABEL)
-        .color(if open { tk.accent } else { tk.text_secondary })
+        .color(if open { tk.text } else { tk.text_secondary })
         .px(10.0).py(4.0).radius(radius::SM)
-        .fill(if open { tk.card } else { Color::TRANSPARENT })
+        .fill(if open { tk.selection } else { Color::TRANSPARENT })
         .on_press(|st: &mut State| st.plugins_menu_open = !st.plugins_menu_open)
 }
 
@@ -5525,8 +5551,9 @@ fn plugins_overlay(s: &State, tk: TokenTable) -> Option<El> {
         body = body.child(card);
     }
     if let Some(msg) = toast {
-        body = body.child(text(msg).key("toast").font(type_::LABEL).color(tk.accent)
-            .px(10.0).py(6.0).radius(radius::MD).fill(tk.card));
+        body = body.child(text(msg).key("toast").font(type_::LABEL).color(tk.text)
+            .px(10.0).py(6.0).radius(radius::MD).fill(tk.card)
+            .border(1.0, tk.border));
     }
     Some(body)
 }

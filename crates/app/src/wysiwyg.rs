@@ -55,13 +55,18 @@ struct Palette {
 
 fn palette(tk: &TokenTable) -> Palette {
     Palette {
-        heading: tk.accent,
+        // EdgeEver editor palette (batch A): headings stay neutral charcoal
+        // (the spec's editor uses slate-900 for headings), links use the
+        // muted slate-500 tone, and the quote bar is a neutral slate. The
+        // brand green is single-use on the New-note button, so no editor
+        // decoration derives from `accent` anymore.
+        heading: tk.text,
         marker: tk.text_secondary,
         code_text: tk.text,
         code_bg: tk.control_track.mix(tk.text, 0.10),
-        link: tk.accent,
+        link: tk.text_secondary,
         done: tk.sync_ok,
-        quote_bar: tk.accent.alpha(0.55),
+        quote_bar: tk.text_secondary.alpha(0.55),
     }
 }
 
@@ -193,7 +198,7 @@ fn decorate_line(
         return;
     }
 
-    // ATX heading: accent-colored marker and content, content semibold and
+    // ATX heading: neutral charcoal marker and content, content semibold and
     // scaled by level (h1 20px, h2 17px, h3+ 15px).
     if t.first() == Some(&b'#') {
         let run = t.iter().take_while(|&&c| c == b'#').count();
@@ -217,7 +222,7 @@ fn decorate_line(
         }
     }
 
-    // Block quote: accent left bar over the line, muted `>` marker.
+    // Block quote: neutral slate left bar over the line, muted `>` marker.
     if t.first() == Some(&b'>') {
         d.spans.push(Span::new(base + lead, base + lead + 1).color(p.marker));
         d.fills.push(LineFill::new(base, base + len).left_bar(2.0, p.quote_bar));
@@ -227,8 +232,8 @@ fn decorate_line(
 
     // Task list item: `- [ ]` / `- [x]` prefix. Away from the caret the
     // `- ` dash is concealed so the remaining `[ ]` / `[x]` reads as a
-    // checkbox glyph, tinted (open → accent, done → green); a done line's
-    // content is muted in place of a strikethrough (rune has no
+    // checkbox glyph, tinted (open → neutral charcoal, done → green); a
+    // done line's content is muted in place of a strikethrough (rune has no
     // strikethrough decoration on `text_input` spans). On the caret's line
     // the raw markers stay visible so the syntax remains editable.
     if lead + 5 <= len && matches!(t[0], b'-' | b'*' | b'+') && t[1] == b' '
@@ -324,7 +329,8 @@ fn scan_inline(
                 i += 1;
             }
             b'[' => {
-                // [text](url) fully on one line: text in accent, url muted.
+                // [text](url) fully on one line: text in the muted slate link
+                // tone, url muted.
                 if let Some(cb) = find_byte(b, i + 1, b']') {
                     if cb + 1 < n && b[cb + 1] == b'(' {
                         if let Some(cp) = find_byte(b, cb + 2, b')') {
@@ -500,7 +506,7 @@ See [docs](https://example.com) here.
     }
 
     /// Task lines: away from the caret the `- ` dash is concealed and the
-    /// `[ ]`/`[x]` checkbox gets the accent/done tint; a done line's content
+    /// `[ ]`/`[x]` checkbox gets the neutral/open tone and the done green; a done line's content
     /// is muted. The caret's line keeps the raw markers.
     #[test]
     fn task_prefix_conceals_the_dash_and_tints_the_checkbox() {
