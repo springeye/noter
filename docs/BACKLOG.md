@@ -94,6 +94,11 @@ App-layer status: no viable workaround found in `crates/app` — the spin is in 
 not in runtime animation scheduling; the app's motion usage is proven convergent by
 `hover_spin_tests`. Recorded here pending a rune-side fix.
 
+Root cause refined (2026-12-23): the spin is caused by **stale messages left in the thread queue
+by injection/screenshot tooling**, not by the user's real input. Real mouse input
+(`SetCursorPos` + `mouse_event` with a `WindowFromPoint` process guard) was tested live and does
+**not** trigger the spin; only posted messages (`PostMessage`) and PrintWindow's `WM_PRINT` do.
+
 ### Maximize/restore click-freeze — investigation notes (2026-12-23)
 
 Static audit of the pinned rune rev (`02cee232`), read-only; no dynamic debugging was run.

@@ -147,9 +147,17 @@ Run: `cargo test -p noter-app` style invocations with `CARGO_TARGET_DIR=target-a
   capture). Full-screen screenshots get polluted by always-on-top floating windows (rune
   overlays are topmost tool windows on Windows — see `crates/rune-host/src/host/win32/
   overlay_window.rs:372–373`).
-- **Do not inject real mouse events** (SendInput / cursor moves move the user's cursor and
-  race with focus). Post keyboard/mouse **messages** (`PostMessage`/`SendMessage` with
-  `WM_KEY*` / `WM_LBUTTON*`) to the target hwnd instead — deterministic and user-safe.
+- **Input injection — know the risks, order your options.** Measured 2026-12-23: posted
+  input messages (`PostMessage`/`SendMessage` `WM_KEY*`/`WM_LBUTTON*`/`WM_MOUSEMOVE`) and
+  `PrintWindow`'s `WM_PRINT` leave lingering messages in the thread queue; rune-host's
+  `input_waiting()` (`.verify/rune/crates/rune-host/src/window/win32/post_frame.rs:31`,
+  `PeekMessageW` with `hwnd = null`) then sees "input waiting" every turn →
+  `ControlFlow::Poll` forever → 100% single-core spin (see BACKLOG "Hover spin"). Real
+  mouse input (`SetCursorPos` + `mouse_event`, guarded by a `WindowFromPoint` check that
+  the point is still over the target window's process) was tested and does **not** trigger
+  the spin. Preferred order: headless `Runtime` driving > real mouse with the process
+  guard > `PostMessage` (keyboard only, or with full awareness of the spin risk). Avoid
+  unguarded `SendInput`/cursor moves — they move the user's real cursor and race with focus.
 
 ## E. Known upstream issues
 
