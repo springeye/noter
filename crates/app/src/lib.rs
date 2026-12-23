@@ -289,6 +289,9 @@ fn handle_shortcut(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 struct TreeRow {
     key: String,
     label: String,
+    /// Kept for the tree tests (depth assertions); the `Tree` widget
+    /// derives indentation from the model itself.
+    #[cfg_attr(not(test), allow(dead_code))]
     depth: f32,
     /// The "All notes" virtual root (key ""). A click clears the list scope.
     all: bool,
@@ -302,6 +305,30 @@ struct TreeRow {
     /// directories get an empty spacer instead so labels stay aligned).
     has_children: bool,
 }
+
+/// Per-node payload of the sidebar `TreeModel` (rune-kit `Tree`): what the
+/// row builder needs to draw a row and what the handlers need to map a
+/// model id back to app state. The model id itself is the directory path
+/// (or the `::all` / `.trash` pseudo-ids).
+#[derive(Clone)]
+struct TreeData {
+    /// Last path segment; the root resolves it to the localized label in
+    /// the row builder (the model is i18n-free).
+    label: String,
+    /// The "All notes" virtual root (a click clears the list scope).
+    all: bool,
+    /// The `.trash` pseudo-entry (muted, no folder icon).
+    trash: bool,
+    /// Pending empty directory: dimmed label + placeholder affordances.
+    ghost: bool,
+    /// Direct-child note count (the trailing badge; the root counts every
+    /// note — patched in by the row builder from the tree rows).
+    count: u32,
+}
+
+/// Model id of the "All notes" virtual root (an empty string is not a
+/// usable `TreeModel` id).
+const ALL_KEY: &str = "::all";
 
 /// Build the tree rows for a sorted list of note paths: the "All notes"
 /// root, one row per directory (sorted so parents precede children), ghost
@@ -607,6 +634,9 @@ struct State {
     /// Sidebar tree expansion per directory path (missing entry = expanded;
     /// default is everything expanded). Keyed by full directory path.
     tree_expanded: std::collections::HashMap<String, bool>,
+    /// Sidebar tree model backing the rune-kit `Tree` widget; rebuilt from
+    /// the same derivation as [`State::tree`] (see `rebuild_tree`).
+    tree_model: rune_kit::TreeModel<TreeData>,
     /// "New note ▾" dropdown open? (new note / new root directory).
     new_menu_open: bool,
     /// Open right-click menu target, if any.
@@ -1649,7 +1679,7 @@ fn init_desktop() -> Option<State> {
         restored_base = Some(creds.base_url);
     }
 
-    Some(State {
+    let mut state = State {
         ai: crate::ai::AiPanel::default(),
         plugins,
         plugins_menu_open: false,
@@ -1663,6 +1693,7 @@ fn init_desktop() -> Option<State> {
         scratch: TextEdit::new(String::new()),
         notes,
         tree,
+        tree_model: rune_kit::TreeModel::new(),
         pending_dirs: settings.pending_dirs.clone(),
         mkdir: None,
         dir_del_arm: false,
@@ -1699,7 +1730,9 @@ fn init_desktop() -> Option<State> {
         outline_open: true,
         outline_sel: None,
         mtimes,
-    })
+    };
+    state.rebuild_tree();
+    Some(state)
 }
 
 impl State {
@@ -1728,7 +1761,7 @@ impl State {
         let notes = demo_notes();
         let paths: Vec<String> = notes.iter().map(|n| n.path.clone()).collect();
         let selected = notes.first().map(|n| n.path.clone());
-        State {
+        let mut s = State {
             #[cfg(desktop)]
             ai: crate::ai::AiPanel::default(),
             #[cfg(desktop)]
@@ -1749,6 +1782,7 @@ impl State {
             scratch: TextEdit::new(String::new()),
             notes,
             tree: build_tree(&paths, &[]),
+            tree_model: rune_kit::TreeModel::new(),
             pending_dirs: Vec::new(),
             mkdir: None,
             dir_del_arm: false,
@@ -1794,7 +1828,12 @@ impl State {
             ai_base_edit: TextEdit::new(String::new()),
             ai_model_edit: TextEdit::new(String::new()),
             ai_key_edit: TextEdit::new(String::new()),
-        }
+        };
+        // Build the sidebar TreeModel from the same rows (the literal above
+        // only holds the placeholder; the model mirrors tree_expanded /
+        // list_dir, both default here).
+        s.rebuild_tree();
+        s
     }
 
     /// The edit state of the selected note (or the scratch buffer).
@@ -1907,6 +1946,9 @@ impl State {
 
     /// Rebuild the tree rows from the note cache + pending empty
     /// directories; prunes pending dirs a new note has materialized.
+    /// Also rebuilds the rune-kit `TreeModel` that backs the sidebar
+    /// `Tree` widget, restoring expansion (from `tree_expanded`), the
+    /// selection (from `list_dir`) and the live filter (from `tree_filter`).
     fn rebuild_tree(&mut self) {
         let paths: Vec<String> = self.notes.iter().map(|n| n.path.clone()).collect();
         let before = self.pending_dirs.len();
@@ -1920,6 +1962,88 @@ impl State {
             save_settings(&self.settings);
         }
         self.tree = build_tree(&paths, &self.pending_dirs);
+        self.rebuild_tree_model();
+    }
+
+    /// Rebuild the `TreeModel` from [`State::tree`]. The model's own
+    /// expanded/selection state resets on rebuild, so it is re-derived
+    /// from the app state here: `tree_expanded` (missing entry = open),
+    /// `list_dir` (the selected row) and the live `tree_filter`.
+    fn rebuild_tree_model(&mut self) {
+        let mut m = rune_kit::TreeModel::new().key("sidebar");
+        let total = self.tree.first().map(|r| r.count).unwrap_or(0);
+        m.insert(None, ALL_KEY, TreeData {
+            label: String::new(),
+            all: true,
+            trash: false,
+            ghost: false,
+            count: total,
+        });
+        for r in &self.tree {
+            if r.all || r.trash {
+                continue;
+            }
+            let data = TreeData {
+                label: r.label.clone(),
+                all: false,
+                trash: false,
+                ghost: r.ghost,
+                count: r.count,
+            };
+            // Parent path: everything before the last segment. Branch rows
+            // (with a chevron) are directories that have children — ghost
+            // parents with pending children too, so their subtree stays
+            // reachable; leaf dirs keep the aligned chevron lane empty.
+            let parent = r.key.rsplit_once('/').map(|(p, _)| p.to_string());
+            if r.has_children {
+                m.insert_branch(parent.as_deref(), r.key.clone(), data);
+            } else {
+                m.insert(parent.as_deref(), r.key.clone(), data);
+            }
+        }
+        let trash_count = if cfg!(desktop) { self.trash_items.len() as u32 } else { 0 };
+        m.insert(None, ".trash", TreeData {
+            label: String::from(".trash"),
+            all: false,
+            trash: true,
+            ghost: false,
+            count: trash_count,
+        });
+        // Expansion: open everything, then re-close what the user closed
+        // (the app default is expanded — the model default is closed).
+        m.expand_all();
+        let closed: Vec<String> = self
+            .tree_expanded
+            .iter()
+            .filter(|(_, open)| !**open)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &closed {
+            m.set_expanded(k, false);
+        }
+        // Selection mirrors the list column scope.
+        m.clear_selection();
+        let sel = match self.list_dir.as_deref() {
+            None => String::from(ALL_KEY),
+            Some(d) => d.to_string(),
+        };
+        m.set_selected(&sel, true);
+        self.tree_model = m;
+        self.apply_tree_filter();
+    }
+
+    /// Apply the live sidebar filter to the tree model: rows whose label
+    /// does not contain the query drop out (parents of matches stay so the
+    /// subtree stays navigable — the model's own filter semantics); an
+    /// empty query clears the filter.
+    fn apply_tree_filter(&mut self) {
+        let q = self.tree_filter.text.trim().to_lowercase();
+        if q.is_empty() {
+            self.tree_model.clear_filter();
+        } else {
+            self.tree_model
+                .filter(move |d: &TreeData| d.label.to_lowercase().contains(&q));
+        }
     }
 
     // -- pending (ghost) directories ----------------------------------------
@@ -2550,24 +2674,66 @@ impl State {
             .collect()
     }
 
-    /// Case-insensitive substring match helper for the live filters: an
-    /// empty query matches everything.
-    fn filter_matches(query: &str, haystack: &str) -> bool {
-        let q = query.trim().to_lowercase();
-        q.is_empty() || haystack.to_lowercase().contains(&q)
+    /// Sidebar `Tree` selection → the list column scope. The "All notes"
+    /// root clears the scope; a directory selects it; the `.trash` entry
+    /// switches to the trash scope (loading its contents; a second click
+    /// on an already-open trash scope toggles the section closed, the old
+    /// row-press behaviour).
+    fn tree_scope_select(&mut self, id: &str) {
+        if id == ALL_KEY {
+            self.list_dir = None;
+        } else if id == ".trash" {
+            if self.list_dir.as_deref() == Some(".trash") {
+                #[cfg(desktop)]
+                self.trash_toggle();
+                #[cfg(not(desktop))]
+                {
+                    self.list_dir = None;
+                }
+            } else {
+                #[cfg(desktop)]
+                {
+                    self.trash_open = true;
+                    self.trash_confirm_empty = false;
+                    self.trash_load();
+                }
+                self.list_dir = Some(String::from(".trash"));
+            }
+        } else {
+            self.list_dir = Some(id.to_string());
+        }
     }
 
-    /// The live tree filter query (sidebar notebook search box).
-    fn tree_filter_query(&self) -> &str {
-        &self.tree_filter.text
-    }
-
-    /// True when a tree row survives the live sidebar filter: the row label
-    /// (directory name for notebook rows, ".trash" for the trash node)
-    /// contains the query case-insensitively. The "All notes" root always
-    /// shows.
-    fn tree_row_visible(&self, label: &str, all: bool) -> bool {
-        all || Self::filter_matches(self.tree_filter_query(), label)
+    /// Sidebar `Tree` right-press: the context menu. The trash node has no
+    /// menu; the "All notes" root only offers creating a new (root-level)
+    /// notebook; directory rows carry the full menu. Desktop opens the
+    /// native pop-up menu anchored at the cursor; wasm keeps the centered
+    /// modal fallback.
+    fn tree_row_menu(&mut self, id: &str, p: PointerPress, tx: &mut Tx) {
+        if id == ".trash" {
+            return;
+        }
+        self.dir_del_arm = false;
+        let target = if id == ALL_KEY {
+            Ctx::Root
+        } else if self.pending_dirs.iter().any(|d| d == id) {
+            Ctx::GhostDir(id.to_string())
+        } else {
+            Ctx::Dir(id.to_string())
+        };
+        #[cfg(desktop)]
+        {
+            let menu = ctx_popup_menu(self, &target);
+            let at = (p.x, p.y);
+            tx.popup_menu(menu, p, move |st: &mut State, picked, tx: &mut Tx| {
+                run_ctx_pick(st, target, picked, tx, at);
+            });
+        }
+        #[cfg(not(desktop))]
+        {
+            let _ = (p, tx);
+            self.ctx = Some(target);
+        }
     }
 
     /// Does any note in the current list scope survive the live title
@@ -3369,8 +3535,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .children(ctx_overlay(s, tk).map(|o| el().key("ctx-host").w_full().pb(6.0).child(o)))
         .children(new_menu_overlay(s, tk).map(|o| el().key("new-menu-host").w_full().pb(6.0).child(o)))
-        .children(rename_overlay(s, tk).map(|o| el().key("rename-host").w_full().pb(6.0).child(o)))
-        .children(mkdir_overlay(s, tk).map(|o| el().key("mkdir-host").w_full().pb(6.0).child(o)))
+        // Mounted at the root column level, exactly like `search_overlay`
+        // (the search host pattern): the overlays resolve `absolute(0,0)
+        // .w_full().h_full()` against the window-sized root, so the dimmed
+        // backdrop covers the whole window and the card centers on screen.
+        // Wrapping them in a plain flow host (the old "rename-host" el)
+        // still let the absolute child escape to the root — but left the
+        // host itself as a zero-content flow row at the column's end, and
+        // the card's `modal(true, ..)` light-dismiss intercepted input
+        // while the card painted at the bottom of the window.
+        .children(rename_overlay(s, tk))
+        .children(mkdir_overlay(s, tk))
 }
 
 /// Top bar: brand wordmark, mode switcher (segmented group), sync status
@@ -4228,7 +4403,12 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             .grow(1.0).min_w(0.0)
             .fill(Color::TRANSPARENT).color(tk.text)
             .placeholder(t.filter_notebooks_placeholder, tk.text_secondary)
-            .on_edit(|st: &mut State| &mut st.tree_filter));
+            .on_edit(|st: &mut State| {
+                // The Tree widget filters through its own model: applying
+                // the live query here keeps the visible rows in sync.
+                st.apply_tree_filter();
+                &mut st.tree_filter
+            }));
     let head = col().key("sidebar-head").w_full().gap(0.0)
         .child(sync_row)
         // EdgeEver: compact head — the search box sits right under the
@@ -4237,16 +4417,117 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
             .child(new_btn)
             .child(search_box));
-    let mut list = col().key("tree").w_full().gap(2.0).padding(8.0)
-        // Collapsed directories fade/scale out instead of vanishing (short
-        // timed curves; Reduce Motion shortens them further).
-        .child_exit(Transition::scale(0.96))
-        .child_exit_motion(Curve::tween(0.18, Easing::EASE_OUT))
-        .child_exit_opacity_motion(Curve::tween(0.14, Easing::EASE_OUT));
+    // The notebook rows render through the rune-kit `Tree` widget
+    // (virtualised, keyboard-navigable, with chevrons + indent guides):
+    // the tree derivation stays `build_tree` (`State::tree`), the model
+    // mirrors it in `rebuild_tree_model`.
+    let dark = s.dark.get();
+    // A kit tinted to the noter palette: the Tree reads only a few palette
+    // slots (row hover/selected fill, label, chevron and guide colours),
+    // redirected to the app's resolved tokens.
+    let mut k = rune_kit::Kit::neutral(dark);
+    k.c.bg_base = tk.background;
+    k.c.text_base = tk.text;
+    k.c.text_muted = tk.text_secondary;
+    k.c.icon_muted = tk.text_secondary;
+    k.c.border_muted = tk.border;
+    k.c.text_accent = tk.accent;
+    k.c.hover = row_hover(tk);
+    let style = rune_kit::TreeStyle::from_kit(&k)
+        .label(TextStyle::new(12.0, 500.0), tk.text, tk.text)
+        .chevron_colors(tk.text_secondary, tk.text_secondary)
+        .hover(row_hover(tk))
+        .gap(4.0)
+        .radius(6.0);
+    let mut style = style;
+    style.row_height = 30.0;
+    style.indent = 20.0;
+    style.padding = 8.0;
+    style.selected = tk.accent.alpha(0.14);
+    style.guide = tk.border;
+
+    // Row content: folder glyph + name + trailing note count; ghost rows
+    // dim the label and carry the localized "empty" hint; the root and the
+    // trash node use their distinct labels.
+    let tree = rune_kit::Tree::new(
+        |st: &State| &st.tree_model,
+        |st: &mut State| &mut st.tree_model,
+        |d: &TreeData| d.label.as_str(),
+    )
+    .style(style)
+    .name(t.section_notebooks)
+    .row(move |d: &TreeData, r: &rune_kit::TreeRow| {
+        let mut item = rune_kit::TreeItem::new(if d.all {
+            // The virtual root's label lives in the i18n table (`build_tree`
+            // is i18n-free); the table itself is `&'static`.
+            String::from(t.list_all_notes)
+        } else {
+            d.label.clone()
+        });
+        if !d.all {
+            if d.trash {
+                item = item.label_color(tk.text_secondary);
+            } else {
+                item = item
+                    .icon(if r.expanded == Some(true) {
+                        &rune_kit::glyphs::FOLDER_OPEN
+                    } else {
+                        &rune_kit::glyphs::FOLDER
+                    })
+                    .badge(format!("{count}", count = d.count));
+                if d.ghost {
+                    item = item.label_color(tk.text_secondary);
+                }
+            }
+        }
+        item
+    })
+    // State-dependent row suffixes (the `row` closure cannot read state):
+    // the ghost "empty" hint and the trash two-step "Empty trash" action.
+    .row_el(move |st: &State, d: &TreeData, _r: &rune_kit::TreeRow, row: El| {
+        let t = st.t();
+        if d.ghost {
+            row.child(text(t.dir_empty).key("ghost-empty")
+                .font(type_::LABEL).color(tk.text_secondary).ml(6.0))
+        } else if d.trash {
+            #[cfg(desktop)]
+            if st.trash_open {
+                let (label, color) = if st.trash_confirm_empty {
+                    (t.confirm_q, tk.danger)
+                } else {
+                    (t.empty_trash_btn, tk.text_secondary)
+                };
+                return row.child(text(label).key("trash-empty").font(type_::LABEL)
+                    .color(color).px(6.0)
+                    .on_press(|st: &mut State| st.empty_trash()));
+            }
+            #[cfg(not(desktop))]
+            {
+                let _ = t;
+            }
+            row
+        } else {
+            row
+        }
+    })
+    // Selection = the list column scope (the model's own selection is kept
+    // in sync by the widget; `list_dir` is the app's source of truth).
+    .on_select(|st: &mut State, id: &str, _tx: &mut Tx| {
+        st.tree_scope_select(id);
+    })
+    // Expansion persistence: `tree_expanded` (missing entry = open).
+    .on_toggle(|st: &mut State, id: &str, open: bool, _tx: &mut Tx| {
+        st.tree_expanded.insert(id.to_string(), open);
+    })
+    // Right-press context menu, same targets as before (the root only
+    // offers creating a root-level notebook).
+    .on_menu(|st: &mut State, id: &str, p: PointerPress, tx: &mut Tx| {
+        st.tree_row_menu(id, p, tx);
+    });
     // Muted group title above the directory rows (EdgeEver spec), with a
     // small "+" affordance on the right for creating a root directory —
     // the discoverable entry the dropdown alone was missing.
-    list = list.child(row().key("tree-section-head").w_full().center_y()
+    let section_head = row().key("tree-section-head").w_full().center_y()
         .child(text(t.section_notebooks).key("tree-section-title")
             .font(TextStyle::new(11.0, 600.0)).color(tk.text_secondary)
             .px(8.0).py(2.0))
@@ -4255,179 +4536,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             .font(TextStyle::new(14.0, 600.0)).color(tk.text_secondary)
             .px(8.0).radius(radius::SM)
             .hover(row_hover(tk)).hover_motion(hover_in(), hover_out())
-            .on_press(|st: &mut State| st.begin_new_dir(String::new()))));
-    for item in &s.tree {
-        // Live filter: rows whose label does not match the sidebar search
-        // query drop out entirely (the "All notes" root always shows).
-        if !s.tree_row_visible(&item.label, item.all) {
-            continue;
-        }
-        let scope = s.list_dir.as_deref();
-        let selected = if item.all {
-            scope.is_none()
-        } else if item.trash {
-            scope == Some(".trash")
-        } else {
-            scope == Some(item.key.as_str())
-        };
-        let row_key = item.key.clone();
-        let is_trash = item.trash;
-        let is_all = item.all;
-        let is_ghost = item.ghost;
-        let is_collapsible = item.has_children && !is_ghost && !is_trash && !is_all;
-        let expanded = is_collapsible
-            && s.tree_expanded.get(&item.key).copied().unwrap_or(true);
-        // Hide rows under a collapsed ancestor (default is all expanded).
-        if !is_all && !is_trash {
-            let segs: Vec<&str> = item.key.split('/').collect();
-            let mut hidden = false;
-            for d in 1..segs.len() {
-                let anc = segs[..d].join("/");
-                if !s.tree_expanded.get(&anc).copied().unwrap_or(true) {
-                    hidden = true;
-                    break;
-                }
-            }
-            if hidden {
-                continue;
-            }
-        }
-        // Collapsible directories carry a ▾/▸ glyph (leaf directories get
-        // an empty spacer so labels stay aligned).
-        let prefix = if is_trash {
-            if s.trash_open { "▾ " } else { "▸ " }
-        } else if is_collapsible {
-            if expanded { "▾ " } else { "▸ " }
-        } else {
-            ""
-        };
-        let label_color = if is_ghost || is_trash { tk.text_secondary } else { tk.text };
-        let count = item.count;
-        // The "All notes" virtual root has no directory name; fall back to
-        // the localized label (build_tree is i18n-free, so the empty label
-        // is resolved here, where the translation table is at hand).
-        let display_label = if item.label.is_empty() {
-            String::from(t.list_all_notes)
-        } else {
-            item.label.clone()
-        };
-        // Row press: a collapsible directory toggles its expansion (rune
-        // rows have a single press surface, so the label text carries the
-        // selection press instead — an approximation; leaf rows select as
-        // before); the "All notes" root clears the list scope; the trash
-        // node toggles its scope.
-        let toggle_key = row_key.clone();
-        let select_key = row_key.clone();
-        // Pending empty directories draw a dashed token border instead of a
-        // solid one, the standard "placeholder" affordance (real directories
-        // keep the plain hover-only row).
-        let mut row = row().key(format!("tree-{}", item.key)).w_full().h(30.0)
-            .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
-            .radius(6.0)
-            .hover(row_hover(tk))
-            .hover_motion(hover_in(), hover_out())
-            .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT });
-        if is_ghost {
-            row = row.border(1.0, tk.border).border_dash(3.0, 3.0);
-        }
-        let mut row = row
-            .on_press(move |st: &mut State| {
-                if is_all {
-                    st.list_dir = None;
-                } else if is_trash {
-                    #[cfg(desktop)]
-                    st.trash_toggle();
-                    #[cfg(not(desktop))]
-                    {
-                        let _ = is_trash;
-                    }
-                } else if is_collapsible {
-                    let e = st.tree_expanded.entry(toggle_key.clone())
-                        .or_insert(true);
-                    *e = !*e;
-                } else {
-                    st.list_dir = Some(row_key.clone());
-                }
-            });
-        // Right-press menu on directory rows (the root and the trash node
-        // have none). Desktop opens the native pop-up menu anchored at the
-        // cursor; wasm keeps the centered modal fallback.
-        let ctx_key = item.key.clone();
-        row = row.on_secondary_press(move |st: &mut State, p: PointerPress, tx: &mut Tx| {
-            if is_trash {
-                // No menu on the trash node.
-                return;
-            }
-            st.dir_del_arm = false;
-            // The "All notes" root only offers creating a new (root-level)
-            // notebook; directory rows carry the full menu.
-            let target = if is_all {
-                Ctx::Root
-            } else if is_ghost {
-                Ctx::GhostDir(ctx_key.clone())
-            } else {
-                Ctx::Dir(ctx_key.clone())
-            };
-            #[cfg(desktop)]
-            {
-                let menu = ctx_popup_menu(st, &target);
-                let at = (p.x, p.y);
-                tx.popup_menu(menu, p, move |st: &mut State, picked, tx: &mut Tx| {
-                    run_ctx_pick(st, target, picked, tx, at);
-                });
-            }
-            #[cfg(not(desktop))]
-            {
-                let _ = (p, tx);
-                st.ctx = Some(target);
-            }
-        });
-        if is_collapsible {
-            // Glyph + selectable label: the glyph text is decorative (the
-            // row itself toggles), the label press scopes the list column.
-            row = row.child(text(prefix.to_string())
-                    .key(format!("tree-caret-{}", item.key))
-                    .font(type_::LABEL).color(tk.text_secondary))
-                .child(text(display_label)
-                    .key(format!("tree-label-{}", item.key))
-                    .truncate().min_w(0.0).grow(1.0)
-                    .font(TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }))
-                    .color(if selected { tk.text } else { label_color })
-                    .on_press(move |st: &mut State| {
-                        st.list_dir = Some(select_key.clone());
-                    }));
-        } else {
-            row = row.child(text(format!("{prefix}{display_label}"))
-                .truncate()
-                .font(TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }))
-                .color(if selected { tk.text } else { label_color }));
-        }
-        if is_ghost {
-            row = row.child(text(t.dir_empty).key(format!("ghost-{}", item.key))
-                .font(type_::LABEL).color(tk.text_secondary));
-        }
-        if !is_trash {
-            // Note-count badge (direct children; the root counts every note).
-            row = row.child(el().key(format!("count-spacer-{}", item.key)).grow(1.0))
-                .child(text(format!("{count}")).key(format!("count-{}", item.key))
-                    .font(type_::LABEL).color(tk.text_secondary));
-        } else {
-            row = row.child(el().key("trash-spacer").grow(1.0));
-            #[cfg(desktop)]
-            if s.trash_open {
-                // Two-step confirm: first press arms ("Confirm?"), second purges.
-                let (label, color) = if s.trash_confirm_empty {
-                    (t.confirm_q, tk.danger)
-                } else {
-                    (t.empty_trash_btn, tk.text_secondary)
-                };
-                row = row.child(text(label).key("trash-empty").font(type_::LABEL)
-                    .color(color).px(6.0)
-                    .on_press(|st: &mut State| st.empty_trash()));
-            }
-        }
-        list = list.child(row);
-    }
+            .on_press(|st: &mut State| st.begin_new_dir(String::new())));
     // Soft-deleted notes surface as cards in the list column's trash scope
     // (restore lives on the card context menu) — the tree itself never
     // lists notes.
@@ -4438,8 +4547,10 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     col().key("sidebar").w_full().h_full().fill(tk.card)
         .border_sides([0.0, 1.0, 0.0, 0.0], tk.border)
         .child(head)
-        .child(el().key("tree-scroll").w_full().grow(1.0).min_h(0.0)
-            .child(list.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
+        .child(col().key("tree-body").w_full().grow(1.0).min_h(0.0).px(8.0).py(4.0)
+            .child(section_head)
+            .child(el().key("tree-scroll").w_full().grow(1.0).min_h(0.0)
+                .child(tree.build(s, &k).w_full().h_full().min_h(0.0))))
 }
 
 /// Middle column (EdgeEver convention): the note cards of the current scope
@@ -5722,32 +5833,33 @@ mod list_helpers_tests {
         assert_eq!(s.list_paths().len(), 2, "clearing the filter restores all");
     }
 
-    /// The live tree filter keeps rows whose label matches (case-
-    /// insensitive); the "All notes" root always shows, and a matching
-    /// parent keeps its subtree navigable via explicit keys.
+    /// The live tree filter drops model rows whose label does not match
+    /// (case-insensitive); the "All notes" root always shows, a matching
+    /// parent keeps its subtree navigable, and an empty query restores all.
     #[test]
     fn tree_row_visible_filters_labels() {
         let mut s = State::demo_state();
-        assert!(s.tree_row_visible("", true), "the All-notes root always shows");
-        assert!(s.tree_row_visible("Work", false));
+        s.notes = vec![NoteDoc {
+            path: String::from("work/plan.md"),
+            text: TextEdit::new("# Plan\n"),
+        }, NoteDoc {
+            path: String::from("personal/diary.md"),
+            text: TextEdit::new("# Diary\n"),
+        }];
+        s.rebuild_tree();
+        // Everything visible with an empty query (root + work + personal
+        // + .trash).
+        assert_eq!(s.tree_model.visible_len(), 4);
+        // Case-insensitive match: only the matching label's subtree.
         s.tree_filter = TextEdit::new(String::from("wORk"));
-        assert!(s.tree_row_visible("Work", false), "case-insensitive match");
-        assert!(!s.tree_row_visible("Personal", false));
-        // Non-matching directories drop out; the root stays.
-        let paths = vec![String::from("work/plan.md"), String::from("personal/diary.md")];
-        let rows = build_tree(&paths, &[]);
-        let visible: Vec<&TreeRow> = rows
-            .iter()
-            .filter(|r| s.tree_row_visible(&r.label, r.all))
-            .collect();
-        assert!(visible.iter().all(|r| r.all || r.label == "work"));
+        s.apply_tree_filter();
+        assert!(s.tree_model.is_match("work"), "case-insensitive match");
+        assert!(s.tree_model.contains("work"));
+        assert!(!s.tree_model.is_match("personal"));
+        // Clearing restores everything.
         s.tree_filter = TextEdit::new(String::new());
-        assert_eq!(rows.len(), 4, "empty filter: root + 2 dirs + trash");
-        let visible: Vec<&TreeRow> = rows
-            .iter()
-            .filter(|r| s.tree_row_visible(&r.label, r.all))
-            .collect();
-        assert_eq!(visible.len(), 4);
+        s.apply_tree_filter();
+        assert!(s.tree_model.is_match("personal"), "empty filter shows everything again");
     }
 
     /// Directory creation: mkdir_confirm registers a pending ghost under
@@ -5960,5 +6072,92 @@ mod toolbar_tests {
         assert_eq!(strip_atx_heading("#htag"), "#htag");
         assert_eq!(strip_atx_heading("plain"), "plain");
         assert_eq!(strip_atx_heading("#"), "");
+    }
+
+    /// The sidebar TreeModel mirrors the app tree: parents before children,
+    /// the virtual root and `.trash` at top level, ghost rows as leaves,
+    /// dirs with children as branches.
+    #[test]
+    fn tree_model_mirrows_build_tree() {
+        let mut s = State::demo_state();
+        s.notes = vec![NoteDoc {
+            path: String::from("a/b/deep.md"),
+            text: TextEdit::new("# D\n"),
+        }, NoteDoc {
+            path: String::from("top.md"),
+            text: TextEdit::new("# T\n"),
+        }];
+        s.pending_dirs = vec![String::from("a/b/c")];
+        s.rebuild_tree();
+        let m = &s.tree_model;
+        assert!(m.contains(ALL_KEY) && m.contains(".trash"));
+        assert!(m.contains("a") && m.contains("a/b") && m.contains("a/b/c"));
+        // Branch markers: parents of children are branches, the ghost leaf
+        // is not.
+        assert!(m.is_branch("a"));
+        assert!(m.is_branch("a/b"));
+        assert!(!m.is_branch("a/b/c"), "ghost rows stay leaves");
+        assert!(!m.is_branch(".trash"));
+        // Selection mirrors the list scope (default: the root).
+        assert!(m.is_selected(ALL_KEY));
+        s.list_dir = Some(String::from("a"));
+        s.rebuild_tree_model();
+        assert!(s.tree_model.is_selected("a"));
+    }
+
+    /// Expansion state persists through model rebuilds: closing a folder
+    /// records `false` in `tree_expanded` (the app default is open) and a
+    /// rebuild re-applies it.
+    #[test]
+    fn tree_expansion_persists_through_rebuild() {
+        let mut s = State::demo_state();
+        s.notes = vec![NoteDoc {
+            path: String::from("a/b/deep.md"),
+            text: TextEdit::new("# D\n"),
+        }];
+        s.rebuild_tree();
+        assert!(s.tree_model.is_expanded("a"), "default is expanded");
+        // The `on_toggle` handler persists what the widget reports.
+        s.tree_expanded.insert(String::from("a"), false);
+        s.rebuild_tree();
+        assert!(!s.tree_model.is_expanded("a"), "rebuild restores the closed state");
+        assert!(s.tree_model.is_branch("a"), "a keeps its chevron (it still has children)");
+    }
+
+    /// The `Tree` selection handler maps model ids to list scopes: the
+    /// root clears, a directory selects, trash selects the trash scope.
+    #[test]
+    fn tree_scope_select_maps_ids() {
+        let mut s = State::demo_state();
+        s.tree_scope_select("Work");
+        assert_eq!(s.list_dir.as_deref(), Some("Work"));
+        s.tree_scope_select(ALL_KEY);
+        assert_eq!(s.list_dir, None);
+        s.tree_scope_select(".trash");
+        assert_eq!(s.list_dir.as_deref(), Some(".trash"));
+    }
+
+    /// The rename/mkdir overlays mount directly in the root children (the
+    /// search-host pattern): opening the rename overlay puts the
+    /// `rename-overlay` element in the tree, and the old wrapper-host key
+    /// (`rename-host`) is gone — a wrapper would have let the absolute
+    /// backdrop resolve against a zero-height flow row at the bottom of
+    /// the root column.
+    #[test]
+    fn overlays_mount_at_the_root_without_hosts() {
+        let mut rt = rune::Runtime::new(State::demo_state(), view, (800.0, 600.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s: &mut State, _| {
+            s.begin_rename_dir(String::from("Work"));
+        });
+        rt.frame(0.0);
+        let keys: Vec<Option<String>> = rt.elements().into_iter().map(|e| e.key).collect();
+        assert!(keys.iter().any(|k| k.as_deref() == Some("rename-overlay")), "the overlay element mounts");
+        assert!(!keys.iter().any(|k| k.as_deref() == Some("rename-host")), "no wrapper host");
+        assert!(!keys.iter().any(|k| k.as_deref() == Some("mkdir-host")), "no wrapper host");
+        rt.update(|s: &mut State, _| s.rename = None);
+        rt.frame(0.0);
+        let keys: Vec<Option<String>> = rt.elements().into_iter().map(|e| e.key).collect();
+        assert!(!keys.iter().any(|k| k.as_deref() == Some("rename-overlay")), "closing removes the overlay");
     }
 }

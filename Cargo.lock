@@ -2149,6 +2149,7 @@ dependencies = [
  "noter-sync-executor",
  "reqwest",
  "rune",
+ "rune-kit",
  "serde",
  "serde_json",
  "tokio",
@@ -3258,6 +3259,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-headless"
+version = "0.0.1"
+dependencies = [
+ "rune",
+]
+
+[[package]]
+name = "rune-highlights"
+version = "0.0.1"
+dependencies = [
+ "js-sys",
+ "procwatch",
+ "rune-core",
+ "rune-unicode",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "rune-host"
 version = "0.0.1"
 dependencies = [
@@ -3328,6 +3348,26 @@ version = "0.1.0"
 [[package]]
 name = "rune-justify"
 version = "0.1.0"
+
+[[package]]
+name = "rune-kit"
+version = "0.0.1"
+dependencies = [
+ "rune-kit-core",
+]
+
+[[package]]
+name = "rune-kit-core"
+version = "0.0.1"
+dependencies = [
+ "procwatch",
+ "rune",
+ "rune-core",
+ "rune-headless",
+ "rune-highlights",
+ "rune-motion",
+ "rune-unicode",
+]
 
 [[package]]
 name = "rune-layout"
