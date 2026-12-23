@@ -216,9 +216,22 @@ pub struct Tr {
     pub plugin_cmd_done_prefix: &'static str,
     // -- note list column (EdgeEver-style three panes) ------------------------
     pub list_all_notes: &'static str,
+    /// Superseded by the dashed empty-state card (title + description);
+    /// kept for parity.
+    #[allow(dead_code)]
     pub list_empty: &'static str,
     pub sort_title: &'static str,
     pub sort_updated: &'static str,
+    /// Dashed empty-state title (EdgeEver spec §4: "No notes yet").
+    pub list_empty_title: &'static str,
+    /// Dashed empty-state description (EdgeEver: "Create a note first…").
+    pub list_empty_desc: &'static str,
+    /// Compact/preview density toggle label (list header pill).
+    pub density_compact: &'static str,
+    /// Preview (default) density toggle label.
+    pub density_preview: &'static str,
+    /// Card context menu: copy the note's file path (EdgeEver "Copy ID").
+    pub ctx_copy_path: &'static str,
     // -- sidebar / list header redesign ----------------------------------------
     /// Tree column group title above the directory rows.
     pub section_notebooks: &'static str,
@@ -487,6 +500,11 @@ pub const EN: Tr = Tr {
     list_empty: "No notes here yet",
     sort_title: "Title",
     sort_updated: "Updated",
+    list_empty_title: "No notes yet",
+    list_empty_desc: "From your notes to your ideas — create a note first.",
+    density_compact: "Compact",
+    density_preview: "Preview",
+    ctx_copy_path: "Copy path",
     section_notebooks: "Notebooks",
     new_note_root_dir: "New notebook",
     notes_count_suffix: "notes",
@@ -679,6 +697,11 @@ pub const ZH: Tr = Tr {
     list_empty: "这里还没有笔记",
     sort_title: "标题",
     sort_updated: "更新时间",
+    list_empty_title: "还没有笔记",
+    list_empty_desc: "从笔记到灵感——先新建一篇笔记。",
+    density_compact: "紧凑",
+    density_preview: "预览",
+    ctx_copy_path: "复制路径",
     section_notebooks: "笔记本",
     new_note_root_dir: "新建笔记本",
     notes_count_suffix: "条笔记",

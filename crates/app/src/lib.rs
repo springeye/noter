@@ -671,6 +671,8 @@ struct State {
     mkdir: Option<(String, TextEdit)>,
     /// Right-press "delete directory" two-step confirm armed?
     dir_del_arm: bool,
+    /// Right-press "delete note" (card context menu) two-step confirm armed?
+    card_del_arm: bool,
     /// Tree row id currently hovered by an in-app directory drag (drives
     /// the drop-target ring; cleared on leave/drop).
     drag_over: Option<String>,
@@ -1576,6 +1578,10 @@ struct Settings {
     /// Note-list column width in points (default 360, draggable 300–800,
     /// clamped so the editor keeps >= 640).
     list_width: f32,
+    /// Note-list card density (EdgeEver spec §4): false = preview cards
+    /// (132px, title + excerpt + date), true = compact rows (52px,
+    /// single/dual line). Persisted so the choice survives restarts.
+    list_compact: bool,
     /// Sidebar collapsed to the 56px icon rail?
     sidebar_collapsed: bool,
 }
@@ -1605,6 +1611,7 @@ impl Default for Settings {
             ai_key: String::new(),
             sidebar_width: crate::geometry::SIDEBAR_DEFAULT_W,
             list_width: crate::geometry::LIST_DEFAULT_W,
+            list_compact: false,
             sidebar_collapsed: false,
         }
     }
@@ -1795,6 +1802,7 @@ fn init_desktop() -> Option<State> {
         pending_dirs: settings.pending_dirs.clone(),
         mkdir: None,
         dir_del_arm: false,
+        card_del_arm: false,
         drag_over: None,
         dark: std::cell::Cell::new(false),
         filter: TaskFilter::All,
@@ -1885,6 +1893,7 @@ impl State {
             pending_dirs: Vec::new(),
             mkdir: None,
             dir_del_arm: false,
+            card_del_arm: false,
             drag_over: None,
             dark: std::cell::Cell::new(false),
             filter: TaskFilter::All,
@@ -2890,6 +2899,7 @@ impl State {
             return;
         }
         self.dir_del_arm = false;
+        self.card_del_arm = false;
         let (target, _) = tree_ctx_target(self, id);
         #[cfg(desktop)]
         {
@@ -4936,6 +4946,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             .hover(tk.control_track).hover_motion(hover_in(), hover_out())
             .on_press(move |st: &mut State, tx: &mut Tx| {
                 st.dir_del_arm = false;
+                st.card_del_arm = false;
                 let target = target.clone();
                 #[cfg(not(desktop))]
                 let _ = id;
@@ -5016,6 +5027,10 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
 /// — title, first-paragraph summary and the file's last-modified time — with
 /// a sort toggle in the header. A press opens the note; a right press opens
 /// the card context menu. The `.trash` scope lists soft-deleted paths.
+///
+/// Density (spec §4): preview cards (`min 132px`, title + 2-line excerpt +
+/// date meta) or compact rows (52px, one/two lines), toggled from the header
+/// pill and persisted in Settings (`list_compact`).
 fn notes_list_pane(s: &State, tk: TokenTable) -> El {
     let t = s.t();
     let scope_label = match s.list_dir.as_deref() {
@@ -5024,12 +5039,24 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         None => String::from(t.list_all_notes),
     };
     let paths = s.list_paths();
-    // Header, per the EdgeEver reference: a large column title with the
-    // pill search box beside it, and a muted "N notes" count line under it
-    // with the sort pills on the right. (The pill radius is a literal —
-    // rune's `radius` tokens top out at LG 12 and have no full-pill value.)
-    let search_box = row().key("list-search").h(28.0).px(10.0).gap(4.0).center_y()
-        .w(180.0).min_w(0.0).radius(14.0).fill(tk.muted).border(1.0, tk.border)
+    // Search pill (spec §4): 36px tall, full-pill radius (a literal — rune's
+    // `radius` tokens top out at LG 12), background = the spec's
+    // `color-mix(sidebar 62%, memo-list)` precomputed for both themes
+    // (#EFF1F3 light / #191A1C dark; focused mix 78% is #ECEEF0 / #181A1B),
+    // transparent border until hovered/focused → divider.
+    //
+    // rune has no per-element focus callback on a plain text_input; the
+    // focused tint trades the exact 78% mix for a darker border (the same
+    // cue EdgeEver's border change gives).
+    let search_fill = if s.dark.get() {
+        rune::hex("#191A1C").expect("valid hex")
+    } else {
+        rune::hex("#EFF1F3").expect("valid hex")
+    };
+    let search_box = row().key("list-search").h(36.0).px(12.0).gap(8.0).center_y()
+        .grow(1.0).min_w(0.0)
+        // Pill radius: literal (rune tokens have no full-pill value).
+        .radius(18.0).fill(search_fill).border(1.0, tk.border)
         .hover_border(tk.text_secondary)
         .hover_motion(hover_in(), hover_out())
         .child(text("⌕").key("list-search-glyph").font(type_::BODY)
@@ -5039,20 +5066,37 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
             .fill(Color::TRANSPARENT).color(tk.text)
             .placeholder(t.filter_notes_placeholder, tk.text_secondary)
             .on_edit(|st: &mut State| &mut st.list_filter));
-    let mut header = col().key("list-head").w_full().px(12.0).py(10.0).gap(4.0)
+    let mut header = col().key("list-head").w_full().px(16.0).py(12.0).gap(6.0)
         .fill(tk.card)
         .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
         .child(
-            row().key("list-head-title").w_full().gap(6.0).center_y()
+            row().key("list-head-title").w_full().gap(8.0).center_y()
                 .child(text(scope_label).key("list-scope")
-                    .font(TextStyle::new(17.0, 700.0)).color(tk.text)
-                    .truncate().min_w(0.0).grow(1.0))
+                    .font(TextStyle::new(14.0, 600.0)).color(tk.text)
+                    .truncate().min_w(0.0))
+                // Subtitle line: context label · "N notes" (spec §4) — the
+                // count rides under the title; the search pill sits right.
+                .child(el().key("list-head-sp").grow(1.0).min_w(0.0))
                 .child(search_box),
         );
     let mut second = row().key("list-head-count").w_full().gap(6.0).center_y()
         .child(text(t.notes_count(paths.len())).key("list-count")
             .font(TextStyle::new(12.0, 400.0)).color(tk.text_secondary));
     second = second.child(el().key("list-head-spacer").grow(1.0));
+    // Density toggle (spec §4 View submenu → a header pill here): compact ↔
+    // preview, persisted through `set_settings` so it survives restarts.
+    second = second.child(
+        text(if s.settings.list_compact { t.density_preview } else { t.density_compact })
+            .key("list-density")
+            .font(type_::LABEL).color(tk.text_secondary)
+            .px(8.0).py(3.0).radius(radius::SM)
+            .hover(row_hover(tk))
+            .hover_motion(hover_in(), hover_out())
+            .on_press(|st: &mut State| {
+                let next = !st.settings.list_compact;
+                st.set_settings(|g| g.list_compact = next);
+            }),
+    );
     for (key, sort, label) in [
         ("list-sort-title", ListSort::Title, t.sort_title),
         ("list-sort-updated", ListSort::Updated, t.sort_updated),
@@ -5079,10 +5123,21 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
     // EdgeEver cards run edge-to-edge: no inter-card gap, a thin column
     // gutter only; the selected card is a full-width bar highlight.
     let mut cards = col().key("list-cards").w_full().gap(0.0).padding(4.0);
+    let compact = s.settings.list_compact;
     let in_trash_scope = s.list_dir.as_deref() == Some(".trash");
     if paths.is_empty() {
-        cards = cards.child(text(t.list_empty).key("list-empty")
-            .font(type_::BODY).color(tk.text_secondary).padding(8.0));
+        // Empty state (spec §4): dashed-border card, bold title, muted
+        // description, centred.
+        cards = cards.child(
+            col().key("list-empty").w_full().px(16.0).py(36.0).gap(6.0)
+                .radius(radius::MD).fill(tk.card)
+                .border_dash(4.0, 4.0).border(1.0, tk.border)
+                .items_center()
+                .child(text(t.list_empty_title).key("list-empty-title")
+                    .font(TextStyle::new(14.0, 600.0)).color(tk.text))
+                .child(text(t.list_empty_desc).key("list-empty-desc")
+                    .font(type_::BODY).color(tk.text_secondary).max_w(260.0)),
+        );
     }
     for (i, p) in paths.iter().enumerate() {
         let note = s.notes.iter().find(|n| n.path == *p);
@@ -5097,27 +5152,54 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         let selected = s.selected.as_deref() == Some(p.as_str());
         let open_path = p.clone();
         let ctx_path = p.clone();
-        let mut card = col().key(format!("card-{i}-{p}")).w_full().gap(2.0)
-            .px(10.0).py(7.0).radius(radius::SM)
-            .hover(row_hover(tk))
-            .hover_motion(hover_in(), hover_out())
-            .fill(if selected { tk.selection } else { Color::TRANSPARENT })
-            .on_press(move |st: &mut State| {
-                st.select_note(&open_path);
-                st.outline_sel = None;
-            })
-            .child(
-                row().key(format!("card-head-{i}-{p}")).w_full().gap(6.0).center_y()
-                    .child(text(title).key(format!("card-title-{i}-{p}"))
-                        .font(TextStyle::new(13.0, 600.0)).color(tk.text)
-                        .truncate().min_w(0.0).grow(1.0))
-                    .child(text(time_str).key(format!("card-time-{i}-{p}"))
-                        .font(type_::SECTION).color(tk.text_secondary)),
-            );
-        if !summary.is_empty() {
-            card = card.child(text(summary).key(format!("card-summary-{i}-{p}"))
-                .font(type_::SECTION).color(tk.text_secondary).min_w(0.0).truncate());
-        }
+        let card_base = |title_style: TextStyle, two_line: bool| {
+            let mut c = if compact {
+                // Compact row (spec §4): 52px min, px-4 py-3 equivalents.
+                col().key(format!("card-{i}-{p}")).w_full().min_h(52.0)
+                    .px(16.0).py(6.0)
+            } else {
+                // Preview card (spec §4): 132px min, px-4 py-3.5 equivalents.
+                col().key(format!("card-{i}-{p}")).w_full().min_h(132.0)
+                    .px(16.0).py(14.0).gap(6.0)
+            };
+            c = c.radius(radius::MD)
+                .hover(row_hover(tk))
+                .hover_motion(hover_in(), hover_out())
+                .fill(if selected { tk.selection } else { Color::TRANSPARENT })
+                .on_press(move |st: &mut State| {
+                    st.select_note(&open_path);
+                    st.outline_sel = None;
+                })
+                .child(
+                    row().key(format!("card-head-{i}-{p}")).w_full().gap(6.0).center_y()
+                        .child(text(title).key(format!("card-title-{i}-{p}"))
+                            .font(title_style).color(tk.text)
+                            .min_w(0.0).grow(1.0))
+                        .child(text(time_str.clone()).key(format!("card-time-{i}-{p}"))
+                            .font(type_::SECTION).color(tk.text_secondary)),
+                );
+            // Preview cards show a 2-line-clamped excerpt with a min height
+            // (spec: `line-clamp-2 min-h-10`); compact rows an optional
+            // single truncated line (only when the summary exists).
+            let summary = summary.clone();
+            if compact {
+                if !summary.is_empty() && two_line {
+                    c = c.child(text(summary).key(format!("card-summary-{i}-{p}"))
+                        .font(type_::SECTION).color(tk.text_secondary)
+                        .min_w(0.0).truncate());
+                }
+            } else if !summary.is_empty() {
+                c = c.child(text(summary).key(format!("card-summary-{i}-{p}"))
+                    .font(type_::BODY).color(tk.text_secondary)
+                    .min_h(40.0).min_w(0.0).wrap().max_lines(2));
+            }
+            c
+        };
+        let mut card = if compact {
+            card_base(TextStyle::new(13.5, 600.0), true)
+        } else {
+            card_base(TextStyle::new(14.0, 600.0), false)
+        };
         if in_trash_scope {
             // Trash cards carry an inline Restore affordance next to the
             // context menu (per-item permanent delete is not offered —
@@ -5128,6 +5210,9 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                 .on_press(move |st: &mut State| st.ctx_restore_note(restore_path.clone())));
         }
         card = card.on_secondary_press(move |st: &mut State, pp: PointerPress, tx: &mut Tx| {
+            // A fresh right press always opens an un-armed menu (arming
+            // happens only through the delete item itself).
+            st.card_del_arm = false;
             let target = if in_trash_scope {
                 Ctx::TrashItem(ctx_path.clone())
             } else {
@@ -5254,11 +5339,18 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
                 .item(PopupItem::new("ctx-delete", t.ctx_delete).destructive(true));
         }
         Ctx::Card(_) => {
+            // Spec §4 order (EdgeEver memo context): open → rename → copy
+            // path → separator → delete (destructive, two-step armed like
+            // the dir menu). EdgeEver-only entries with no noter data
+            // semantics (Share, Export PDF, pin — no pin field in a plain
+            // Markdown file) are left out rather than stubbed.
             menu = menu
                 .item(PopupItem::new("ctx-open", t.ctx_open))
                 .item(PopupItem::new("ctx-rename", t.ctx_rename))
+                .item(PopupItem::new("ctx-copypath", t.ctx_copy_path))
                 .separator()
-                .item(PopupItem::new("ctx-delete", t.ctx_delete).destructive(true));
+                .item(PopupItem::new("ctx-delete", card_delete_label(s))
+                    .destructive(true));
         }
         Ctx::TrashItem(_) => {
             menu = menu.item(PopupItem::new("ctx-restore", t.restore));
@@ -5272,6 +5364,19 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
 #[cfg(desktop)]
 fn delete_label(s: &State) -> String {
     if s.dir_del_arm {
+        String::from(s.t().confirm_q)
+    } else {
+        String::from(s.t().ctx_delete)
+    }
+}
+
+/// The note-card delete entry's title: two-step confirm like the directory
+/// menu (EdgeEver spec §4 destructive pattern; `card_del_arm` re-opens the
+/// menu armed). Uses the free function form so the popup builder closures
+/// (which cannot borrow `s` mutably) can call it.
+#[cfg(desktop)]
+fn card_delete_label(s: &State) -> String {
+    if s.card_del_arm {
         String::from(s.t().confirm_q)
     } else {
         String::from(s.t().ctx_delete)
@@ -5335,7 +5440,21 @@ fn run_ctx_pick(st: &mut State, target: Ctx, picked: Option<&str>, tx: &mut Tx, 
             st.outline_sel = None;
         }
         (Ctx::Card(p), "ctx-rename") => st.begin_rename(p.clone()),
-        (Ctx::Card(p), "ctx-delete") => st.ctx_delete_note(p.clone()),
+        (Ctx::Card(p), "ctx-copypath") => tx.copy(p.clone()),
+        (Ctx::Card(p), "ctx-delete") => {
+            if st.card_del_arm {
+                st.card_del_arm = false;
+                st.ctx_delete_note(p.clone());
+            } else {
+                // First pick: re-open the menu armed (same anchor).
+                st.card_del_arm = true;
+                let p = p.clone();
+                let menu = ctx_popup_menu(st, &Ctx::Card(p.clone()));
+                tx.popup_menu(menu, at, move |st: &mut State, picked, tx: &mut Tx| {
+                    run_ctx_pick(st, Ctx::Card(p), picked, tx, at);
+                });
+            }
+        }
         (Ctx::TrashItem(p), "ctx-restore") => st.ctx_restore_note(p.clone()),
         _ => {}
     }
@@ -5457,10 +5576,32 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
                     let p = p.clone();
                     move |st: &mut State, _| st.begin_rename(p.clone())
                 }))
-                .child(ctx_item(String::from(t.ctx_delete), "ctx-delete", tk, {
+                .child(ctx_item(String::from(t.ctx_copy_path), "ctx-copypath", tk, {
                     let p = p.clone();
-                    move |st: &mut State, _| st.ctx_delete_note(p.clone())
-                }));
+                    move |_, tx: &mut Tx| tx.copy(p.clone())
+                }))
+                .child(ctx_item(
+                    if s.card_del_arm {
+                        String::from(t.confirm_q)
+                    } else {
+                        String::from(t.ctx_delete)
+                    },
+                    "ctx-delete",
+                    tk,
+                    {
+                        let p = p.clone();
+                        move |st: &mut State, _| {
+                            if st.card_del_arm {
+                                st.card_del_arm = false;
+                                st.ctx_delete_note(p.clone());
+                            } else {
+                                // First press: re-open the menu armed.
+                                st.card_del_arm = true;
+                                st.ctx = Some(Ctx::Card(p.clone()));
+                            }
+                        }
+                    },
+                ));
         }
         Ctx::TrashItem(p) => {
             menu = menu
@@ -6955,6 +7096,15 @@ mod pane_geometry_tests {
         assert!((old.sidebar_width - SIDEBAR_DEFAULT_W).abs() < f32::EPSILON);
         assert!((old.list_width - LIST_DEFAULT_W).abs() < f32::EPSILON);
         assert!(!old.sidebar_collapsed);
+        // Density (spec §4): the new flag serializes and defaults to the
+        // preview density on old files.
+        let mut s = Settings::default();
+        s.list_compact = true;
+        let json = serde_json::to_string(&s).expect("serialize list_compact");
+        let back: Settings = serde_json::from_str(&json).expect("deserialize list_compact");
+        assert!(back.list_compact);
+        let old: Settings = serde_json::from_str("{}").expect("legacy object, density");
+        assert!(!old.list_compact, "missing field falls back to preview density");
     }
 
     /// Toggle round-trip via the top-bar / rail affordances flips the
