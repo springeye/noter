@@ -5,6 +5,7 @@
 //! passing `"stream": false`.
 
 use crate::error::AiError;
+use crate::stream::{line_stream, post_json_stream, LineAction};
 use crate::util::{http_client, join_url, parse_json, post_json};
 use crate::{CompletionRequest, CompletionResponse, Provider, Result};
 use serde_json::json;
@@ -72,6 +73,58 @@ impl Provider for OllamaProvider {
             .or_else(|| v.pointer("/prompt_eval_count").and_then(|t| t.as_u64()));
 
         Ok(CompletionResponse { content, model, total_tokens })
+    }
+
+    async fn complete_stream(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<futures_core::stream::BoxStream<'static, Result<String>>> {
+        let url = join_url(&self.base_url, "/api/chat")?;
+
+        let mut options = serde_json::Map::new();
+        if let Some(max_tokens) = req.max_tokens {
+            options.insert("num_predict".into(), json!(max_tokens));
+        }
+        if let Some(temperature) = req.temperature {
+            options.insert("temperature".into(), json!(temperature));
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "messages": req.messages,
+            // Ollama defaults to streaming; keep the request explicit.
+            "stream": true,
+        });
+        if !options.is_empty() {
+            body["options"] = serde_json::Value::Object(options);
+        }
+
+        let headers = vec![("Content-Type", "application/json".into())];
+
+        let resp = post_json_stream(&self.client, &url, headers, &body).await?;
+        line_stream(resp, |line| {
+            // Ollama streams NdJSON: one JSON object per line, final line
+            // has `"done": true`.
+            let line = line.trim();
+            if line.is_empty() {
+                return LineAction::Skip;
+            }
+            let v: serde_json::Value = match serde_json::from_str(line) {
+                Ok(v) => v,
+                Err(e) => {
+                    return LineAction::Fail(AiError::ResponseFormat(format!(
+                        "invalid JSON line in Ollama stream: {e}"
+                    )))
+                }
+            };
+            if v.get("done").and_then(|d| d.as_bool()) == Some(true) {
+                return LineAction::Done;
+            }
+            match v.pointer("/message/content").and_then(|c| c.as_str()) {
+                Some(t) if !t.is_empty() => LineAction::Emit(t.to_string()),
+                _ => LineAction::Skip,
+            }
+        })
     }
 
     fn name(&self) -> &'static str {

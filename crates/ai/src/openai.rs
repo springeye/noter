@@ -5,6 +5,7 @@
 //! `https://api.deepseek.com/v1`, or a local proxy).
 
 use crate::error::AiError;
+use crate::stream::{line_stream, post_json_stream, LineAction};
 use crate::util::{http_client, join_url, parse_json, post_json};
 use crate::{CompletionRequest, CompletionResponse, Provider, Result};
 use serde_json::json;
@@ -77,6 +78,60 @@ impl Provider for OpenAiCompatProvider {
             .and_then(|t| t.as_u64());
 
         Ok(CompletionResponse { content, model, total_tokens })
+    }
+
+    async fn complete_stream(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<futures_core::stream::BoxStream<'static, Result<String>>> {
+        let url = join_url(&self.base_url, "/chat/completions")?;
+
+        let mut body = json!({
+            "model": req.model,
+            "messages": req.messages,
+            "stream": true,
+        });
+        if let Some(max_tokens) = req.max_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        if let Some(temperature) = req.temperature {
+            body["temperature"] = json!(temperature);
+        }
+
+        let mut headers = Vec::new();
+        headers.push(("Content-Type", "application/json".into()));
+        if let Some(key) = &self.api_key {
+            headers.push(("Authorization", format!("Bearer {key}")));
+        }
+
+        let resp = post_json_stream(&self.client, &url, headers, &body).await?;
+        line_stream(resp, |line| {
+            // SSE framing: `data: {...}` lines carry the payload; comments,
+            // event names and keep-alives are skipped.
+            let Some(data) = line.strip_prefix("data:") else {
+                return LineAction::Skip;
+            };
+            let data = data.trim();
+            if data.is_empty() {
+                return LineAction::Skip;
+            }
+            if data == "[DONE]" {
+                return LineAction::Done;
+            }
+            let v: serde_json::Value = match serde_json::from_str(data) {
+                Ok(v) => v,
+                Err(e) => {
+                    return LineAction::Fail(AiError::ResponseFormat(format!(
+                        "invalid SSE data in OpenAI stream: {e}"
+                    )))
+                }
+            };
+            match v.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
+                Some(t) if !t.is_empty() => LineAction::Emit(t.to_string()),
+                // Role-only deltas, tool calls and finish chunks carry no text.
+                _ => LineAction::Skip,
+            }
+        })
     }
 
     fn name(&self) -> &'static str {

@@ -149,3 +149,49 @@ fn api_key_never_leaks_in_debug_or_json() {
 
 
 
+
+#[tokio::test]
+async fn streaming_roundtrip_emits_deltas() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream": true})))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let provider =
+        noter_ai::OpenAiCompatProvider::new(Some(server.uri()), Some("sk-test".into())).unwrap();
+    let mut stream = provider.complete_stream(req()).await.unwrap();
+    let mut parts = Vec::new();
+    while let Some(item) = tokio_stream::StreamExt::next(&mut stream).await {
+        parts.push(item.unwrap());
+    }
+    assert_eq!(parts.join(""), "Hello");
+}
+
+#[tokio::test]
+async fn streaming_midstream_error_maps_to_response_format() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        "data: {not json}\n\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let provider =
+        noter_ai::OpenAiCompatProvider::new(Some(server.uri()), Some("sk-x".into())).unwrap();
+    let mut stream = provider.complete_stream(req()).await.unwrap();
+    let first = tokio_stream::StreamExt::next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(first, "ok");
+    let err = tokio_stream::StreamExt::next(&mut stream).await.unwrap().unwrap_err();
+    assert!(matches!(err, AiError::ResponseFormat(_)), "got {err:?}");
+}

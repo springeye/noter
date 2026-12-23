@@ -91,12 +91,44 @@ async fn refused_connection_maps_to_network() {
 }
 
 #[tokio::test]
-async fn streaming_placeholder_is_unsupported() {
-    let provider = noter_ai::OllamaProvider::new(Some("http://127.0.0.1:1".into())).unwrap();
-    let err = provider.complete_stream(req()).await.err();
-    assert!(
-        matches!(err, Some(AiError::Unsupported(_))),
-        "expected Unsupported, got {err:?}",
+async fn streaming_roundtrip_emits_deltas() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "{\"model\":\"qwen2.5\",\"message\":{\"content\":\"Hel\"},\"done\":false}\n",
+        "{\"model\":\"qwen2.5\",\"message\":{\"content\":\"lo\"},\"done\":false}\n",
+        "{\"model\":\"qwen2.5\",\"message\":{\"content\":\"\"},\"done\":true}\n",
     );
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_partial_json(serde_json::json!({"stream": true})))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let provider = noter_ai::OllamaProvider::new(Some(server.uri())).unwrap();
+    let mut stream = provider.complete_stream(req()).await.unwrap();
+    let mut parts = Vec::new();
+    while let Some(item) = tokio_stream::StreamExt::next(&mut stream).await {
+        parts.push(item.unwrap());
+    }
+    assert_eq!(parts.join(""), "Hello");
+}
+
+#[tokio::test]
+async fn streaming_midstream_error_maps_to_response_format() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "{\"message\":{\"content\":\"ok\"},\"done\":false}\n",
+        "{bad json line}\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let provider = noter_ai::OllamaProvider::new(Some(server.uri())).unwrap();
+    let mut stream = provider.complete_stream(req()).await.unwrap();
+    let first = tokio_stream::StreamExt::next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(first, "ok");
+    let err = tokio_stream::StreamExt::next(&mut stream).await.unwrap().unwrap_err();
+    assert!(matches!(err, AiError::ResponseFormat(_)), "got {err:?}");
 }
 

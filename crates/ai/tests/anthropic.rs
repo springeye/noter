@@ -119,3 +119,53 @@ async fn no_content_blocks_maps_to_response_format() {
 
 
 
+
+#[tokio::test]
+async fn streaming_roundtrip_emits_deltas() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\"}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi \"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_partial_json(serde_json::json!({"stream": true})))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let provider = noter_ai::AnthropicProvider::new(Some(server.uri()), Some("sk-ant-test".into()))
+        .unwrap();
+    let mut stream = provider.complete_stream(req()).await.unwrap();
+    let mut parts = Vec::new();
+    while let Some(item) = tokio_stream::StreamExt::next(&mut stream).await {
+        parts.push(item.unwrap());
+    }
+    assert_eq!(parts.join(""), "Hi there");
+}
+
+#[tokio::test]
+async fn streaming_error_event_maps_to_response_format() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let provider = noter_ai::AnthropicProvider::new(Some(server.uri()), Some("sk-ant-x".into()))
+        .unwrap();
+    let mut stream = provider.complete_stream(req()).await.unwrap();
+    let first = tokio_stream::StreamExt::next(&mut stream).await.unwrap().unwrap();
+    assert_eq!(first, "ok");
+    let err = tokio_stream::StreamExt::next(&mut stream).await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, AiError::ResponseFormat(ref m) if m.contains("overloaded")),
+        "got {err:?}",
+    );
+}

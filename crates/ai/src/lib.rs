@@ -7,6 +7,7 @@
 
 pub mod anthropic;
 pub mod error;
+pub(crate) mod stream;
 mod util;
 
 pub mod ollama;
@@ -75,14 +76,13 @@ pub struct CompletionResponse {
     pub total_tokens: Option<u64>,
 }
 
-/// Streaming is planned but not implemented yet; the default method is a
-/// placeholder so the trait surface is stable for callers.
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync {
     /// Perform a non-streaming completion.
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse>;
 
-    /// Optional streaming completion. Not implemented yet.
+    /// Streaming completion: yields incremental text fragments until the
+    /// provider signals completion. All built-in providers implement this.
     async fn complete_stream(
         &self,
         _req: CompletionRequest,
