@@ -26,11 +26,42 @@ mod wysiwyg;
 use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_task_at_line};
 
 use rune::tok::{radius, type_, TextStyle};
+// Native pop-up menus are a macOS/Windows shell capability; wasm keeps the
+// centered modal fallback, so the menu types are desktop-only imports.
+#[cfg(desktop)]
+use rune::{PopupItem, PopupMenu};
 use rune::{
-    AppSpec, Color, Cx, El, Key, KeyEvent, PointerPress, ScrollSpec, TextEdit, Tx, col, el, row,
-    text, text_input,
+    Anim, AppSpec, Color, Curve, Cx, Easing, El, Key, KeyEvent, PointerPress,
+    ScrollSpec, TextEdit, Transition, Tx, col, el, row, text, text_input,
 };
 use crate::theme::TokenTable;
+
+// ---------------------------------------------------------------------------
+// Motion: short shared curves for hover/press/presence effects (150–250 ms
+// window). Rune's motion pipeline applies Reduce Motion automatically (timed
+// curves are shortened/crossfaded at the token layer), so no app-side gate is
+// needed.
+// ---------------------------------------------------------------------------
+
+/// Hover-enter curve (fast ease-out).
+fn hover_in() -> Anim {
+    Curve::tween(0.15, Easing::EASE_OUT).into()
+}
+
+/// Hover-exit curve (slightly slower, still crisp).
+fn hover_out() -> Anim {
+    Curve::tween(0.18, Easing::EASE_OUT).into()
+}
+
+/// Presence enter curve (panel/menu appearance).
+fn enter_in() -> Anim {
+    Curve::tween(0.18, Easing::EASE_OUT).into()
+}
+
+/// Presence exit curve (panel/menu dismissal).
+fn exit_out() -> Anim {
+    Curve::tween(0.15, Easing::EASE_IN).into()
+}
 
 #[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -3245,6 +3276,7 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
             .px(12.0).py(5.0)
             .fill(if active { tk.primary } else { Color::TRANSPARENT })
             .hover(if active { tk.primary } else { tk.muted })
+            .hover_motion(hover_in(), hover_out())
             .on_press(move |st: &mut State| {
                 st.mode = mode;
                 st.todo_view = false;
@@ -3257,6 +3289,8 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
             .color(if active { tk.accent } else { tk.text_secondary })
             .px(12.0).py(5.0).radius(radius::MD)
             .border(1.0, if active { tk.accent } else { tk.border })
+            .hover_border(tk.accent)
+            .hover_motion(hover_in(), hover_out())
             .on_press(press)
     };
     row().key("topbar").w_full().h(52.0).px(16.0).gap(16.0).center_y()
@@ -3292,6 +3326,8 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
         row().key("sync").center_y().gap(6.0)
             .px(12.0).py(5.0).radius(radius::MD)
             .fill(tk.muted).border(1.0, tk.border)
+            .hover_border(tk.text_secondary)
+            .hover_motion(hover_in(), hover_out())
             .on_press(move |st: &mut State| st.sync_press(act))
             .child(el().key("sync-dot").w(8.0).h(8.0).radius(4.0).fill(dot))
             .child(text(label).font(type_::LABEL).color(tk.text_secondary).truncate())
@@ -3520,6 +3556,8 @@ fn settings_opt_row(
                 .color(if active { tk.accent } else { tk.text_secondary })
                 .px(8.0).py(3.0).radius(radius::SM)
                 .fill(if active { tk.control_track } else { Color::TRANSPARENT })
+                .hover(tk.muted)
+                .hover_motion(hover_in(), hover_out())
                 .on_press(move |st: &mut State| st.set_settings(|g| pick(g, i))),
         );
     }
@@ -3600,6 +3638,8 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
                     .color(if g.theme_pack.is_none() { tk.accent } else { tk.text_secondary })
                     .px(8.0).py(3.0).radius(radius::SM)
                     .fill(if g.theme_pack.is_none() { tk.control_track } else { Color::TRANSPARENT })
+                    .hover(tk.muted)
+                    .hover_motion(hover_in(), hover_out())
                     .on_press(|st: &mut State| st.set_settings(|g| g.theme_pack = None)))
                 .children(s.theme_packs.iter().enumerate().map(|(i, pack)| {
                     let name = pack.name.clone();
@@ -3613,6 +3653,8 @@ fn settings_pane(s: &State, tk: TokenTable) -> El {
                             else { tk.text_secondary })
                         .px(8.0).py(3.0).radius(radius::SM)
                         .fill(if active { tk.control_track } else { Color::TRANSPARENT })
+                        .hover(tk.muted)
+                        .hover_motion(hover_in(), hover_out())
                         .on_press(move |st: &mut State| {
                             let name = name.clone();
                             st.set_settings(move |g| g.theme_pack = Some(name));
@@ -3842,6 +3884,7 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
                 .px(16.0).py(8.0)
                 .fill(if active { tk.primary } else { Color::TRANSPARENT })
                 .hover(if active { tk.primary } else { tk.muted })
+                .hover_motion(hover_in(), hover_out())
                 .on_press(move |st: &mut State| st.filter = f),
         );
     }
@@ -3891,6 +3934,7 @@ fn todo_pane(s: &State, tk: TokenTable) -> El {
             let mut task_row = row().key(format!("task-{path}-{line}")).w_full()
                 .px(16.0).py(10.0).gap(8.0)
                 .hover(tk.muted)
+                .hover_motion(hover_in(), hover_out())
                 .border_sides(if ri == last_row { [0.0; 4] } else { [0.0, 0.0, 1.0, 0.0] },
                     tk.border)
                 .child(el().key(format!("task-mark-{path}-{line}"))
@@ -3961,12 +4005,35 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
         .child(sync_area(s, tk));
     // Full-width accent "New note" primary with a caret zone; pressing it
-    // toggles the dropdown menu (rune has no anchored popover — the menu
-    // opens centered under the top bar, same approximation as the
-    // right-click menu).
+    // opens an anchored pop-up menu under the button (desktop: the native
+    // `Tx::popup_menu` anchored to this element's `new-note-btn` key; wasm
+    // keeps the centered modal fallback, since popup menus are a
+    // macOS/Windows shell capability — see `popup_menu_supported()`).
     let new_btn = row().key("new-note-btn").w_full().h(40.0).px(12.0).gap(6.0)
         .center_y().radius(radius::MD).fill(tk.accent).hover(tk.accent)
-        .on_press(|st: &mut State| st.new_menu_open = !st.new_menu_open)
+        .hover_brightness(1.08).hover_motion(hover_in(), hover_out())
+        .press_scale(0.97).press_motion(hover_in(), hover_out())
+        .on_press(|st: &mut State, tx: &mut Tx| {
+            #[cfg(desktop)]
+            {
+                let t = st.t();
+                let menu = PopupMenu::new()
+                    .item(PopupItem::new("new-note", t.new_note))
+                    .item(PopupItem::new("new-root-dir", t.new_note_root_dir));
+                tx.popup_menu(menu, "new-note-btn", |st: &mut State, picked, _| {
+                    match picked {
+                        Some("new-note") => st.create_note_in(st.current_dir()),
+                        Some("new-root-dir") => st.begin_new_dir(String::new()),
+                        _ => {}
+                    }
+                });
+            }
+            #[cfg(not(desktop))]
+            {
+                let _ = tx;
+                st.new_menu_open = !st.new_menu_open;
+            }
+        })
         .child(text(t.new_note).key("new-note").font(TextStyle::new(13.0, 600.0))
             .color(tk.on_accent))
         .child(el().key("new-note-spacer").grow(1.0))
@@ -3976,6 +4043,8 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     // opens the Ctrl+K panel (rune text fields cannot filter the tree live).
     let search_box = row().key("search-box").w_full().h(32.0).px(12.0).center_y()
         .radius(radius::MD).fill(tk.muted).border(1.0, tk.border)
+        .hover_border(tk.text_secondary)
+        .hover_motion(hover_in(), hover_out())
         .on_press(|st: &mut State| st.open_search())
         .child(text("⌕").key("search-glyph").font(type_::BODY)
             .color(tk.text_secondary))
@@ -3987,11 +4056,25 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
             .child(new_btn)
             .child(search_box));
-    let mut list = col().key("tree").w_full().gap(2.0).padding(8.0);
-    // Muted group title above the directory rows (EdgeEver spec).
-    list = list.child(text(t.section_notebooks).key("tree-section-title")
-        .font(TextStyle::new(11.0, 600.0)).color(tk.text_secondary)
-        .px(8.0).py(2.0));
+    let mut list = col().key("tree").w_full().gap(2.0).padding(8.0)
+        // Collapsed directories fade/scale out instead of vanishing (short
+        // timed curves; Reduce Motion shortens them further).
+        .child_exit(Transition::scale(0.96))
+        .child_exit_motion(Curve::tween(0.18, Easing::EASE_OUT))
+        .child_exit_opacity_motion(Curve::tween(0.14, Easing::EASE_OUT));
+    // Muted group title above the directory rows (EdgeEver spec), with a
+    // small "+" affordance on the right for creating a root directory —
+    // the discoverable entry the dropdown alone was missing.
+    list = list.child(row().key("tree-section-head").w_full().center_y()
+        .child(text(t.section_notebooks).key("tree-section-title")
+            .font(TextStyle::new(11.0, 600.0)).color(tk.text_secondary)
+            .px(8.0).py(2.0))
+        .child(el().key("tree-section-sp").grow(1.0))
+        .child(text("+").key("tree-add-notebook")
+            .font(TextStyle::new(14.0, 600.0)).color(tk.text_secondary)
+            .px(8.0).radius(radius::SM)
+            .hover(tk.muted).hover_motion(hover_in(), hover_out())
+            .on_press(|st: &mut State| st.begin_new_dir(String::new()))));
     for item in &s.tree {
         let scope = s.list_dir.as_deref();
         let selected = if item.all {
@@ -4053,6 +4136,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             .pl(8.0 + item.depth * 16.0).pr(8.0).gap(4.0).center_y()
             .radius(6.0)
             .hover(tk.muted)
+            .hover_motion(hover_in(), hover_out())
             .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| {
                 if is_all {
@@ -4073,18 +4157,32 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
                 }
             });
         // Right-press menu on directory rows (the root and the trash node
-        // have none).
+        // have none). Desktop opens the native pop-up menu anchored at the
+        // cursor; wasm keeps the centered modal fallback.
         let ctx_key = item.key.clone();
-        row = row.on_secondary_press(move |st: &mut State, _p: PointerPress, _tx: &mut Tx| {
+        row = row.on_secondary_press(move |st: &mut State, p: PointerPress, tx: &mut Tx| {
             if is_all || is_trash {
                 // No menu on the root and trash nodes.
+                return;
+            }
+            st.dir_del_arm = false;
+            let target = if is_ghost {
+                Ctx::GhostDir(ctx_key.clone())
             } else {
-                st.dir_del_arm = false;
-                if is_ghost {
-                    st.ctx = Some(Ctx::GhostDir(ctx_key.clone()));
-                } else {
-                    st.ctx = Some(Ctx::Dir(ctx_key.clone()));
-                }
+                Ctx::Dir(ctx_key.clone())
+            };
+            #[cfg(desktop)]
+            {
+                let menu = ctx_popup_menu(st, &target);
+                let at = (p.x, p.y);
+                tx.popup_menu(menu, p, move |st: &mut State, picked, tx: &mut Tx| {
+                    run_ctx_pick(st, target, picked, tx, at);
+                });
+            }
+            #[cfg(not(desktop))]
+            {
+                let _ = (p, tx);
+                st.ctx = Some(target);
             }
         });
         if is_collapsible {
@@ -4164,6 +4262,8 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
     // row 2 — muted "N notes" count + the sort pills on the right.
     let search_box = row().key("list-search").h(28.0).px(10.0).gap(4.0).center_y()
         .radius(radius::MD).fill(tk.muted).border(1.0, tk.border)
+        .hover_border(tk.text_secondary)
+        .hover_motion(hover_in(), hover_out())
         .on_press(|st: &mut State| st.open_search())
         .child(text("⌕").key("list-search-glyph").font(type_::BODY)
             .color(tk.text_secondary))
@@ -4194,6 +4294,8 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                 .color(if active { tk.accent } else { tk.text_secondary })
                 .px(8.0).py(3.0).radius(radius::SM)
                 .fill(if active { tk.control_track } else { Color::TRANSPARENT })
+                .hover(tk.muted)
+                .hover_motion(hover_in(), hover_out())
                 .on_press(move |st: &mut State| {
                     if st.list_sort == sort {
                         st.list_sort_desc = !st.list_sort_desc;
@@ -4226,6 +4328,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         let mut card = col().key(format!("card-{i}-{p}")).w_full().gap(3.0)
             .px(10.0).py(8.0).radius(radius::SM)
             .hover(tk.muted)
+            .hover_motion(hover_in(), hover_out())
             .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| {
                 st.select_note(&open_path);
@@ -4252,12 +4355,25 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                 .font(type_::LABEL).color(tk.accent)
                 .on_press(move |st: &mut State| st.ctx_restore_note(restore_path.clone())));
         }
-        card = card.on_secondary_press(move |st: &mut State, _pp: PointerPress, _tx: &mut Tx| {
-            st.ctx = Some(if in_trash_scope {
+        card = card.on_secondary_press(move |st: &mut State, pp: PointerPress, tx: &mut Tx| {
+            let target = if in_trash_scope {
                 Ctx::TrashItem(ctx_path.clone())
             } else {
                 Ctx::Card(ctx_path.clone())
-            });
+            };
+            #[cfg(desktop)]
+            {
+                let menu = ctx_popup_menu(st, &target);
+                let at = (pp.x, pp.y);
+                tx.popup_menu(menu, pp, move |st: &mut State, picked, tx: &mut Tx| {
+                    run_ctx_pick(st, target, picked, tx, at);
+                });
+            }
+            #[cfg(not(desktop))]
+            {
+                let _ = (pp, tx);
+                st.ctx = Some(target);
+            }
         });
         cards = cards.child(card);
     }
@@ -4298,6 +4414,7 @@ fn outline_rail(s: &State, tk: TokenTable, allow_open: bool) -> El {
         let mut r = row().key(format!("outline-{i}")).w_full()
             .pl(4.0 + (*lvl as f32 - 1.0) * 12.0).pr(4.0).py(3.0)
             .radius(radius::SM).hover(tk.muted)
+            .hover_motion(hover_in(), hover_out())
             .fill(if selected { tk.accent.alpha(0.14) } else { Color::TRANSPARENT })
             .on_press(move |st: &mut State| st.outline_sel = Some(i))
             .child(text(txt.clone()).key(format!("outline-txt-{i}"))
@@ -4325,11 +4442,87 @@ fn outline_rail(s: &State, tk: TokenTable, allow_open: bool) -> El {
             .child(rows.scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0)))
 }
 
-/// Right-click menu for tree rows, note cards and trash items, rendered as a
-/// modal card under the top bar. Rune has no anchored/popover placement (no
-/// absolute positioning against the triggering element), so the menu appears
-/// centered under the top bar rather than at the cursor (reported
-/// limitation). A click outside dismisses it.
+/// Right-click menu for tree rows, note cards and trash items. Desktop:
+/// a native pop-up menu anchored at the cursor (`Tx::popup_menu` with a
+/// `PointerPress` anchor — the same items and semantics the old centered
+/// modal card carried, including the two-step delete confirm, which re-opens
+/// the menu armed). wasm: still rendered as a centered modal card (native
+/// pop-up menus are a macOS/Windows shell capability; see
+/// `popup_menu_supported()`).
+#[cfg(desktop)]
+fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
+    let t = s.t();
+    let mut menu = PopupMenu::new();
+    match target {
+        Ctx::Dir(_) => {
+            menu = menu
+                .item(PopupItem::new("ctx-new", t.ctx_new_note_here))
+                .item(PopupItem::new("ctx-newdir", t.ctx_new_subdir))
+                .item(PopupItem::new("ctx-rename", t.ctx_rename))
+                .item(PopupItem::new(
+                    "ctx-delete",
+                    if s.dir_del_arm { t.confirm_q } else { t.ctx_delete },
+                ));
+        }
+        Ctx::GhostDir(_) => {
+            menu = menu
+                .item(PopupItem::new("ctx-new", t.ctx_new_note_here))
+                .item(PopupItem::new("ctx-rename", t.ctx_rename))
+                .item(PopupItem::new("ctx-delete", t.ctx_delete));
+        }
+        Ctx::Card(_) => {
+            menu = menu
+                .item(PopupItem::new("ctx-open", t.ctx_open))
+                .item(PopupItem::new("ctx-rename", t.ctx_rename))
+                .item(PopupItem::new("ctx-delete", t.ctx_delete));
+        }
+        Ctx::TrashItem(_) => {
+            menu = menu.item(PopupItem::new("ctx-restore", t.restore));
+        }
+    }
+    menu
+}
+
+/// Dispatch a picked context-menu item. `at` is the anchor point, kept so the
+/// armed two-step delete confirm can re-open the menu in place.
+#[cfg(desktop)]
+fn run_ctx_pick(st: &mut State, target: Ctx, picked: Option<&str>, tx: &mut Tx, at: (f32, f32)) {
+    let Some(id) = picked else { return };
+    match (&target, id) {
+        (Ctx::Dir(d), "ctx-new") => st.create_note_in(Some(d.clone())),
+        (Ctx::Dir(d), "ctx-newdir") => st.begin_new_dir(d.clone()),
+        (Ctx::Dir(d), "ctx-rename") => st.begin_rename_dir(d.clone()),
+        (Ctx::Dir(d), "ctx-delete") => {
+            if st.dir_del_arm {
+                st.dir_del_arm = false;
+                st.delete_dir(d);
+                if st.pending_dirs.iter().any(|p| *p == *d) {
+                    st.delete_pending_dir(d);
+                }
+            } else {
+                // First pick: re-open the menu armed (same anchor).
+                st.dir_del_arm = true;
+                let d = d.clone();
+                let menu = ctx_popup_menu(st, &Ctx::Dir(d.clone()));
+                tx.popup_menu(menu, at, move |st: &mut State, picked, tx: &mut Tx| {
+                    run_ctx_pick(st, Ctx::Dir(d), picked, tx, at);
+                });
+            }
+        }
+        (Ctx::GhostDir(d), "ctx-new") => st.create_note_in(Some(d.clone())),
+        (Ctx::GhostDir(d), "ctx-rename") => st.begin_rename_dir(d.clone()),
+        (Ctx::GhostDir(d), "ctx-delete") => st.delete_pending_dir(d),
+        (Ctx::Card(p), "ctx-open") => {
+            st.select_note(p);
+            st.outline_sel = None;
+        }
+        (Ctx::Card(p), "ctx-rename") => st.begin_rename(p.clone()),
+        (Ctx::Card(p), "ctx-delete") => st.ctx_delete_note(p.clone()),
+        (Ctx::TrashItem(p), "ctx-restore") => st.ctx_restore_note(p.clone()),
+        _ => {}
+    }
+}
+
 fn ctx_item(
     label: String,
     key: &'static str,
@@ -4339,6 +4532,7 @@ fn ctx_item(
     text(label).key(key).w_full().px(8.0).py(5.0)
         .radius(radius::SM).font(type_::BODY).color(tk.text)
         .hover(tk.control_track)
+        .hover_motion(hover_in(), hover_out())
         .on_press(move |st: &mut State| {
             st.ctx = None;
             act(st);
@@ -4350,6 +4544,8 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
     let target = s.ctx.clone()?;
     let mut menu = col().key("ctx-menu").w(190.0).padding(6.0).gap(2.0)
         .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+        .transition(Transition::scale(0.98))
+        .transition_motion(enter_in(), exit_out())
         .modal(false, |st: &mut State| st.ctx = None);
     match &target {
         Ctx::Dir(d) => {
@@ -4451,20 +4647,21 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
 /// confirms and Esc cancels — both routed through `handle_shortcut`'s
 /// capture-phase branch; a click outside just cancels.
 /// "New note ▾" dropdown from the sidebar's big primary button: new note
-/// (in the current list scope) or a new root directory. Rune has no
-/// anchored/popover placement (no absolute positioning against the
-/// triggering element), so the menu appears centered under the top bar —
-/// the same approximation as the right-click menu. A click outside
-/// dismisses it.
+/// (in the current list scope) or a new root directory. This centered modal
+/// card is the wasm fallback only; on desktop the button opens the native
+/// pop-up menu anchored to the button itself (see `sidebar`).
 fn new_menu_overlay(s: &State, tk: TokenTable) -> Option<El> {
     s.new_menu_open.then_some(())?;
     let t = s.t();
     let menu = col().key("new-menu").w(190.0).padding(6.0).gap(2.0)
         .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+        .transition(Transition::scale(0.98))
+        .transition_motion(enter_in(), exit_out())
         .modal(false, |st: &mut State| st.new_menu_open = false)
         .child(text(t.new_note).key("new-menu-note").w_full().px(8.0).py(5.0)
             .radius(radius::SM).font(type_::BODY).color(tk.text)
             .hover(tk.control_track)
+            .hover_motion(hover_in(), hover_out())
             .on_press(|st: &mut State| {
                 st.new_menu_open = false;
                 st.create_note_in(st.current_dir());
@@ -4473,6 +4670,7 @@ fn new_menu_overlay(s: &State, tk: TokenTable) -> Option<El> {
             .px(8.0).py(5.0)
             .radius(radius::SM).font(type_::BODY).color(tk.text)
             .hover(tk.control_track)
+            .hover_motion(hover_in(), hover_out())
             .on_press(|st: &mut State| {
                 st.new_menu_open = false;
                 st.begin_new_dir(String::new());
@@ -4493,6 +4691,8 @@ fn rename_overlay(s: &State, tk: TokenTable) -> Option<El> {
             .child(
                 el().key("rename-card").w_full().max_w(420.0).padding(16.0).gap(8.0)
                     .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+                    .transition(Transition::scale(0.98))
+                    .transition_motion(enter_in(), exit_out())
                     .modal(false, |st: &mut State| st.rename = None)
                     .child(text(t.rename_title).key("rename-title")
                         .font(type_::SECTION).color(tk.text_secondary))
@@ -4528,6 +4728,8 @@ fn mkdir_overlay(s: &State, tk: TokenTable) -> Option<El> {
         row().key("mkdir-overlay").w_full().justify_center()
             .child(
                 el().key("mkdir-card").w_full().max_w(420.0).padding(16.0).gap(8.0)
+                    .transition(Transition::scale(0.98))
+                    .transition_motion(enter_in(), exit_out())
                     .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
                     .modal(false, |st: &mut State| st.mkdir = None)
                     .child(text(t.new_dir_title).key("mkdir-title")
@@ -4748,6 +4950,7 @@ fn plugins_overlay(s: &State, tk: TokenTable) -> Option<El> {
                 text(label).key(format!("plugin-cmd-{}", cmd.id)).font(type_::BODY)
                     .color(tk.text).px(8.0).py(4.0).radius(radius::SM)
                     .hover(tk.control_track)
+                    .hover_motion(hover_in(), hover_out())
                     .on_press(move |st: &mut State| {
                         st.run_plugin_command(plugin.clone(), title.clone(), id.clone())
                     }),
@@ -4786,6 +4989,7 @@ fn search_overlay(s: &State, tk: TokenTable) -> El {
         list = list.child(
             text(p.clone()).key(format!("search-item-{p}")).w_full().px(8.0).py(4.0)
                 .radius(radius::SM).hover(tk.control_track)
+                .hover_motion(hover_in(), hover_out())
                 .truncate()
                 .fill(if i == sel { tk.control_track } else { Color::TRANSPARENT })
                 .on_press(move |st: &mut State| {
@@ -4798,6 +5002,8 @@ fn search_overlay(s: &State, tk: TokenTable) -> El {
         .w(520.0).max_w_full().h(420.0).padding(12.0).gap(8.0)
         .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.35))
+        .transition(Transition::scale(0.98))
+        .transition_motion(enter_in(), exit_out())
         .modal(true, |st: &mut State| st.search_open = false)
         .child(text(t.search_title).key("search-title")
             .font(type_::SECTION).color(tk.text_secondary))
