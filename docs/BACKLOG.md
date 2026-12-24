@@ -7,7 +7,7 @@ Known TODOs and upstream gaps, organized by category. Each entry includes its so
 | Item | Source | Impact |
 |------|--------|--------|
 | No favicon/head-meta injection API in rune at pinned rev `02cee232` → browser tab shows 404 favicon | Web smoke test | Cosmetic; a broken favicon request appears in the console on every page load. Blocks a fully polished web release until rune adds a head-injection API. |
-| No runtime label switch for shortcuts (`Chord::label_on` possible upgrade) | Shortcuts iteration | Limits dynamic rebinding/labeling of shortcuts (e.g. locale-aware or profile-dependent labels). Low severity today; blocks future i18n of shortcut hints. |
+| No app-controlled runtime label override for shortcuts. (`Chord::label_on` exists in rune — `rune-el/src/input/chord.rs:379` — but it only switches per `KeyPlatform`, not per app/locale choice) | Shortcuts iteration; reconciled 2026-12-24 | Limits locale-aware shortcut labels beyond what platform detection gives. Low severity today; blocks free i18n of shortcut hints. |
 
 ## UX polish
 
@@ -15,10 +15,6 @@ Known TODOs and upstream gaps, organized by category. Each entry includes its so
 |------|--------|--------|
 | Toolbar button hit-rate anomaly in web test (first click at same coordinate missed); needs manual desktop verification | WASM browser test | Possible pointer-event ordering issue; if reproducible on desktop it degrades basic UI reliability. Needs verification before triage. |
 | Editor text field has no accessible name (rune debug a11y warning) — add `El::label`/`labelled_by` | Smoke run | Accessibility gap: screen readers can't announce the editor. Should be fixed before any a11y milestone. |
-| Ctrl+K unbound (no search box yet); path search panel is a future milestone | Shortcuts iteration | Feature gap, not a bug. Search is a core workflow for a notes app; higher priority than most polish items. |
-| Language selector is a placeholder (no i18n runtime) | Settings page | UI affordance exists but does nothing; confusing if shipped. Either hide it or wire i18n. |
-| Tab width option placeholder | Settings page | Same pattern as above; minor. |
-| Sync interval option placeholder | Settings page | Same pattern as above; becomes relevant once sync interval is configurable in the engine. |
 | Serif heading stack falls back to SimSun on stock Windows; SimSun ships a Regular weight only, so semibold/bold headings render synthetically bold. Machines with Source Han Serif SC / Noto Serif CJK SC installed get true weights | paper-workspace revamp | Typography gap on default Windows installs: synthetic bolding looks uneven next to real-weight text. Possible future fix: bundle a subsetted serif, or fetch proper weights on demand. |
 
 ## Deferred storage APIs
@@ -33,7 +29,7 @@ Known TODOs and upstream gaps, organized by category. Each entry includes its so
 Out of scope until the M2 milestone per `docs/design.md` (the M1/M2 boundary there is authoritative):
 
 - Mobile (iOS/Android)
-- WYSIWYG editor
+- WYSIWYG editor — **delivered ahead of schedule** as the route-C pseudo-WYSIWYG markdown decorations (phases 1+2, see CHANGELOG); the setting lives in settings (`Settings.wysiwyg`, wired at `lib.rs:6194`). Remaining M2 ambition: full structural (block-level) editing beyond the decoration approach
 - WASM plugin runtime (plugin-api crate scaffolded)
 - Hosted AI proxy
 - Change-cursor sync protocol
@@ -146,7 +142,7 @@ Every "rune lacks X" claim made in past iterations was re-checked against the pi
 | 12 | Bottom docked/status bar API | **✅ holds (no dedicated API)** | No dock/status-bar widget in `rune-shell`, `rune-window`, `rune-el`, or `rune-kit-core` (searched `dock|panel|status.?bar` — only overlay/tray/popover hits). The app-drawn bottom bar remains the right approach. Blocked-with-evidence (nothing to fix; keep as is). |
 | 13 | Tooltip / shortcut hints: `El::help`, keycaps, menu shortcut display | **✅ all exist (and are already used)** | `el/help.rs:86` (`Help::icon`), `help_keys` accepting `shortcut.keycaps()` (`help.rs:61`); `Shortcut::keycaps()` / `menu_keycaps()` / `menu_display()` (`shortcuts/keys.rs:269–298`, incl. macOS `⇧⌘S` compaction). Past claims that these were missing are **❌ wrong**; the app already benefits. |
 | 14 | BACKLOG "Known Gaps": "No favicon/head-meta injection API in rune at pinned rev" | **✅ holds at this rev** | No head-injection/favicon API found in `rune-window/src/web` (searched `favicon|<head|head_meta` — zero hits in window web sources). Claim stands; stays blocked-with-evidence until rune adds it. |
-| 15 | BACKLOG "Known Gaps": "No runtime label switch for shortcuts (`Chord::label_on` possible upgrade)" | **✅ holds as written** | `shortcuts/keys.rs` has `keycaps`/`menu_keycaps`/`menu_display` but no runtime re-labeling hook. Claim stands (minor). |
+| 15 | BACKLOG "Known Gaps": "No runtime label switch for shortcuts (`Chord::label_on` possible upgrade)" | **✅ holds as written** | `shortcuts/keys.rs` has `keycaps`/`menu_keycaps`/`menu_display` but no runtime re-labeling hook. Claim stands (minor). *Note (2026-12-24 reconciliation): `Chord::label_on` itself does exist (`rune-el/src/input/chord.rs:379`); the "Known Gaps" row was reworded accordingly — the gap is app-controlled override, not the API.* |
 
 ### High-risk findings from the audit
 
@@ -191,3 +187,15 @@ Inventory of shortcuts/approximations in `crates/app/src/lib.rs`, `wysiwyg.rs`, 
 ### BACKLOG structure note
 
 Sections above are retained as-is; the two new audit sections were appended rather than restructuring existing tables, so prior issue links and phrasing remain stable. The "Known Gaps" upstream table was audited in place (rows 14–15 above) rather than rewritten.
+
+### Reconciled entries (2026-12-24)
+
+Stale backlog rows were re-checked against the code and retired or reworded in place (not silently deleted — each records its verdict here):
+
+- **Ctrl+K unbound (no search box yet)** — removed from "UX polish". Delivered: `ShortcutDef { label: "Ctrl+K", bound: true }` (`lib.rs:216`), the chord toggles the path-search panel (`lib.rs:290`), and the full search modal is implemented (`lib.rs:6645`); CHANGELOG [Unreleased] records "Live sidebar and list-pane search … Ctrl+K keeps its overlay semantics".
+- **Language selector is a placeholder (no i18n runtime)** — removed. The selector writes `Settings.lang` (`lib.rs:4518–4525`) and every user-visible string resolves through `i18n::tr(lang)` at render time (`lib.rs:1955–1956`, `i18n.rs:808`): a real EN/ZH runtime dictionary, not a stub.
+- **Tab width option placeholder** — removed. `Settings.tab_width` feeds `El::mono_tab_columns` on the editor's mono runs (`lib.rs:6252–6259`) and the markdown block renderer (`render_block`, `lib.rs:3695+`).
+- **Sync interval option placeholder** — removed. `Settings.sync_interval` maps through `interval_secs` (`lib.rs:1261`) into the sync ticker's `AtomicU64` (`lib.rs:1867`, updated live at `lib.rs:3193`).
+- **WYSIWYG editor (M2 deferred)** — kept in the deferred list but annotated as delivered ahead of schedule (route C phases 1+2 in CHANGELOG; `Settings.wysiwyg` wired at `lib.rs:6194`). `docs/design.md` still places WYSIWYG in M2, so the item was not deleted.
+- **Shortcut runtime-label gap (Known Gaps row)** — reworded: `Chord::label_on` exists in rune (`rune-el/src/input/chord.rs:379`) and switches per `KeyPlatform`; the actual gap is app-controlled label override (locale choice), not a missing API.
+- **Verified still valid, kept as-is**: favicon/head-meta upstream gap, toolbar hit-rate anomaly (still desktop-unverified), editor a11y label (the editor `text_input` at `lib.rs:6258` still carries no accessible name), trash single-item hard delete (`Ctx::TrashItem` menu offers only restore, `lib.rs:5786–5788`; only whole-trash purge exists, `lib.rs:2638`), serif SimSun synthetic-bold gap, and the rest of the Operational/Bug sections.
