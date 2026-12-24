@@ -136,6 +136,27 @@ rt.frame(0.0);
 Run: `cargo test -p noter-app` style invocations with `CARGO_TARGET_DIR=target-app`
 (match AGENTS.md conventions). No window is created; safe in CI.
 
+### Automated UI inspection (measured 2026-12-24)
+
+**Do not build agent-driven click automation on desktop.** PostMessage-injected clicks
+(`WM_LBUTTON*`) are not accepted by rune (injected `WM_MOUSEMOVE` hover paint works, button
+clicks do not fire); real mouse clicks that hit the window produce no observable UI state
+change either; and the NOACTIVATE two-window design defeats `SetForegroundWindow`/foreground
+detection (see Trap 4). `PrintWindow(PW_RENDERFULLCONTENT)` window capture still works and
+remains usable for static visual checks.
+
+**Embedded-browser wasm inspection is unreliable.** `web-build.sh` dev/release output loads
+fine from a static server (ports 8787/8788/8789 tried, with COOP/COEP headers; all resources
+200, no JS errors), but inside the OpenCode embedded browser the app sits at the index.html
+"Loading" stage for >10 minutes (once observed: wasm downloaded, fonts loaded 7 minutes later
+— the pipeline is alive, just extremely slow; suspected background throttling of the embedded
+browser). TODO: open the `target/web-inspect` static dir in a real Chrome; if wasm also
+hangs there, it is a genuine wasm runtime bug in this environment.
+
+**Reliable UI verification today =** ① headless runtime tests (animation convergence / state
+assertions, section C above); ② `PrintWindow` screenshots checked statically; ③ human HITL
+(user operates, agent audits screenshots).
+
 ## D. Ground rules
 
 - **Never claim "rune lacks X" from memory.** `rg` `.verify/rune` first (start with
