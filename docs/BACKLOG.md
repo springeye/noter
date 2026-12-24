@@ -9,12 +9,19 @@ Known TODOs and upstream gaps, organized by category. Each entry includes its so
 | No favicon/head-meta injection API in rune at pinned rev `02cee232` → browser tab shows 404 favicon | Web smoke test | Cosmetic; a broken favicon request appears in the console on every page load. Blocks a fully polished web release until rune adds a head-injection API. |
 | No app-controlled runtime label override for shortcuts. (`Chord::label_on` exists in rune — `rune-el/src/input/chord.rs:379` — but it only switches per `KeyPlatform`, not per app/locale choice) | Shortcuts iteration; reconciled 2026-12-24 | Limits locale-aware shortcut labels beyond what platform detection gives. Low severity today; blocks free i18n of shortcut hints. |
 
+## Deferred app features (settings wiring audit 2026-12-24)
+
+| Item | Source | Impact |
+|------|--------|--------|
+| Shortcut rebinding in the Settings → Shortcuts tab | Settings wiring audit 2026-12-24: tab is display-only with a note ("Shortcuts are fixed in this version. Rebinding is planned."); the old interactive-looking hover rows were replaced with static info rows | Users cannot remap keys; the tab now states this explicitly instead of implying clickable rows. |
+| AI provider selection (OpenAI-compatible / Anthropic / Ollama) | Settings wiring audit 2026-12-24: `Settings.ai_provider` has no runtime consumer (AI calls use only `ai_base_url` / `ai_model` / key), so the select row was removed from the AI tab; the field stays in `Settings` for `.noter-settings.json` compatibility | Choosing a provider had no effect; the misleading control is gone until multi-provider routing is implemented. |
+
 ## UX polish
 
 | Item | Source | Impact |
 |------|--------|--------|
 | Toolbar button hit-rate anomaly in web test (first click at same coordinate missed); needs manual desktop verification | WASM browser test | Possible pointer-event ordering issue; if reproducible on desktop it degrades basic UI reliability. Needs verification before triage. |
-| Serif heading stack falls back to SimSun on stock Windows; SimSun ships a Regular weight only, so semibold/bold headings render synthetically bold. Machines with Source Han Serif SC / Noto Serif CJK SC installed get true weights | paper-workspace revamp | Typography gap on default Windows installs: synthetic bolding looks uneven next to real-weight text. Possible future fix: bundle a subsetted serif, or fetch proper weights on demand. |
+| Serif heading stack falls back to SimSun on stock Windows; SimSun ships a Regular weight only, so semibold/bold headings render synthetically bold. Machines with Source Han Serif SC / Noto Serif CJK SC installed get true weights. **Scoped down (this batch): serif is now used only for the editor's large title (22px/700, `heading()` at `lib.rs` editor title) — list cards, empty-state and settings titles reverted to sans, per the ≥16px-only policy; the SimSun synthetic-bold artifact is negligible at that size, so the residual impact is small** | paper-workspace revamp | Typography gap on default Windows installs, now limited to the editor title. Possible future fix: bundle a subsetted serif, or fetch proper weights on demand. |
 
 ## Deferred storage APIs
 

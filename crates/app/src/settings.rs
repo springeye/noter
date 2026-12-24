@@ -4,7 +4,7 @@
 //! list, keeping only the sections noter actually has data for (no
 //! connectors / templates / speech placeholders).
 
-use rune::{IconSource, TextStyle, el, row, text};
+use rune::{Color, IconSource, TextStyle, el, row, text};
 use rune_kit::glyphs;
 
 use crate::icons;
@@ -121,6 +121,21 @@ pub(crate) fn preference_row(
     control: rune::El,
     tk: &TokenTable,
 ) -> rune::El {
+    preference_row_with_icon_color(key, icon, tk.text_secondary, title, description, control, tk)
+}
+
+/// [`preference_row`] with an explicit icon tint (the accent row tints its
+/// palette icon with the currently applied accent so the choice is visible
+/// on the row itself).
+pub(crate) fn preference_row_with_icon_color(
+    key: &str,
+    icon: IconSource,
+    icon_color: Color,
+    title: String,
+    description: Option<String>,
+    control: rune::El,
+    tk: &TokenTable,
+) -> rune::El {
     row()
         .key(format!("{key}-row"))
         .w_full()
@@ -138,7 +153,7 @@ pub(crate) fn preference_row(
                 .center_y()
                 .grow(1.0)
                 .shrink()
-                .child(el::icon(icon, ROW_ICON_PX).color(tk.text_secondary))
+                .child(el::icon(icon, ROW_ICON_PX).color(icon_color))
                 .child(row_text(key, title, description, tk)),
         )
         .child(control)

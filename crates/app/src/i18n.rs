@@ -113,7 +113,6 @@ pub struct Tr {
     #[cfg_attr(desktop, allow(dead_code))]
     pub wasm_no_sync_account: &'static str,
     // -- settings: AI ---------------------------------------------------------------
-    pub provider: &'static str,
     pub base_url: &'static str,
     pub model: &'static str,
     pub api_key: &'static str,
@@ -133,6 +132,8 @@ pub struct Tr {
     pub perm_none: &'static str,
     // -- settings: shortcuts -------------------------------------------------------------
     pub shortcuts_sec: &'static str,
+    pub shortcuts_rebind_label: &'static str,
+    pub shortcuts_rebind_value: &'static str,
     pub shortcuts_note_label: &'static str,
     pub shortcuts_note_value: &'static str,
     pub bound: &'static str,
@@ -246,6 +247,10 @@ pub struct Tr {
     pub density_preview: &'static str,
     /// Card context menu: copy the note's file path (EdgeEver "Copy ID").
     pub ctx_copy_path: &'static str,
+    /// Card context menu: open the move-to-notebook picker.
+    pub ctx_move: &'static str,
+    /// Move picker: move the note to the library root ("All notes").
+    pub ctx_move_root: &'static str,
     // -- sidebar / list header redesign ----------------------------------------
     /// Tree column group title above the directory rows.
     pub section_notebooks: &'static str,
@@ -451,7 +456,6 @@ pub const EN: Tr = Tr {
     local_library_mode: "Local library mode (sync not wired)",
     current_account: "Current account",
     wasm_no_sync_account: "Not signed in (wasm demo has no sync)",
-    provider: "Provider",
     base_url: "Base URL",
     model: "Model",
     api_key: "API Key",
@@ -467,7 +471,9 @@ pub const EN: Tr = Tr {
     plugins_wasm_note: "Plugins run on desktop through the built-in wasm host; the web build does not include the plugin runtime.",
     perm_none: "none",
     shortcuts_sec: "Shortcuts",
-    shortcuts_note_label: "Note",
+    shortcuts_rebind_label: "Note",
+    shortcuts_rebind_value: "Shortcuts are fixed in this version. Rebinding is planned.",
+    shortcuts_note_label: "Scope",
     shortcuts_note_value: "Window-level shortcuts; work while the editor is focused (Ctrl = the primary modifier, ⌘ on macOS)",
     bound: "Bound",
     unbound: "Planned",
@@ -554,6 +560,8 @@ pub const EN: Tr = Tr {
     density_compact: "Compact",
     density_preview: "Preview",
     ctx_copy_path: "Copy path",
+    ctx_move: "Move to notebook…",
+    ctx_move_root: "Move to root",
     section_notebooks: "Notebooks",
     new_note_root_dir: "New notebook",
     notes_count_suffix: "notes",
@@ -673,7 +681,6 @@ pub const ZH: Tr = Tr {
     local_library_mode: "本地笔记库模式（同步未接入）",
     current_account: "当前账号",
     wasm_no_sync_account: "未登录（wasm 演示无同步）",
-    provider: "提供商",
     base_url: "Base URL",
     model: "模型",
     api_key: "API 密钥",
@@ -689,7 +696,9 @@ pub const ZH: Tr = Tr {
     plugins_wasm_note: "插件在桌面端经内置 wasm 宿主运行；Web 版不包含插件运行时。",
     perm_none: "无",
     shortcuts_sec: "快捷键",
-    shortcuts_note_label: "说明",
+    shortcuts_rebind_label: "说明",
+    shortcuts_rebind_value: "快捷键当前为固定配置，自定义绑定在规划中。",
+    shortcuts_note_label: "作用范围",
     shortcuts_note_value: "窗口级快捷键；编辑器获得焦点时同样生效（Ctrl = 主修饰键，macOS 为 ⌘）",
     bound: "已绑定",
     unbound: "计划中",
@@ -776,6 +785,8 @@ pub const ZH: Tr = Tr {
     density_compact: "紧凑",
     density_preview: "预览",
     ctx_copy_path: "复制路径",
+    ctx_move: "移动到笔记本…",
+    ctx_move_root: "移动到根目录",
     section_notebooks: "笔记本",
     new_note_root_dir: "新建笔记本",
     notes_count_suffix: "条笔记",

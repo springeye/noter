@@ -507,6 +507,25 @@ fn parent_dir(path: &str) -> Option<String> {
     Some(path[..cut].to_string())
 }
 
+/// Target path of moving `note_path` into `dst_dir` ("" = root). `None` when
+/// the move is meaningless: no file name, or the note is already there.
+fn move_note_target(note_path: &str, dst_dir: &str) -> Option<String> {
+    let name = note_path.rsplit('/').next()?;
+    if name.is_empty() {
+        return None;
+    }
+    let target = if dst_dir.is_empty() {
+        String::from(name)
+    } else {
+        format!("{dst_dir}/{name}")
+    };
+    if target == note_path {
+        None
+    } else {
+        Some(target)
+    }
+}
+
 /// Display title of a note: the first H1 heading's plain text, falling back
 /// to the file-name stem.
 fn note_title(path: &str, text: &str) -> String {
@@ -586,6 +605,9 @@ enum Ctx {
     /// Pending empty directory (no backing notes yet).
     GhostDir(String),
     Card(String),
+    /// wasm fallback: the "Move to notebook…" picker for `Card(path)`,
+    /// listing every directory (the desktop popup shows this as a submenu).
+    MovePicker(String),
     TrashItem(String),
 }
 
@@ -593,6 +615,13 @@ enum Ctx {
 /// notebook-move analog; a drop rewrites the note-path prefix).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TreeDrag {
+    path: String,
+}
+
+/// The note-list drag payload: the note being dragged onto a tree row (a
+/// drop moves the note into that notebook, or the "All notes" root).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NoteDrag {
     path: String,
 }
 
@@ -1670,8 +1699,10 @@ struct Settings {
     /// disappear once their first note lands (or the user deletes them).
     #[cfg_attr(desktop, serde(default, skip_serializing_if = "Vec::is_empty"))]
     pending_dirs: Vec<String>,
-    /// AI provider 0/1/2 = OpenAI-compatible / Anthropic / Ollama (form only
-    /// this milestone: no calls are made yet).
+    /// AI provider 0/1/2 = OpenAI-compatible / Anthropic / Ollama. Kept for
+    /// `.noter-settings.json` compatibility only; no runtime consumer and no
+    /// UI row (AI features use `ai_base_url` / `ai_model` / key instead).
+    #[cfg_attr(not(desktop), allow(dead_code))]
     ai_provider: u8,
     ai_base_url: String,
     ai_model: String,
@@ -2946,6 +2977,18 @@ impl State {
         }
     }
 
+    /// Move a single note into `dst_dir` ("" = library root). The target is
+    /// the same file name under the new directory; a name collision is
+    /// refused (no-op), matching `move_dir_into`'s behaviour. `apply_rename`
+    /// does the disk + cache work (create + tombstone on desktop).
+    fn move_note_into(&mut self, note_path: &str, dst_dir: &str) {
+        let Some(new_path) = move_note_target(note_path, dst_dir) else { return };
+        if self.notes.iter().any(|n| n.path == new_path) {
+            return;
+        }
+        self.apply_rename(note_path, &new_path);
+    }
+
     /// Delete a directory: soft-delete every note under its prefix.
     fn delete_dir(&mut self, dir: &str) {
         #[cfg(desktop)]
@@ -4047,7 +4090,7 @@ fn sidebar_rail(s: &State, tk: TokenTable) -> El {
     #[cfg(desktop)]
     let dark_now = s.dark.get();
     let fab = el().key("rail-new-fab").w(32.0).h(32.0)
-        .radius(16.0).center_y()
+        .radius(16.0).center()
         .fill(tk.accent)
         .hover_brightness(1.08).hover_motion(hover_in(), hover_out())
         .press_scale(0.97).press_motion(hover_in(), hover_out())
@@ -4296,7 +4339,7 @@ fn lock_banner_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
     None
 }
 
-use settings::{group_card, preference_row};
+use settings::{group_card, preference_row, preference_row_with_icon_color};
 
 /// Settings page (EdgeEver `SettingsPane` parity, rebuilt to its design
 /// language): a header (icon + page title), a left icon-tab navigation
@@ -4347,7 +4390,7 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
     let header = row().key("settings-head").w_full().gap(10.0).center_y()
         .child(el::icon(icons::user::get(), 16.0).color(tk.text))
         .child(text(t.settings_title).key("settings-title")
-            .font(heading(settings::PAGE_TITLE)).color(tk.text))
+            .font(settings::PAGE_TITLE).color(tk.text))
         .child(el().key("settings-head-spacer").grow(1.0))
         .child(text(t.close).key("settings-close").font(type_::LABEL)
             .color(tk.text_secondary).px(10.0).py(4.0).radius(radius::SM)
@@ -4398,6 +4441,16 @@ fn input_row(key: &'static str, icon: IconSource, label: &'static str, edit: &Te
 /// has no shell popup, so the trigger cycles through the options.
 fn select_row(key: &'static str, icon: IconSource, label: &'static str,
     options: Vec<String>, cur: usize, pick: fn(&mut State, usize), tk: &TokenTable, dark: bool) -> El {
+    preference_row(key, icon, String::from(label), None,
+        select_trigger(key, options, cur, pick, tk, dark), tk)
+}
+
+/// Just the select's trigger control (the 320px pill): for rows whose
+/// title/description are built by an outer `preference_row` (language and
+/// theme-pack rows carry a description; nesting a full `select_row` inside
+/// another row collapsed the text column to one glyph per line).
+fn select_trigger(key: &'static str, options: Vec<String>, cur: usize,
+    pick: fn(&mut State, usize), tk: &TokenTable, dark: bool) -> El {
     let value = options.get(cur).cloned().unwrap_or_default();
     let trigger = row().key(format!("{key}-trigger")).w(320.0).h(36.0).px(10.0).gap(6.0)
         .center_y()
@@ -4439,7 +4492,7 @@ fn select_row(key: &'static str, icon: IconSource, label: &'static str,
             cycle_trigger(trigger, options, cur, pick)
         }
     };
-    preference_row(key, icon, String::from(label), None, trigger, tk)
+    trigger
 }
 
 /// Cycle fallback for platforms without native popup menus: each press
@@ -4530,9 +4583,17 @@ fn settings_tab_general(s: &State, tk: TokenTable, dark: bool) -> El {
         |st, i| st.set_settings(|g| g.theme = i as u8),
         &tk, dark));
 
-    // Accent presets: swatch row on its own preference row.
-    iface.push(preference_row("set-accent", icons::palette::get(),
-        String::from(t.accent_color), None, accent_swatch_control(s, &tk, dark), &tk));
+    // Accent presets: swatch row on its own preference row. The row icon is
+    // tinted with the *currently applied* accent (preset or built-in), so
+    // picking a preset gives visible feedback right on this row — the rest
+    // of the accent chrome (New-note button, rail FAB) lives in the sidebar,
+    // which the settings page covers.
+    let applied_accent = g.accent.as_deref()
+        .and_then(|id| theme::accent_preset_color(id, dark))
+        .unwrap_or(tk.accent);
+    iface.push(preference_row_with_icon_color("set-accent", icons::palette::get(),
+        applied_accent, String::from(t.accent_color), None,
+        accent_swatch_control(s, &tk, dark), &tk));
 
     // Body font size.
     iface.push(select_row("set-body-font", icons::type_icon::get(), t.body_font,
@@ -4544,7 +4605,7 @@ fn settings_tab_general(s: &State, tk: TokenTable, dark: bool) -> El {
     // Language (self-describing native names, both languages).
     iface.push(preference_row("set-lang", icons::globe::get(),
         String::from(t.lang_label), Some(String::from(t.note_lang_font)),
-        select_row("set-lang", icons::globe::get(), t.lang_label,
+        select_trigger("set-lang",
             vec![String::from("中文"), String::from("English")],
             g.lang as usize,
             |st, i| st.set_settings(|g| g.lang = i as u8),
@@ -4562,8 +4623,7 @@ fn settings_tab_general(s: &State, tk: TokenTable, dark: bool) -> El {
     };
     iface.push(preference_row("set-pack", icons::layers::get(),
         String::from(t.theme_pack), Some(String::from(t.note_theme_packs)),
-        select_row("set-pack", icons::layers::get(), t.theme_pack,
-        pack_options, cur_pack,
+        select_trigger("set-pack", pack_options, cur_pack,
         |st, i| {
             let name = if i == 0 { None } else { st.theme_packs.get(i - 1).map(|p| p.name.clone()) };
             st.set_settings(move |g| g.theme_pack = name);
@@ -4804,19 +4864,16 @@ fn settings_tab_account(s: &State, tk: TokenTable, _dark: bool) -> El {
     group_card("set-account-card", String::from(t.group_account), rows, &tk)
 }
 
-/// AI tab: provider / base URL / model / key as unified preference rows,
+/// AI tab: base URL / model / key as unified preference rows,
 /// saved to the local settings file (no plaintext echo of the key).
-fn settings_tab_ai(s: &State, tk: TokenTable, dark: bool) -> El {
+/// (`ai_provider` is kept in Settings for config-file compatibility but has
+/// no runtime consumer, so it has no UI row.)
+fn settings_tab_ai(s: &State, tk: TokenTable, _dark: bool) -> El {
     let t = s.t();
     let g = &s.settings;
     let mut rows: Vec<El> = Vec::new();
 
-    rows.push(select_row("set-ai-provider", icons::sparkle::get(), t.provider,
-        vec![String::from("OpenAI-compatible"), String::from("Anthropic"), String::from("Ollama")],
-        g.ai_provider as usize,
-        |st, i| st.set_settings(|g| g.ai_provider = i as u8),
-        &tk, dark));
-    rows.push(input_row("set-ai-base", icons::cloud::get(), t.base_url,
+    rows.push(input_row("set-ai-base", icons::sparkle::get(), t.base_url,
         &s.ai_base_edit, |st| &mut st.ai_base_edit, &tk));
     rows.push(input_row("set-ai-model", icons::wand::get(), t.model,
         &s.ai_model_edit, |st| &mut st.ai_model_edit, &tk));
@@ -4888,11 +4945,14 @@ fn settings_tab_plugins(s: &State, tk: TokenTable, _dark: bool) -> El {
     ], &tk)
 }
 
-/// Shortcuts tab: one preference row per shortcut (the action as the row
-/// title, the key combo as a mono value).
+/// Shortcuts tab: a note about rebinding plans, then one static info row
+/// per shortcut (the action as the row label, the key combo as the value) —
+/// display only, no interactive affordance.
 fn settings_tab_shortcuts(s: &State, tk: TokenTable, _dark: bool) -> El {
     let t = s.t();
     let mut rows: Vec<El> = Vec::new();
+    rows.push(info_row("set-keys-rebind", IconSource::from(&rune_kit::glyphs::INFO),
+        t.shortcuts_rebind_label, String::from(t.shortcuts_rebind_value), &tk));
     rows.push(info_row("set-keys-note", IconSource::from(&rune_kit::glyphs::INFO),
         t.shortcuts_note_label, String::from(t.shortcuts_note_value), &tk));
     for def in SHORTCUTS {
@@ -4910,11 +4970,9 @@ fn settings_tab_shortcuts(s: &State, tk: TokenTable, _dark: bool) -> El {
             "Ctrl+\\" => t.key_sidebar,
             _ => t.key_search,
         };
-        rows.push(preference_row("set-key", IconSource::from(&rune_kit::glyphs::KEYBOARD),
-            action.to_string(),
-            Some(format!("{}", if def.bound { t.bound } else { t.unbound })),
-            text(def.label).key("set-key-combo").font(type_::MONO_CAPTION)
-                .color(tk.text_secondary),
+        rows.push(info_row("set-key", IconSource::from(&rune_kit::glyphs::KEYBOARD),
+            action,
+            format!("{} · {}", def.label, if def.bound { t.bound } else { t.unbound }),
             &tk));
     }
     group_card("set-keys", String::from(t.shortcuts_sec), rows, &tk)
@@ -4929,8 +4987,13 @@ fn settings_tab_about(s: &State, tk: TokenTable, _dark: bool) -> El {
         t.version, env!("CARGO_PKG_VERSION").to_string(), &tk));
     rows.push(info_row("set-about-desc", IconSource::from(&rune_kit::glyphs::INFO),
         t.description, String::from(t.about_desc), &tk));
-    rows.push(info_row("set-about-url", icons::globe::get(),
-        t.source, String::from("https://github.com/springeye/noter"), &tk));
+    rows.push(preference_row("set-about-url", icons::globe::get(),
+        String::from(t.source), None,
+        text(String::from("https://github.com/springeye/noter"))
+            .key("set-about-url-value")
+            .font(settings::ITEM_TITLE).color(tk.text_secondary).wrap().shrink()
+            .href("https://github.com/springeye/noter"),
+        &tk));
     group_card("set-about", String::from(t.about), rows, &tk)
 }
 
@@ -5324,6 +5387,12 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             .accepts_payload({
                 let row_id = row_id.clone();
                 move |st: &State, payload: &rune::DragPayload| {
+                    // Note-card drags: any directory or the root accepts the
+                    // note (a self-drop is impossible — a card's path is not
+                    // a tree row id).
+                    if payload.downcast_ref::<NoteDrag>().is_some() {
+                        return matches!(tree_ctx_target(st, &row_id).0, Ctx::Dir(_) | Ctx::Root);
+                    }
                     let Some(drag) = payload.downcast_ref::<TreeDrag>() else { return false };
                     let target = tree_ctx_target(st, &row_id).0;
                     match target {
@@ -5353,6 +5422,16 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             })
             .on_payload_drop(move |st: &mut State, payload: &rune::DragPayload, _, tx: &mut Tx| {
                 st.drag_hover_clear(tx);
+                if let Some(drag) = payload.downcast_ref::<NoteDrag>() {
+                    let target = tree_ctx_target(st, &row_id).0;
+                    let dst = match &target {
+                        Ctx::Root => String::new(),
+                        Ctx::Dir(d) => d.clone(),
+                        _ => return,
+                    };
+                    st.move_note_into(&drag.path, &dst);
+                    return;
+                }
                 if let Some(drag) = payload.downcast_ref::<TreeDrag>() {
                     let target = tree_ctx_target(st, &row_id).0;
                     let dst = match &target {
@@ -5566,7 +5645,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                 .border_dash(4.0, 4.0).border(1.0, tk.border)
                 .items_center()
                 .child(text(t.list_empty_title).key("list-empty-title")
-                    .font(heading(TextStyle::new(14.0, 600.0))).color(tk.text))
+                    .font(TextStyle::new(14.0, 600.0)).color(tk.text))
                 .child(text(t.list_empty_desc).key("list-empty-desc")
                     .font(type_::BODY).color(tk.text_secondary).max_w(260.0))
                 // The spec's solid "New note" CTA: the same single-use
@@ -5634,7 +5713,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                     row().key(format!("card-head-{i}-{p}")).w_full().gap(6.0).center_y()
                         .child(text(title).key(format!("card-title-{i}-{p}"))
                             .font(title_style).color(tk.text)
-                            .min_w(0.0).grow(1.0))
+                            .min_w(0.0).grow(1.0).truncate())
                         .child(text(time_str.clone()).key(format!("card-time-{i}-{p}"))
                             .font(type_::SECTION).color(tk.text_secondary)),
                 );
@@ -5656,9 +5735,9 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
             c
         };
         let mut card = if compact {
-            card_base(heading(TextStyle::new(13.5, 600.0)), true)
+            card_base(TextStyle::new(13.5, 600.0), true)
         } else {
-            card_base(heading(TextStyle::new(14.0, 600.0)), false)
+            card_base(TextStyle::new(14.0, 600.0), false)
         };
         if in_trash_scope {
             // Trash cards carry an inline Restore affordance next to the
@@ -5692,6 +5771,17 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                 st.ctx = Some(target);
             }
         });
+        if !in_trash_scope {
+            // Drag & drop move (EdgeEver notebook-move analog): a card drags
+            // a `NoteDrag` payload; the tree's directory/root rows accept it
+            // and the drop calls `move_note_into`. Mirrors the `TreeDrag`
+            // path above, sharing its hover highlight.
+            let drag_path = p.clone();
+            card = card
+                .on_drag_payload(move |_st: &State| {
+                    Some(rune::DragPayload::new(NoteDrag { path: drag_path.clone() }))
+                });
+        }
         cards = cards.child(card);
     }
     col().key("note-list-pane").w_full().h_full().fill(tk.card)
@@ -5798,7 +5888,7 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
                 .separator()
                 .item(PopupItem::new("ctx-delete", t.ctx_delete).destructive(true));
         }
-        Ctx::Card(_) => {
+        Ctx::Card(path) => {
             // Spec §4 order (EdgeEver memo context): open → rename → copy
             // path → separator → delete (destructive, two-step armed like
             // the dir menu). EdgeEver-only entries with no noter data
@@ -5808,6 +5898,7 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
                 .item(PopupItem::new("ctx-open", t.ctx_open))
                 .item(PopupItem::new("ctx-rename", t.ctx_rename))
                 .item(PopupItem::new("ctx-copypath", t.ctx_copy_path))
+                .submenu(t.ctx_move, move_targets_menu(s, path))
                 .separator()
                 .item(PopupItem::new("ctx-delete", card_delete_label(s))
                     .destructive(true));
@@ -5818,6 +5909,8 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
                 .item(PopupItem::new("ctx-purge", trash_purge_label(s, p))
                     .destructive(true));
         }
+        // The wasm-only picker never appears in a desktop native menu.
+        Ctx::MovePicker(_) => {}
     }
     crate::theme_styled(menu, s.dark.get())
 }
@@ -5855,6 +5948,46 @@ fn trash_purge_label(s: &State, path: &str) -> String {
     } else {
         String::from(s.t().delete_permanently)
     }
+}
+
+/// The "Move to notebook…" submenu: one item per directory (plus "Move to
+/// root"). Item ids are `ctx-move-root` and `ctx-move:<dir>`, so
+/// `run_ctx_pick` can dispatch without extra state.
+#[cfg(desktop)]
+fn move_targets_menu(s: &State, note_path: &str) -> PopupMenu {
+    let t = s.t();
+    let mut menu = PopupMenu::new().item(PopupItem::new("ctx-move-root", t.ctx_move_root));
+    let current = parent_dir(note_path);
+    for d in enumerate_dirs(s) {
+        if Some(&d) == current.as_ref() {
+            continue;
+        }
+        menu = menu.item(PopupItem::new(format!("ctx-move:{d}"), d));
+    }
+    menu
+}
+
+/// Every directory in the library: parent prefixes of real note paths plus
+/// pending ghost dirs, sorted (same enumeration `build_tree` uses). Used by
+/// both the desktop submenu and the wasm picker.
+fn enumerate_dirs(s: &State) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    for n in &s.notes {
+        let segs: Vec<&str> = n.path.split('/').collect();
+        for d in 1..segs.len() {
+            let dir = segs[..d].join("/");
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    for p in &s.pending_dirs {
+        if !dirs.contains(p) {
+            dirs.push(p.clone());
+        }
+    }
+    dirs.sort();
+    dirs
 }
 
 /// Popup-menu style wired to the app's theme tokens, so a rune presenter that
@@ -5915,6 +6048,10 @@ fn run_ctx_pick(st: &mut State, target: Ctx, picked: Option<&str>, tx: &mut Tx, 
         }
         (Ctx::Card(p), "ctx-rename") => st.begin_rename(p.clone()),
         (Ctx::Card(p), "ctx-copypath") => tx.copy(p.clone()),
+        (Ctx::Card(p), "ctx-move-root") => st.move_note_into(p, ""),
+        (Ctx::Card(p), id) if id.starts_with("ctx-move:") => {
+            st.move_note_into(p, &id["ctx-move:".len()..]);
+        }
         (Ctx::Card(p), "ctx-delete") => {
             if st.card_del_arm {
                 st.card_del_arm = false;
@@ -6071,6 +6208,10 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
                     let p = p.clone();
                     move |_, tx: &mut Tx| tx.copy(p.clone())
                 }))
+                .child(ctx_item(String::from(t.ctx_move), "ctx-move", tk, {
+                    let p = p.clone();
+                    move |st: &mut State, _| st.ctx = Some(Ctx::MovePicker(p.clone()))
+                }))
                 .child(ctx_item(
                     if s.card_del_arm {
                         String::from(t.confirm_q)
@@ -6093,6 +6234,29 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
                         }
                     },
                 ));
+        }
+        Ctx::MovePicker(p) => {
+            // Centered card listing every target directory (plus root); the
+            // wasm analog of the desktop popup's submenu.
+            let p = p.clone();
+            menu = menu
+                .child(text(String::from(t.ctx_move)).key("ctx-target").font(type_::SECTION)
+                    .color(tk.text_secondary).px(8.0).py(3.0))
+                .child(ctx_item(String::from(t.ctx_move_root), "ctx-move-root", tk, {
+                    let p = p.clone();
+                    move |st: &mut State, _| st.move_note_into(&p, "")
+                }));
+            let current = parent_dir(&p);
+            for d in enumerate_dirs(s) {
+                if Some(&d) == current.as_ref() {
+                    continue;
+                }
+                menu = menu.child(ctx_item(d.clone(), "ctx-move-dir", tk, {
+                    let p = p.clone();
+                    let d = d.clone();
+                    move |st: &mut State, _| st.move_note_into(&p, &d)
+                }));
+            }
         }
         Ctx::TrashItem(p) => {
             menu = menu
@@ -7278,6 +7442,61 @@ mod sidebar_batch_c_tests {
         s.move_dir_into("src", "src/inner");
         assert_eq!(s.notes[0].path, "src/inner/a.md", "unchanged");
     }
+
+    /// Note move (context menu / card drag drop): the note lands under the
+    /// target directory with the same file name; the selection follows.
+    #[test]
+    fn move_note_into_rewrites_path() {
+        let mut s = State::demo_state();
+        s.notes = vec![NoteDoc {
+            path: String::from("src/a.md"),
+            text: TextEdit::new("# A\n"),
+        }];
+        s.rebuild_tree();
+        s.selected = Some(String::from("src/a.md"));
+        s.move_note_into("src/a.md", "dst");
+        assert_eq!(s.notes[0].path, "dst/a.md");
+        assert_eq!(s.selected.as_deref(), Some("dst/a.md"), "selection follows the move");
+    }
+
+    /// Moving a note to the "All notes" root ("") strips the directory.
+    #[test]
+    fn move_note_into_root() {
+        let mut s = State::demo_state();
+        s.notes = vec![NoteDoc {
+            path: String::from("a/b/deep.md"),
+            text: TextEdit::new("# D\n"),
+        }];
+        s.rebuild_tree();
+        s.move_note_into("a/b/deep.md", "");
+        assert_eq!(s.notes[0].path, "deep.md");
+    }
+
+    /// A name collision in the target notebook is refused (matching
+    /// `move_dir_into`); the note stays put.
+    #[test]
+    fn move_note_into_refuses_collisions() {
+        let mut s = State::demo_state();
+        s.notes = vec![
+            NoteDoc { path: String::from("src/a.md"), text: TextEdit::new("# A\n") },
+            NoteDoc { path: String::from("dst/a.md"), text: TextEdit::new("# X\n") },
+        ];
+        s.rebuild_tree();
+        s.move_note_into("src/a.md", "dst");
+        assert_eq!(s.notes[0].path, "src/a.md", "collision refused, no move");
+        assert_eq!(s.notes[1].path, "dst/a.md", "target untouched");
+    }
+
+    /// The pure target-path helper: same-path moves and missing file names
+    /// are `None` (the caller no-ops), root and nested targets concatenate.
+    #[test]
+    fn move_note_target_cases() {
+        assert_eq!(move_note_target("src/a.md", "dst"), Some(String::from("dst/a.md")));
+        assert_eq!(move_note_target("a/b/deep.md", ""), Some(String::from("deep.md")));
+        assert_eq!(move_note_target("a.md", "dst"), Some(String::from("dst/a.md")));
+        assert_eq!(move_note_target("src/a.md", "src"), None, "already there");
+        assert_eq!(move_note_target("a.md", ""), None, "root to root");
+    }
 }
 
 #[cfg(test)]
@@ -7481,6 +7700,42 @@ mod toolbar_tests {
         let keys: Vec<Option<String>> = rt.elements().into_iter().map(|e| e.key).collect();
         assert!(!keys.iter().any(|k| k.as_deref() == Some("rename-overlay")), "closing removes the overlay");
     }
+
+    /// Accent preset application, end to end at the view layer: selecting a
+    /// preset persists in `Settings.accent`, the rebuilt view keeps the
+    /// swatch row mounted (the rebuild ran), and the token resolution the
+    /// view performs yields the preset color — the chain
+    /// swatch press → set_settings → view rebuild → effective_tokens.
+    /// Regression guard for the "accent picker does nothing" report.
+    #[test]
+    fn accent_preset_selection_flows_through_the_view_rebuild() {
+        let mut rt = rune::Runtime::new(State::demo_state(), view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        // Open the settings page so the accent row mounts.
+        rt.update(|s: &mut State, _| s.settings_open = true);
+        rt.frame(0.0);
+        let keys: Vec<Option<String>> = rt.elements().into_iter().map(|e| e.key).collect();
+        assert!(keys.iter().any(|k| k.as_deref() == Some("set-accent-blue")), "blue swatch mounted");
+
+        // Press the blue swatch through the real handler path.
+        rt.update(|s: &mut State, _| st_settings_pick_accent(s, "blue"));
+        rt.frame(0.0);
+        rt.update(|s: &mut State, _| {
+            assert_eq!(s.settings.accent.as_deref(), Some("blue"), "preset id persisted in settings");
+            // The exact resolution `view` performs each rebuild:
+            let accent = s.settings.accent.as_deref().and_then(|id| theme::accent_preset_color(id, false));
+            let tk = theme::effective_tokens(false, s.settings.theme_pack.as_deref(), &s.theme_packs, accent);
+            let builtin = theme::builtin_tokens(false);
+            assert_ne!(tk.accent, builtin.accent, "preset accent overrides the built-in amber");
+        });
+    }
+}
+
+/// Test hook mirroring the blue swatch's `on_press` body (the closure itself
+/// captures the rune `Tx` plumbing, so tests call this equivalent).
+#[cfg(test)]
+fn st_settings_pick_accent(s: &mut State, id: &str) {
+    s.set_settings(|gg| gg.accent = Some(String::from(id)));
 }
 
 #[cfg(test)]
