@@ -5137,6 +5137,7 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
         .child(text("⌕").key("search-glyph").font(type_::BODY)
             .color(tk.text_secondary))
         .child(text_input(&s.tree_filter, type_::BODY).key("search-tree-input")
+            .label(t.tree_filter_input_label)
             .grow(1.0).min_w(0.0)
             .fill(Color::TRANSPARENT).color(tk.text)
             .placeholder(t.filter_notebooks_placeholder, tk.text_secondary)
@@ -5462,6 +5463,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         .child(text("⌕").key("list-search-glyph").font(type_::BODY)
             .color(tk.text_secondary))
         .child(text_input(&s.list_filter, type_::BODY).key("list-search-input")
+            .label(t.list_filter_input_label)
             .grow(1.0).min_w(0.0)
             .fill(Color::TRANSPARENT).color(tk.text)
             .placeholder(t.filter_notes_placeholder, tk.text_secondary)
@@ -6113,6 +6115,7 @@ fn rename_overlay(s: &State, tk: TokenTable) -> Option<El> {
                         .font(type_::SECTION).color(tk.text_secondary))
                     .child(text_input(&r.edit, type_::BODY)
                         .key("rename-input").autofocus()
+                        .label(t.rename_input_label)
                         .w_full().h(32.0).px(10.0).radius(radius::SM)
                         .fill(tk.control_track).color(tk.text)
                         .on_edit(|st: &mut State| match st.rename.as_mut() {
@@ -6154,6 +6157,7 @@ fn mkdir_overlay(s: &State, tk: TokenTable) -> Option<El> {
                         .font(type_::SECTION).color(tk.text_secondary))
                     .child(text_input(edit, type_::BODY)
                         .key("mkdir-input").autofocus()
+                        .label(t.mkdir_input_label)
                         .w_full().h(32.0).px(10.0).radius(radius::SM)
                         .fill(tk.control_track).color(tk.text)
                         .on_edit(|st: &mut State| match st.mkdir.as_mut() {
@@ -6256,6 +6260,7 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
                         // stacked every editor line into one blob.
                         let input = text_input(edit, TextStyle::new(13.5, 400.0).mono().lh(23.0))
                             .key("editor-input")
+                            .label(t.editor_input_label)
                             .mono_tab_columns(tab)
                             .w_full().h_full()
                             .pt(12.0).pb(16.0)
@@ -6682,6 +6687,7 @@ fn search_overlay(s: &State, tk: TokenTable) -> El {
             .font(type_::SECTION).color(tk.text_secondary))
         .child(text_input(&s.search_edit, type_::BODY)
             .key("search-input").autofocus()
+            .label(t.search_input_label)
             .w_full().h(30.0).px(8.0).radius(radius::SM)
             .fill(tk.control_track).color(tk.text)
             .on_edit(|st: &mut State| &mut st.search_edit))

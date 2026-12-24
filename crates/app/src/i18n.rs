@@ -76,6 +76,18 @@ pub struct Tr {
     pub on: &'static str,
     pub off: &'static str,
     pub note_editor: &'static str,
+    /// Accessible name for the editor's main text input (a11y label).
+    pub editor_input_label: &'static str,
+    /// Accessible name for the Ctrl+K path-search input (a11y label).
+    pub search_input_label: &'static str,
+    /// Accessible name for the sidebar notebook filter input (a11y label).
+    pub tree_filter_input_label: &'static str,
+    /// Accessible name for the list filter input (a11y label).
+    pub list_filter_input_label: &'static str,
+    /// Accessible name for the rename dialog input (a11y label).
+    pub rename_input_label: &'static str,
+    /// Accessible name for the new-notebook dialog input (a11y label).
+    pub mkdir_input_label: &'static str,
     // -- settings: sync ---------------------------------------------------------
     pub sync_sec: &'static str,
     pub server_address: &'static str,
@@ -554,6 +566,12 @@ pub const EN: Tr = Tr {
     dir_empty: "empty",
     rename_title: "Rename",
     rename_hint: "Enter to confirm, Esc to cancel",
+    editor_input_label: "Note editor",
+    search_input_label: "Search notes",
+    tree_filter_input_label: "Filter notebooks",
+    list_filter_input_label: "Filter notes",
+    rename_input_label: "New name",
+    mkdir_input_label: "Notebook name",
     outline: "Outline",
     key_new_note: "New note",
     tb_heading1: "Toggle heading 1 (# )",
@@ -769,6 +787,12 @@ pub const ZH: Tr = Tr {
     dir_empty: "空",
     rename_title: "重命名",
     rename_hint: "回车确认，Esc 取消",
+    editor_input_label: "笔记编辑器",
+    search_input_label: "搜索笔记",
+    tree_filter_input_label: "筛选笔记本",
+    list_filter_input_label: "筛选笔记",
+    rename_input_label: "新名称",
+    mkdir_input_label: "笔记本名称",
     outline: "大纲",
     key_new_note: "新建笔记",
     tb_heading1: "切换一级标题（# ）",

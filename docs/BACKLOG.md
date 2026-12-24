@@ -14,7 +14,6 @@ Known TODOs and upstream gaps, organized by category. Each entry includes its so
 | Item | Source | Impact |
 |------|--------|--------|
 | Toolbar button hit-rate anomaly in web test (first click at same coordinate missed); needs manual desktop verification | WASM browser test | Possible pointer-event ordering issue; if reproducible on desktop it degrades basic UI reliability. Needs verification before triage. |
-| Editor text field has no accessible name (rune debug a11y warning) — add `El::label`/`labelled_by` | Smoke run | Accessibility gap: screen readers can't announce the editor. Should be fixed before any a11y milestone. |
 | Serif heading stack falls back to SimSun on stock Windows; SimSun ships a Regular weight only, so semibold/bold headings render synthetically bold. Machines with Source Han Serif SC / Noto Serif CJK SC installed get true weights | paper-workspace revamp | Typography gap on default Windows installs: synthetic bolding looks uneven next to real-weight text. Possible future fix: bundle a subsetted serif, or fetch proper weights on demand. |
 
 ## Deferred storage APIs
@@ -198,4 +197,17 @@ Stale backlog rows were re-checked against the code and retired or reworded in p
 - **Sync interval option placeholder** — removed. `Settings.sync_interval` maps through `interval_secs` (`lib.rs:1261`) into the sync ticker's `AtomicU64` (`lib.rs:1867`, updated live at `lib.rs:3193`).
 - **WYSIWYG editor (M2 deferred)** — kept in the deferred list but annotated as delivered ahead of schedule (route C phases 1+2 in CHANGELOG; `Settings.wysiwyg` wired at `lib.rs:6194`). `docs/design.md` still places WYSIWYG in M2, so the item was not deleted.
 - **Shortcut runtime-label gap (Known Gaps row)** — reworded: `Chord::label_on` exists in rune (`rune-el/src/input/chord.rs:379`) and switches per `KeyPlatform`; the actual gap is app-controlled label override (locale choice), not a missing API.
-- **Verified still valid, kept as-is**: favicon/head-meta upstream gap, toolbar hit-rate anomaly (still desktop-unverified), editor a11y label (the editor `text_input` at `lib.rs:6258` still carries no accessible name), trash single-item hard delete (`Ctx::TrashItem` menu offers only restore, `lib.rs:5786–5788`; only whole-trash purge exists, `lib.rs:2638`), serif SimSun synthetic-bold gap, and the rest of the Operational/Bug sections.
+- **Verified still valid, kept as-is**: favicon/head-meta upstream gap, toolbar hit-rate anomaly (still desktop-unverified), trash single-item hard delete (`Ctx::TrashItem` menu offers only restore, `lib.rs:5786–5788`; only whole-trash purge exists, `lib.rs:2638`), serif SimSun synthetic-bold gap, and the rest of the Operational/Bug sections. (The editor a11y label item is resolved — see below.)
+
+### Editor a11y labels — resolved (2026-12-24)
+
+The "Editor text field has no accessible name" item was fixed: all unnamed `text_input`s in `crates/app/src/lib.rs` now carry an `El::label` accessible name sourced from the i18n dictionary (`crates/app/src/i18n.rs`, EN/ZH), clearing the rune debug a11y warning ("text field has no accessible name"). Covered inputs and their label keys:
+
+- Editor main input `editor-input` → `editor_input_label` ("Note editor" / 「笔记编辑器」), `lib.rs:6263`.
+- Ctrl+K path-search input `search-input` → `search_input_label` ("Search notes" / 「搜索笔记」), `lib.rs:6690`.
+- Sidebar notebook filter `search-tree-input` → `tree_filter_input_label` ("Filter notebooks" / 「筛选笔记本」), `lib.rs:5140`.
+- List-pane filter `list-search-input` → `list_filter_input_label` ("Filter notes" / 「筛选笔记」), `lib.rs:5466`.
+- Rename dialog input `rename-input` → `rename_input_label` ("New name" / 「新名称」), `lib.rs:6118`.
+- New-notebook dialog input `mkdir-input` → `mkdir_input_label` ("Notebook name" / 「笔记本名称」), `lib.rs:6160`.
+
+Verified: `cargo test -p noter-app` 73/73 green, `cargo check -p noter-app` and `--target wasm32-unknown-unknown` both warning-free for `crates/app` (remaining warnings are pre-existing `.verify/rune` ones).
