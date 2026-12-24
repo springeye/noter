@@ -124,6 +124,52 @@ pub(crate) fn preference_row(
     preference_row_with_icon_color(key, icon, tk.text_secondary, title, description, control, tk)
 }
 
+/// Typography of one explanatory note line (smaller than a row title, on
+/// purpose: desktop acceptance 2026-12-24 — explanation text must be
+/// visually distinct from interactive entries at a glance).
+pub(crate) const NOTE_TEXT: TextStyle = TextStyle::new(11.0, 400.0).lh(15.0);
+
+/// One explanatory note line — deliberately NOT a preference row: no hover
+/// wash, no press affordance, a compact min-height, one shared "i" info
+/// icon tinted with the secondary text color and note text in the smaller
+/// secondary style. Every explanation/info line on the settings page goes
+/// through this builder so "this is copy, not a control" reads at a glance
+/// (desktop acceptance 2026-12-24: 说明文字应与可操作条目明显区分).
+pub(crate) fn note_row(key: &str, label: String, tk: &TokenTable) -> rune::El {
+    row()
+        .key(format!("{key}-note"))
+        .w_full()
+        .min_h(28.0)
+        .px(ROW_PX)
+        .py(7.0)
+        .gap(ROW_ICON_GAP)
+        .center_y()
+        .child(el::icon(IconSource::from(&glyphs::INFO), 14.0).color(tk.text_secondary))
+        .child(text(label).key(format!("{key}-note-text"))
+            .font(NOTE_TEXT).color(tk.text_secondary).wrap().shrink())
+}
+
+/// [`note_row`] with an explicit icon tint (the login-error note tints the
+/// info icon with the danger color).
+pub(crate) fn note_row_with_icon(
+    key: &str,
+    icon: IconSource,
+    label: String,
+    tk: &TokenTable,
+) -> rune::El {
+    row()
+        .key(format!("{key}-note"))
+        .w_full()
+        .min_h(28.0)
+        .px(ROW_PX)
+        .py(7.0)
+        .gap(ROW_ICON_GAP)
+        .center_y()
+        .child(el::icon(icon, 14.0).color(tk.text_secondary))
+        .child(text(label).key(format!("{key}-note-text"))
+            .font(NOTE_TEXT).color(tk.text_secondary).wrap().shrink())
+}
+
 /// [`preference_row`] with an explicit icon tint (the accent row tints its
 /// palette icon with the currently applied accent so the choice is visible
 /// on the row itself).

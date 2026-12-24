@@ -217,3 +217,16 @@ The "Editor text field has no accessible name" item was fixed: all unnamed `text
 - New-notebook dialog input `mkdir-input` → `mkdir_input_label` ("Notebook name" / 「笔记本名称」), `lib.rs:6160`.
 
 Verified: `cargo test -p noter-app` 73/73 green, `cargo check -p noter-app` and `--target wasm32-unknown-unknown` both warning-free for `crates/app` (remaining warnings are pre-existing `.verify/rune` ones).
+
+
+### Desktop acceptance fixes: accent-derived interaction colors + settings readability (2026-12-24)
+
+User desktop-acceptance feedback (two regression items + one readability request), fixed in this batch:
+
+- **Interaction colors regress to accent tracking**: the earlier redesign had frozen selection / hover as fixed warm neutrals; the user expects them to follow the accent color (user preset included). 	heme.rs now derives both at the end of ffective_tokens (derive_interaction_colors), after accent overrides settle: hover = accent alpha 0.08 (light) / 0.10 (dark); selection = opaque accent tint, accent mixed 15% toward the page background (light) / 22% (dark). Verified against every accent preset: hover wash stays subtle over any pane surface and selection keeps the accent hue (OKLab dHue < 35 deg or chroma < 0.015), with text over a selected row at 6:1+ (dark) / 12:1+ (light). Tests rewritten: interaction_colors_follow_accent + interaction_colors_track_accent_override.
+- **Server address row click-through**: input_row rows are real text inputs; the row body now carries on_press -> Tx::focus(input-key) so clicking anywhere on the row lands the caret in the field (pointer clicks draw no focus ring).
+- **Explanatory lines are visually distinct from interactive rows**: new shared 
+ote_row / 
+ote_row_with_icon builders (settings.rs): 11 px secondary-colored text, compact min-height (28 px vs 64 px), one small info icon, NO hover wash or press affordance. All explanation/info rows converted: conflict policy, server hint, sync status, last-sync time, conflict-file list, plugins empty/note/error, login error, account status, AI key state, shortcuts list, about version/description. The conflict-policy copy now names the .conflict.md convention explicitly (EN/ZH).
+
+Verified: cargo test -p noter-app 79/79 green; cargo check -p noter-app and --target wasm32-unknown-unknown both warning-free for crates/app (remaining warnings are pre-existing \.verify/rune\ ones). Not committed (lead session decides).

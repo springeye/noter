@@ -612,7 +612,7 @@ pub const EN: Tr = Tr {
     last_sync_time: "Last sync",
     never_synced: "Never",
     conflict_policy: "Conflict handling",
-    conflict_policy_desc: "When the same note changed on both sides, both versions are kept: the conflicting copy is saved next to the original as a separate file, so no edits are ever lost",
+    conflict_policy_desc: "When the same note changed on both sides, both versions are kept: the conflicting copy is saved next to the original as a separate .conflict.md file, so no edits are ever lost",
     avatar_placeholder: "N",
     email_hidden: "Not available",
 };
@@ -837,7 +837,7 @@ pub const ZH: Tr = Tr {
     last_sync_time: "上次同步",
     never_synced: "从未",
     conflict_policy: "冲突处理",
-    conflict_policy_desc: "同一笔记在两端都被修改时，两个版本都会保留：冲突副本以独立文件保存在原笔记旁，不会丢失任何改动",
+    conflict_policy_desc: "同一笔记在两端都被修改时，两个版本都会保留：冲突副本以独立的 .conflict.md 文件保存在原笔记旁，不会丢失任何改动",
     avatar_placeholder: "N",
     email_hidden: "暂不可用",
 };

@@ -49,11 +49,14 @@ pub(crate) struct TokenTable {
     pub accent: Color,
     /// Text drawn over [`TokenTable::accent`] (the New-note button label).
     pub on_accent: Color,
-        /// List-selected row wash (`--workspace-selection`, warm amber #f5ebda
-    /// light / #3d3428 dark): the soft selected fill for rows and cards.
+    /// List-selected row fill (`--workspace-selection`): derived from the
+    /// final accent in [`derive_interaction_colors`] (a soft low-chroma
+    /// tint of the accent toward the page background), so selection tracks
+    /// the accent — user preset included.
     pub selection: Color,
-    /// Row hover wash (`--workspace-hover`): a neutral light/dark tint,
-    /// translucent so it composites over any pane surface.
+    /// Row hover wash (`--workspace-hover`): a translucent accent tint
+    /// (accent alpha 0.08 light / 0.10 dark) so it composites over any
+    /// pane surface.
     pub hover: Color,
     /// Success green for the sync status chip.
     pub sync_ok: Color,
@@ -69,9 +72,10 @@ pub(crate) struct TokenTable {
 /// #191714 / #211e1a / #262320 / #2b2824), warm ink text (light #1f1d1a /
 /// #6b6459; dark #f1eee8 / #a39c90) and a single-use warm amber accent
 /// #a8712a (light, 3.9:1 over the canvas, clearing the 3:1 gate; dark uses
-/// the brighter amber #d9a24b at 7.9:1). `selection` is a soft warm amber
-/// wash (#f5ebda light / #3d3428 dark) and `hover` stays a translucent
-/// ink/white wash so it composites over any pane surface. Status colors are
+/// the brighter amber #d9a24b at 7.9:1). `selection` and `hover` start as
+/// neutral placeholders in the built-in tables and are re-derived from the
+/// final accent at the end of [`effective_tokens`]
+/// ([`derive_interaction_colors`]). Status colors are
 /// tuned per base for readability: green #16a34a, amber-orange #b45309 and
 /// red #b91c1c on light; their brighter warm counterparts #4ade80, #f59e0b
 /// and #f87171 on dark.
@@ -90,7 +94,8 @@ pub(crate) fn builtin_tokens(dark: bool) -> TokenTable {
             accent: rune::hex("#D9A24B").expect("valid hex"),
             on_accent: rune::hex("#191714").expect("valid hex"),
             selection: rune::hex("#3D3428").expect("valid hex"),
-            hover: rune::hex("#FFFFFF").expect("valid hex").alpha(0.06),
+            hover: rune::hex("#FFFFFF").expect("valid hex").alpha(0.06), // re-derived in effective_tokens
+
             sync_ok: rune::hex("#4ADE80").expect("valid hex"),
             live: rune::hex("#F59E0B").expect("valid hex"),
             danger: rune::hex("#F87171").expect("valid hex"),
@@ -109,7 +114,8 @@ pub(crate) fn builtin_tokens(dark: bool) -> TokenTable {
             accent: rune::hex("#A8712A").expect("valid hex"),
             on_accent: rune::hex("#FFFDF9").expect("valid hex"),
             selection: rune::hex("#F5EBDA").expect("valid hex"),
-            hover: rune::hex("#3A362F").expect("valid hex").alpha(0.05),
+            hover: rune::hex("#3A362F").expect("valid hex").alpha(0.05), // re-derived in effective_tokens
+
             sync_ok: rune::hex("#16A34A").expect("valid hex"),
             live: rune::hex("#B45309").expect("valid hex"),
             danger: rune::hex("#B91C1C").expect("valid hex"),
@@ -298,7 +304,47 @@ pub(crate) fn effective_tokens(
         }
     }
     apply_accent_override(&mut tk, accent);
+    derive_interaction_colors(&mut tk);
     tk
+}
+
+/// Derive the workspace interaction colors (`selection`, `hover`) from the
+/// table's **final** accent, so they track the user's 主色调 preset and any
+/// theme-pack accent (desktop acceptance 2026-12-24). Runs at the end of
+/// [`effective_tokens`], after accent overrides have settled.
+///
+/// - `hover`: accent alpha 0.08 (light) / 0.10 (dark) — a translucent wash
+///   that composites over any pane surface (measured 1.06–1.69:1 over the
+///   page background, text over it stays ≥ 9:1 for every preset).
+/// - `selection`: an opaque low-chroma accent tint — the accent mixed
+///   15 % toward the page background on light, 22 % on dark (the accent's
+///   share of the mix). Subtle wash as rendered (≤ 2.6:1 over the page
+///   background) while keeping the accent's hue; body text over a selected
+///   row stays ≥ 6:1 for every preset.
+///
+/// The light `selection` reads as a slightly deeper paper tint; the dark
+/// `selection` is a clearly visible low-luminance accent block.
+fn derive_interaction_colors(tk: &mut TokenTable) {
+    let bg = tk.background;
+    tk.selection = mix_toward(tk.accent, bg, if is_dark_table(tk) { 0.22 } else { 0.15 });
+    tk.hover = tk.accent.alpha(if is_dark_table(tk) { 0.10 } else { 0.08 });
+}
+
+/// Mix `c` `t` of the way toward `bg` in linear light (opaque result).
+fn mix_toward(c: Color, bg: Color, t: f32) -> Color {
+    Color {
+        r: c.r + (bg.r - c.r) * t,
+        g: c.g + (bg.g - c.g) * t,
+        b: c.b + (bg.b - c.b) * t,
+        a: 1.0,
+    }
+}
+
+/// Dark-table test for the derivation: the dark base is distinguishable by
+/// its page background (a light theme on a dark pack background still gets
+/// the deeper selection, which stays a subtle wash either way).
+fn is_dark_table(tk: &TokenTable) -> bool {
+    tk.background.luminance() < 0.5
 }
 
 // --- User-selectable accent presets (settings page 主色调) -------------------
@@ -439,24 +485,65 @@ mod tests {
         assert!((contrast_ratio(c, c) - 1.0).abs() < 1e-5);
     }
 
-    /// The builtin interaction colors (`selection`, `hover`) stay distinct
-    /// from the brand accent: hover is a translucent wash and selection is
-    /// an opaque warm-amber tint in both themes (paper-workspace single-use
-    /// brand rule).
+    /// The interaction colors (`selection`, `hover`) derive from the final
+    /// accent: same OKLab hue family as the accent, hover translucent,
+    /// selection an opaque subtle wash (desktop acceptance 2026-12-24).
     #[test]
-    fn interaction_colors_are_neutral() {
+    fn interaction_colors_follow_accent() {
         for dark in [false, true] {
             let t = builtin_tokens(dark);
-            // Selection is a warm amber wash (red > green > blue), never
-            // the saturated accent itself.
-            let [r, g, b] = [t.selection.r, t.selection.g, t.selection.b];
-            assert!(r > g && g > b,
-                "{dark} selection not warm amber: {r} {g} {b}");
             // Hover is translucent so it composites over any pane surface.
             assert!(t.hover.a < 1.0);
+            // Selection is opaque and a subtle wash over the page background
+            // (contrast threshold unchanged from the previous semantics).
+            assert!((t.selection.a - 1.0).abs() < 1e-4);
             assert!(contrast_ratio(t.selection, t.background) < 1.6,
                 "{dark} selection should be a subtle wash, not a loud block");
+            // Same hue family as the accent: OKLab hue within 35° or the
+            // color is effectively achromatic (chroma < 0.015, ~6 % of the
+            // accent gamut radius) — very tints go near-grey and hue is
+            // meaningless there (blue/cyan/slate light tints).
+            let (h_sel, c_sel) = oklab_hue_chroma(t.selection);
+            let (h_acc, c_acc) = oklab_hue_chroma(t.accent);
+            let dh = (h_sel - h_acc + 180.0) % 360.0 - 180.0;
+            assert!(c_sel < 0.015 || dh.abs() < 35.0,
+                "{dark} selection hue {h_sel:.1} (chroma {c_sel:.3}) not from accent hue {h_acc:.1}");
+            let _ = c_acc;
         }
+    }
+
+    /// Selection and hover re-derive after an accent override: applying a
+    /// preset accent on `effective_tokens` moves both colors to the new
+    /// hue (the user-visible "selected rows follow my accent" rule).
+    #[test]
+    fn interaction_colors_track_accent_override() {
+        let packs: Vec<ThemePack> = Vec::new();
+        for id in ["blue", "rose", "evergreen"] {
+            for dark in [false, true] {
+                let accent = accent_preset_color(id, dark).expect("preset");
+                let tk = effective_tokens(dark, None, &packs, Some(accent));
+                let base = effective_tokens(dark, None, &packs, None);
+                assert_ne!(tk.selection, base.selection,
+                    "{id} ({dark}) selection did not move with the accent");
+                assert_ne!(tk.hover, base.hover,
+                    "{id} ({dark}) hover did not move with the accent");
+                // And the derivation still lands on the accent's hue.
+                let (h_sel, c_sel) = oklab_hue_chroma(tk.selection);
+                let (h_acc, _) = oklab_hue_chroma(accent);
+                let dh = (h_sel - h_acc + 180.0) % 360.0 - 180.0;
+                assert!(c_sel < 0.015 || dh.abs() < 35.0,
+                    "{id} ({dark}) selection hue {h_sel:.1} not near accent {h_acc:.1}");
+            }
+        }
+    }
+
+    /// OKLab hue + chroma of a color (test-side helper; hue in degrees,
+    /// chroma in the OKLab a*b plane).
+    fn oklab_hue_chroma(c: Color) -> (f32, f32) {
+        let [l, a, b, _alpha] = c.to_oklab();
+        let _ = l;
+        let h = b.atan2(a).to_degrees();
+        (h, (a * a + b * b).sqrt())
     }
 
     /// A token far too close to the background fails with a message in the

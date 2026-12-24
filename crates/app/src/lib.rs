@@ -4339,7 +4339,7 @@ fn lock_banner_overlay(_s: &State, _tk: TokenTable) -> Option<El> {
     None
 }
 
-use settings::{group_card, preference_row, preference_row_with_icon_color};
+use settings::{group_card, note_row, note_row_with_icon, preference_row, preference_row_with_icon_color};
 
 /// Settings page (EdgeEver `SettingsPane` parity, rebuilt to its design
 /// language): a header (icon + page title), a left icon-tab navigation
@@ -4414,25 +4414,36 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
 // ---------------------------------------------------------------------------
 
 /// One labeled static value row: muted info icon + label + the value on
-/// the right in the secondary text color (EdgeEver info row).
+/// the right in the secondary text color (EdgeEver info row). Renders as a
+/// compact non-interactive note line (no hover wash) — see
+/// [`settings::note_row_with_icon`].
 fn info_row(key: &'static str, icon: IconSource, label: &'static str, value: String, tk: &TokenTable) -> El {
-    preference_row(key, icon, String::from(label), None,
-        text(value).key(format!("{key}-value"))
-            .font(settings::ITEM_TITLE).color(tk.text_secondary).wrap().shrink(),
-        tk)
+    note_row_with_icon(key, icon, format!("{} · {}", label, value), tk)
 }
 
 /// One labeled text input row (EdgeEver Select-trigger width: the 320 px
-/// right column, `sm:w-80`), unified input styling.
+/// right column, `sm:w-80`), unified input styling. Pressing anywhere on
+/// the row body focuses the field (`Tx::focus` on the keyed input), so the
+/// whole row is the click target — not just the 320 px box (desktop
+/// acceptance 2026-12-24: clicking the server-address row must land you in
+/// the input).
 fn input_row(key: &'static str, icon: IconSource, label: &'static str, edit: &TextEdit,
     lens: fn(&mut State) -> &mut TextEdit, tk: &TokenTable) -> El {
+    let input_key = format!("{key}-input");
     preference_row(key, icon, String::from(label), None,
-        text_input(edit, type_::BODY).key(format!("{key}-input"))
+        text_input(edit, type_::BODY).key(input_key.clone())
             .w(320.0).h(36.0).px(10.0)
             .radius(radius::SM)
             .fill(tk.control_track).border(1.0, tk.border)
             .color(tk.text).on_edit(lens),
         tk)
+        // Click-to-focus the field; the input itself keeps its own native
+        // caret/click handling (its own press is consumed by the field
+        // before this row handler sees it). `ring: false` — pointer clicks
+        // draw no focus ring.
+        .on_press(move |_st: &mut State, tx: &mut Tx| {
+            tx.focus(input_key.clone(), false);
+        })
 }
 
 /// An EdgeEver Select row: title on the left, a 320 px trigger on the
@@ -4653,27 +4664,16 @@ fn settings_tab_general(s: &State, tk: TokenTable, dark: bool) -> El {
         } else {
             String::from(t.local_library_mode)
         };
-        data.push(preference_row("set-sync-status", icons::cloud::get(),
-            String::from(t.sync_status), None,
-            row().key("set-sync-status-side").gap(8.0).center_y()
-                .child(text(status).key("set-sync-status-value")
-                    .font(settings::ITEM_TITLE).color(tk.text_secondary).wrap().shrink())
-                .children(if ui.syncing {
-                    vec![el().key("set-sync-status-dot").w(8.0).h(8.0).radius(4.0)
-                        .fill(tk.text_secondary)
-                        .looping(LoopSpec::opacity(1.6, 0.0, 1.0, 0.35))]
-                } else { Vec::new() }),
-            &tk));
+        data.push(note_row_with_icon("set-sync-status", icons::cloud::get(),
+            status, &tk));
 
         // Last successful round's completion time.
         let last = ui.at_unix
             .map(fmt_date)
             .unwrap_or_else(|| String::from(t.never_synced));
-        data.push(preference_row("set-sync-last", IconSource::from(&rune_kit::glyphs::CLOCK),
-            String::from(t.last_sync_time), Some(String::from(t.sync_sec)),
-            text(last).key("set-sync-last-value")
-                .font(settings::ITEM_TITLE).color(tk.text_secondary),
-            &tk));
+        data.push(note_row_with_icon("set-sync-last",
+            IconSource::from(&rune_kit::glyphs::CLOCK),
+            format!("{} · {} ({})", t.last_sync_time, last, t.sync_sec), &tk));
 
         // Manual sync action when wired.
         if s.sync.is_some() {
@@ -4686,13 +4686,10 @@ fn settings_tab_general(s: &State, tk: TokenTable, dark: bool) -> El {
 
         // Conflict copies found by past rounds, under the policy explainer.
         if !ui.conflict_paths.is_empty() {
-            data.push(preference_row("set-sync-conflict-title",
-                IconSource::from(&rune_kit::glyphs::FILE),
-                String::from(t.conflict_files_title), None, el(), &tk));
-            for (i, p) in ui.conflict_paths.iter().enumerate() {
-                data.push(info_row("set-sync-conflict", IconSource::from(&rune_kit::glyphs::FILE),
-                    t.conflict_files_title, p.clone(), &tk));
-                let _ = i;
+            data.push(note_row("set-sync-conflict-title",
+                String::from(t.conflict_files_title), &tk));
+            for p in &ui.conflict_paths {
+                data.push(note_row("set-sync-conflict", p.clone(), &tk));
             }
         }
 
@@ -4723,18 +4720,17 @@ fn settings_tab_general(s: &State, tk: TokenTable, dark: bool) -> El {
                 &tk));
         }
         if let Some(err) = &ui.login_error {
-            data.push(info_row("set-sync-login-err", IconSource::from(&rune_kit::glyphs::WARNING),
-                t.sign_in, err.clone(), &tk));
+            data.push(note_row_with_icon("set-sync-login-err",
+                IconSource::from(&rune_kit::glyphs::WARNING), err.clone(), &tk));
         }
         // Server hint under the connection rows (EdgeEver muted note).
-        data.push(preference_row("set-server-hint", IconSource::from(&rune_kit::glyphs::INFO),
-            String::from(t.server_hint), None, el(), &tk));
+        data.push(note_row("set-server-hint", String::from(t.server_hint), &tk));
     }
 
-    // Conflict-policy explainer row (the sync engine keeps both copies).
-    data.push(preference_row("set-conflict", IconSource::from(&rune_kit::glyphs::WARNING),
-        String::from(t.conflict_policy), Some(String::from(t.conflict_policy_desc)),
-        el(), &tk));
+    // Conflict-policy explainer row (the sync engine keeps both copies) —
+    // a note line, not an interactive row (desktop acceptance 2026-12-24).
+    data.push(note_row("set-conflict",
+        format!("{} · {}", t.conflict_policy, t.conflict_policy_desc), &tk));
 
     // Auto-sync: a real Switch with a description.
     data.push(preference_row("set-auto-sync", icons::refresh::get(),
@@ -4902,8 +4898,7 @@ fn settings_tab_plugins(s: &State, tk: TokenTable, dark: bool) -> El {
     let mut rows: Vec<El> = Vec::new();
 
     if p.entries.is_empty() {
-        rows.push(preference_row("set-plugins-empty", IconSource::from(&rune_kit::glyphs::INFO),
-            String::from(t.no_plugins), None, el(), &tk));
+        rows.push(note_row("set-plugins-empty", String::from(t.no_plugins), &tk));
     }
     for (i, e) in p.entries.iter().enumerate() {
         let name = e.manifest.name.clone();
@@ -4924,13 +4919,11 @@ fn settings_tab_plugins(s: &State, tk: TokenTable, dark: bool) -> El {
         rows.push(preference_row("set-plugin", IconSource::from(&rune_kit::glyphs::FILE_CODE),
             format!("{} v{}", e.manifest.name, e.manifest.version), Some(badges), sw, &tk));
     }
-    for (i, err) in p.load_errors.iter().enumerate() {
-        rows.push(info_row("set-plugin-err", IconSource::from(&rune_kit::glyphs::WARNING),
-            t.plugins_sec, err.clone(), &tk));
-        let _ = i;
+    for err in &p.load_errors {
+        rows.push(note_row_with_icon("set-plugin-err",
+            IconSource::from(&rune_kit::glyphs::WARNING), err.clone(), &tk));
     }
-    rows.push(preference_row("set-plugins-note", IconSource::from(&rune_kit::glyphs::INFO),
-        String::from(t.note_plugins), None, el(), &tk));
+    rows.push(note_row("set-plugins-note", String::from(t.note_plugins), &tk));
 
     group_card("set-plugins", String::from(t.group_plugins), rows, &tk)
 }
@@ -4940,8 +4933,7 @@ fn settings_tab_plugins(s: &State, tk: TokenTable, dark: bool) -> El {
 fn settings_tab_plugins(s: &State, tk: TokenTable, _dark: bool) -> El {
     let t = s.t();
     group_card("set-plugins", String::from(t.group_plugins), vec![
-        preference_row("set-plugins-note", IconSource::from(&rune_kit::glyphs::INFO),
-            String::from(t.plugins_wasm_note), None, el(), &tk),
+        note_row("set-plugins-note", String::from(t.plugins_wasm_note), &tk),
     ], &tk)
 }
 
