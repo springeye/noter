@@ -19,6 +19,7 @@ Known TODOs and upstream gaps, organized by category. Each entry includes its so
 | Language selector is a placeholder (no i18n runtime) | Settings page | UI affordance exists but does nothing; confusing if shipped. Either hide it or wire i18n. |
 | Tab width option placeholder | Settings page | Same pattern as above; minor. |
 | Sync interval option placeholder | Settings page | Same pattern as above; becomes relevant once sync interval is configurable in the engine. |
+| Serif heading stack falls back to SimSun on stock Windows; SimSun ships a Regular weight only, so semibold/bold headings render synthetically bold. Machines with Source Han Serif SC / Noto Serif CJK SC installed get true weights | paper-workspace revamp | Typography gap on default Windows installs: synthetic bolding looks uneven next to real-weight text. Possible future fix: bundle a subsetted serif, or fetch proper weights on demand. |
 
 ## Deferred storage APIs
 
