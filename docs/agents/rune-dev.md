@@ -145,13 +145,21 @@ change either; and the NOACTIVATE two-window design defeats `SetForegroundWindow
 detection (see Trap 4). `PrintWindow(PW_RENDERFULLCONTENT)` window capture still works and
 remains usable for static visual checks.
 
-**Embedded-browser wasm inspection is unreliable.** `web-build.sh` dev/release output loads
-fine from a static server (ports 8787/8788/8789 tried, with COOP/COEP headers; all resources
-200, no JS errors), but inside the OpenCode embedded browser the app sits at the index.html
-"Loading" stage for >10 minutes (once observed: wasm downloaded, fonts loaded 7 minutes later
-— the pipeline is alive, just extremely slow; suspected background throttling of the embedded
-browser). TODO: open the `target/web-inspect` static dir in a real Chrome; if wasm also
-hangs there, it is a genuine wasm runtime bug in this environment.
+**wasm in a real Chrome (verified 2026-12-24 PM).** Re-tested the release wasm (22MB, static
+dir `target/web-inspect` + `python -m http.server`) in a real Chrome with an isolated
+user-data-dir profile. Findings:
+
+1. **The wasm build is not broken.** The app fully boots and renders in real Chrome — the
+   three-pane UI, lists and editor all work.
+2. **Startup is extremely slow.** Even on a local static server, page load to first paint is
+   ~3-4 minutes (fonts are fetched only after the wasm download completes; server log
+   timestamps confirm). The earlier "stuck at Loading >10 minutes" in the OpenCode embedded
+   browser was the same slow startup amplified by background-tab throttling — not a platform bug.
+3. **The Service Worker caches static assets.** Refreshing in the same profile produces no
+   new requests in the server log (SW offline hits). Use a fresh `user-data-dir` to bypass.
+4. Remaining caveats: `target/web-inspect` is a pre-redesign build — re-run wasm acceptance
+   after rebuilding to see the new theme; click-driven in-browser inspection is still
+   unverified (the window was closed mid-test) and can be re-tested later if needed.
 
 **Reliable UI verification today =** ① headless runtime tests (animation convergence / state
 assertions, section C above); ② `PrintWindow` screenshots checked statically; ③ human HITL
