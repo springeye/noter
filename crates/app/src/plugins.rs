@@ -975,7 +975,7 @@ mod tests {
             session_id: String::from("test-session"),
             debounce: std::time::Duration::from_millis(800),
         }));
-        let mut p = Plugins::load(&root, Some(Arc::clone(&save)));
+        let p = Plugins::load(&root, Some(Arc::clone(&save)));
 
         // notes.read round-trips the real file content.
         let got = p

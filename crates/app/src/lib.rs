@@ -3719,7 +3719,7 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
                 .expect("tab width is clamped to >= 1");
             let mut col = col().gap(4.0)
                 .pl(16.0).pr(16.0).py(14.0)
-                .radius(8.0)
+                .radius(radius::SM)
                 .fill(tk.muted).border(1.0, tk.border);
             if let Some(lang) = language {
                 col = col.child(text(lang.clone()).font(type_::LABEL)
@@ -3771,12 +3771,12 @@ fn render_block(body: rune::El, tk: TokenTable, b: &Block, tab_width: u8) -> run
         }
         Block::BlockQuote { blocks } => {
             // EdgeEver `editor-code-mermaid.css` blockquote: a **filled card**
-            // (radius 8 px, padding 0.75rem 1rem ≈ 12/16 pt, muted surface)
+            // (radius 6 px = radius::SM, padding 0.75rem 1rem ≈ 12/16 pt, muted surface)
             // with **no left bar** — the earlier left-rule style is gone.
             let mut inner = col().gap(6.0);
             inner = render_blocks(inner, tk, blocks, tab_width);
             body.child(el().pl(16.0).pr(16.0).py(12.0)
-                .radius(8.0)
+                .radius(radius::SM)
                 .fill(tk.muted)
                 .child(inner))
         }
@@ -3995,8 +3995,7 @@ fn sidebar_rail(s: &State, tk: TokenTable) -> El {
     let dark_now = s.dark.get();
     let fab = el().key("rail-new-fab").w(32.0).h(32.0)
         .radius(16.0).center_y()
-        .fill(rune::hex("#12C578").expect("valid hex"))
-        .gradient(rune::hex("#36D98E").expect("valid hex"), rune::hex("#12C578").expect("valid hex"))
+        .fill(tk.accent)
         .hover_brightness(1.08).hover_motion(hover_in(), hover_out())
         .press_scale(0.97).press_motion(hover_in(), hover_out())
         .on_press(move |st: &mut State, tx: &mut Tx| {
@@ -4024,9 +4023,9 @@ fn sidebar_rail(s: &State, tk: TokenTable) -> El {
             }
         })
         .child(text("+").key("rail-new-fab-glyph").font(TextStyle::new(16.0, 700.0))
-            .color(rune::hex("#052E1F").expect("valid hex")));
+            .color(tk.on_accent));
     let expand = text("»").key("rail-expand").font(TextStyle::new(14.0, 600.0))
-        .color(tk.text_secondary).px(10.0).py(8.0).radius(radius::MD)
+        .color(tk.text_secondary).px(10.0).py(8.0).radius(radius::SM)
         .hover(row_hover(tk)).hover_motion(hover_in(), hover_out())
         .on_press(|st: &mut State| st.toggle_sidebar_collapsed());
     col().key("sidebar-rail-col").w_full().h_full()
@@ -4073,7 +4072,7 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
     let pill = |label: &'static str, key: &'static str, active: bool, press: fn(&mut State)| {
         text(label).key(key).font(type_::LABEL)
             .color(if active { tk.text } else { tk.text_secondary })
-            .px(12.0).py(5.0).radius(radius::MD)
+            .px(12.0).py(5.0).radius(radius::SM)
             .fill(if active { tk.selection } else { Color::TRANSPARENT })
             .border(1.0, if active { tk.text_secondary } else { tk.border })
             .hover_border(tk.text_secondary)
@@ -4087,7 +4086,7 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
         // via the top bar): a neutral icon button before the brand mark.
         .child(text("☰")
             .key("sidebar-toggle").font(TextStyle::new(15.0, 600.0))
-            .color(tk.text_secondary).px(8.0).py(6.0).radius(radius::MD)
+            .color(tk.text_secondary).px(8.0).py(6.0).radius(radius::SM)
             .hover(row_hover(tk)).hover_motion(hover_in(), hover_out())
             .on_press(|st: &mut State| st.toggle_sidebar_collapsed()))
         .child(row().key("brand").gap(8.0).center_y()
@@ -4100,7 +4099,7 @@ fn top_bar(s: &State, tk: TokenTable) -> El {
         // The sidebar toggle and brand stay (the tree column is kept), and
         // the Settings pill doubles as the close/back control.
         .children((!s.settings_open).then(|| row().key("mode-group").gap(0.0)
-            .radius(radius::MD).border(1.0, tk.border)
+            .radius(radius::SM).border(1.0, tk.border)
             .child(mode_button(Mode::Split, !s.todo_view && s.mode == Mode::Split))
             .child(mode_button(Mode::Edit, !s.todo_view && s.mode == Mode::Edit))
             .child(mode_button(Mode::Preview, !s.todo_view && s.mode == Mode::Preview))))
@@ -4129,7 +4128,7 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
             dot_el = dot_el.looping(LoopSpec::opacity(1.6, 0.0, 1.0, 0.35));
         }
         row().key("sync").center_y().gap(6.0)
-            .px(12.0).py(5.0).radius(radius::MD)
+            .px(12.0).py(5.0).radius(radius::SM)
             .fill(tk.muted).border(1.0, tk.border)
             .hover_border(tk.text_secondary)
             .hover_motion(hover_in(), hover_out())
@@ -4167,7 +4166,7 @@ fn sync_area(s: &State, tk: TokenTable) -> El {
 #[cfg(not(desktop))]
 fn sync_area(s: &State, tk: TokenTable) -> El {
     row().key("sync").center_y().gap(6.0)
-        .px(12.0).py(5.0).radius(radius::MD)
+        .px(12.0).py(5.0).radius(radius::SM)
         .fill(tk.muted).border(1.0, tk.border)
         .child(el().key("sync-dot").w(8.0).h(8.0).radius(4.0).fill(tk.sync_ok))
         .child(text(s.t().synced).font(type_::LABEL).color(tk.text_secondary))
@@ -4193,7 +4192,7 @@ fn remote_banners_overlay(s: &State, tk: TokenTable) -> Option<El> {
         let dismiss_path = b.path.clone();
         body = body.child(
             row().key(format!("remote-banner-{i}")).w_full().gap(8.0).center_y()
-                .padding(8.0).radius(radius::MD).fill(tk.card)
+                .padding(8.0).radius(radius::SM).fill(tk.card)
                 .child(text(msg).key(format!("remote-banner-msg-{i}"))
                     .font(type_::LABEL).color(tk.text).wrap())
                 .child(el().key(format!("remote-banner-spacer-{i}")).grow(1.0))
@@ -4228,7 +4227,7 @@ fn lock_banner_overlay(s: &State, tk: TokenTable) -> Option<El> {
         .unwrap_or_else(|| String::from(t.another_session));
     Some(
         row().key("lock-banner").w_full().gap(8.0).center_y()
-            .padding(8.0).radius(radius::MD).fill(tk.card)
+            .padding(8.0).radius(radius::SM).fill(tk.card)
             .child(
                 text(t.lock_banner(&blocked, &holder))
                 .key("lock-banner-msg")
@@ -4265,7 +4264,7 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
         let icon = (item.icon)();
         nav = nav.child(
             row().key(format!("settings-tab-{}", item.key)).w_full().gap(10.0)
-                .center_y().px(10.0).py(7.0).radius(radius::MD)
+                .center_y().px(10.0).py(7.0).radius(radius::SM)
                 .fill(if selected { tk.selection } else { Color::TRANSPARENT })
                 .hover(if selected { tk.selection } else { row_hover(tk) })
                 .hover_motion(hover_in(), hover_out())
@@ -4303,7 +4302,7 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
             .on_press(|st: &mut State| st.settings_open = false));
 
     col().key("settings-pane").w_full().h_full().padding(8.0).gap(8.0)
-        .radius(radius::MD).fill(tk.background)
+        .radius(radius::SM).fill(tk.background)
         .child(header)
         .child(row().key("settings-columns").w_full().grow(1.0).min_h(0.0).gap(settings::GROUP_GAP)
             .child(nav)
@@ -4399,11 +4398,9 @@ fn cycle_trigger(trigger: El, options: Vec<String>, cur: usize, pick: fn(&mut St
     })
 }
 
-/// A real Switch in the web appearance (rune-kit `Switch::web`, the port
-/// of EdgeEver's `switch.css` 24×16 track + 12 px thumb), tinted to the
-/// neutral charcoal palette (`tk.primary` = EdgeEver `--switch-track-on`
-/// #525252), never the brand green. The kit draws hover/press stretch and
-/// the thumb slide animation.
+/// A real Switch in the web appearance (rune-kit `Switch::web`), tinted to
+/// the neutral `primary` token, never the brand accent. The kit draws
+/// hover/press stretch and the thumb slide animation.
 fn switch_control(key: &'static str, on: bool, dark: bool, primary: Color,
     toggle: impl Fn(&mut Settings) + 'static) -> El {
     let k = rune_kit::Kit::neutral(dark);
@@ -4902,7 +4899,7 @@ fn todo_pane(s: &State, tk: TokenTable, dark: bool) -> El {
 
     // Segmented filter group: stone fill on the active segment.
     let mut filter_group = row().key("filter-group").gap(0.0)
-        .radius(radius::MD).border(1.0, tk.border);
+        .radius(radius::SM).border(1.0, tk.border);
     for (f, label) in [
         (TaskFilter::All, t.filter_all),
         (TaskFilter::Open, t.filter_open),
@@ -5010,7 +5007,7 @@ fn todo_pane(s: &State, tk: TokenTable, dark: bool) -> El {
             group = group.child(task_row);
         }
         body = body.child(el().key(format!("group-card-{path}")).w_full()
-            .radius(radius::LG).fill(tk.card).border(1.0, tk.border)
+            .radius(radius::SM).fill(tk.card).border(1.0, tk.border)
             .child(group));
     }
 
@@ -5062,16 +5059,13 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
     // macOS/Windows shell capability — see `popup_menu_supported()`).
     #[cfg(desktop)]
     let dark_now = s.dark.get();
-    // Brand accent: the single green control (EdgeEver brand rule). The
-    // gradient is the spec's New-note container `135deg #36d98e → #12c578`
-    // (rune's `gradient(top, bottom)` is vertical; rune has no diagonal
-    // gradient API, so 180deg is the closest match). rune also supports a
-    // solid fallback via `fill`, but the gradient is fully supported.
-    let green_top = rune::hex("#36D98E").expect("valid hex");
-    let green_bottom = rune::hex("#12C578").expect("valid hex");
+    // Brand accent (paper-workshop amber): the single accent control. The
+    // old EdgeEver green gradient is gone; a solid token fill keeps the
+    // primary-button semantics (rune's `gradient(top, bottom)` would need a
+    // second non-token color for the bright end).
+    let accent_fill = tk.accent;
     let new_btn = row().key("new-note-btn").w_full().h(40.0).px(12.0).gap(6.0)
-        .center_y().radius(radius::MD).fill(green_bottom)
-        .gradient(green_top, green_bottom)
+        .center_y().radius(radius::SM).fill(accent_fill)
         .hover_brightness(1.08).hover_motion(hover_in(), hover_out())
         .press_scale(0.97).press_motion(hover_in(), hover_out())
         .on_press(move |st: &mut State, tx: &mut Tx| {
@@ -5099,18 +5093,20 @@ fn sidebar(s: &State, tk: TokenTable) -> El {
             }
         })
         .child(text(t.new_note).key("new-note").font(TextStyle::new(13.0, 600.0))
-            // Dark-green label: ≥ 5.5:1 against both gradient stops, where
-            // white would only manage ~2:1 on the bright end.
-            .color(rune::hex("#052E1F").expect("valid hex")))
+            // on_accent token: derived for ≥4.5:1 against the accent fill.
+            .color(tk.on_accent))
         .child(el().key("new-note-spacer").grow(1.0))
         .child(text("▾").key("new-note-caret").font(type_::LABEL)
-            .color(rune::hex("#052E1F").expect("valid hex")));
-    // Search box: a real text input styled as the mockup's muted rounded
-    // field — click focuses it, typing filters the tree live (the Ctrl+K
-    // panel stays available through the keyboard shortcut).
+            .color(tk.on_accent));
+    // Search box: a real text input styled as the mockup's sunken rounded
+    // field — no outline stroke, just a subtle luminance sink into the
+    // surface (`muted` token; amber-noise review item #5, the
+    // representative borderless input) — click focuses it, typing filters
+    // the tree live (the Ctrl+K panel stays available through the keyboard
+    // shortcut).
     let search_box = row().key("search-box").w_full().h(32.0).px(12.0).center_y()
-        .gap(6.0).radius(radius::MD).fill(tk.muted).border(1.0, tk.border)
-        .hover_border(tk.text_secondary)
+        .gap(6.0).radius(radius::SM).fill(tk.muted)
+        .hover_border(tk.border)
         .hover_motion(hover_in(), hover_out())
         .child(text("⌕").key("search-glyph").font(type_::BODY)
             .color(tk.text_secondary))
@@ -5423,18 +5419,14 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
     let paths = s.list_paths();
     // Search pill (spec §4): 36px tall, full-pill radius (a literal — rune's
     // `radius` tokens top out at LG 12), background = the spec's
-    // `color-mix(sidebar 62%, memo-list)` precomputed for both themes
-    // (#EFF1F3 light / #191A1C dark; focused mix 78% is #ECEEF0 / #181A1B),
-    // transparent border until hovered/focused → divider.
+    // `color-mix(sidebar 62%, memo-list)`, converged to the paper tokens:
+    // `card` token for the resting pill,
+    // `background` for the focused tint, transparent border until
+    // hovered/focused → divider.
     //
     // rune has no per-element focus callback on a plain text_input; the
-    // focused tint trades the exact 78% mix for a darker border (the same
-    // cue EdgeEver's border change gives).
-    let search_fill = if s.dark.get() {
-        rune::hex("#191A1C").expect("valid hex")
-    } else {
-        rune::hex("#EFF1F3").expect("valid hex")
-    };
+    // focused tint trades the exact 78% mix for a darker border.
+    let search_fill = tk.card;
     let search_box = row().key("list-search").h(36.0).px(12.0).gap(8.0).center_y()
         .grow(1.0).min_w(0.0)
         // Pill radius: literal (rune tokens have no full-pill value).
@@ -5487,9 +5479,12 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         let arrow = if active && s.list_sort_desc { " ↓" } else if active { " ↑" } else { "" };
         second = second.child(
             text(format!("{label}{arrow}")).key(key).font(type_::LABEL)
+                // Active sort: bold primary-tone text, no pill fill (amber
+                // noise reduction — the accent wash stays reserved for the
+                // selected note card).
+                .font(TextStyle::new(12.0, if active { 650.0 } else { 500.0 }))
                 .color(if active { tk.text } else { tk.text_secondary })
                 .px(8.0).py(3.0).radius(radius::SM)
-                .fill(if active { tk.selection } else { Color::TRANSPARENT })
                 .hover(row_hover(tk))
                 .hover_motion(hover_in(), hover_out())
                 .on_press(move |st: &mut State| {
@@ -5512,20 +5507,20 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         // description, centred, with the solid "New note" CTA button.
         cards = cards.child(
             col().key("list-empty").w_full().px(16.0).py(36.0).gap(6.0)
-                .radius(radius::MD).fill(tk.card)
+                .radius(radius::SM).fill(tk.card)
                 .border_dash(4.0, 4.0).border(1.0, tk.border)
                 .items_center()
                 .child(text(t.list_empty_title).key("list-empty-title")
                     .font(TextStyle::new(14.0, 600.0)).color(tk.text))
                 .child(text(t.list_empty_desc).key("list-empty-desc")
                     .font(type_::BODY).color(tk.text_secondary).max_w(260.0))
-                // The spec's solid "New note" CTA: the same brand-green
-                // single-use accent as the sidebar's primary button.
+                // The spec's solid "New note" CTA: the same single-use
+                // accent token as the sidebar's primary button.
                 .child(text(t.new_note).key("list-empty-cta")
                     .font(TextStyle::new(13.0, 600.0))
-                    .color(rune::hex("#052E1F").expect("valid hex"))
-                    .px(16.0).py(8.0).mt(8.0).radius(radius::MD)
-                    .fill(rune::hex("#12C578").expect("valid hex"))
+                    .color(tk.on_accent)
+                    .px(16.0).py(8.0).mt(8.0).radius(radius::SM)
+                    .fill(tk.accent)
                     .hover_brightness(1.08).hover_motion(hover_in(), hover_out())
                     .press_scale(0.97).press_motion(hover_in(), hover_out())
                     .on_press(|st: &mut State| st.create_note_in(st.current_dir()))),
@@ -5544,24 +5539,42 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
         let selected = s.selected.as_deref() == Some(p.as_str());
         let open_path = p.clone();
         let ctx_path = p.clone();
+        let has_summary = !summary.is_empty();
         let card_base = |title_style: TextStyle, two_line: bool| {
             let mut c = if compact {
                 // Compact row (spec §4): 52px min, px-4 py-3 equivalents.
                 col().key(format!("card-{i}-{p}")).w_full().min_h(52.0)
                     .px(16.0).py(6.0)
+            } else if !has_summary {
+                // Preview density adapts to content (paper-workshop review):
+                // a note with no excerpt renders as a compact title+date
+                // row instead of reserving the full 132px preview block —
+                // the selection wash shrinks with it.
+                col().key(format!("card-{i}-{p}")).w_full().min_h(52.0)
+                    .px(16.0).py(8.0)
             } else {
                 // Preview card (spec §4): 132px min, px-4 py-3.5 equivalents.
                 col().key(format!("card-{i}-{p}")).w_full().min_h(132.0)
                     .px(16.0).py(14.0).gap(6.0)
             };
-            c = c.radius(radius::MD)
+            c = c.radius(radius::SM)
                 .hover(row_hover(tk))
                 .hover_motion(hover_in(), hover_out())
                 .fill(if selected { tk.selection } else { Color::TRANSPARENT })
                 .on_press(move |st: &mut State| {
                     st.select_note(&open_path);
                     st.outline_sel = None;
-                })
+                });
+            // Paper selection cue: a 3px amber bar on the left edge of the
+            // selected card. rune's `border_sides([top, right, bottom, left],
+            // colour)` takes one colour for the ring and a width per side
+            // (.verify/rune/crates/rune-el/src/el/visuals/paint.rs), so the
+            // left border draws the bar while the soft selection wash stays
+            // as the fill.
+            if selected {
+                c = c.border_sides([0.0, 0.0, 0.0, 3.0], tk.accent);
+            }
+            c = c
                 .child(
                     row().key(format!("card-head-{i}-{p}")).w_full().gap(6.0).center_y()
                         .child(text(title).key(format!("card-title-{i}-{p}"))
@@ -5580,7 +5593,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                         .font(type_::SECTION).color(tk.text_secondary)
                         .min_w(0.0).truncate());
                 }
-            } else if !summary.is_empty() {
+            } else if has_summary {
                 c = c.child(text(summary).key(format!("card-summary-{i}-{p}"))
                     .font(type_::BODY).color(tk.text_secondary)
                     .min_h(40.0).min_w(0.0).wrap().max_lines(2));
@@ -5872,7 +5885,10 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
     let t = s.t();
     let target = s.ctx.clone()?;
     let mut menu = col().key("ctx-menu").w(190.0).padding(6.0).gap(2.0)
-        .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+        .radius(radius::SM).fill(tk.card)
+        // Paper softening: no full outline — the dark scrim keeps the card
+        // legible; a bottom hairline anchors the menu.
+        .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
         .transition(Transition::scale(0.98))
         .transition_motion(enter_in(), exit_out())
         .modal(false, |st: &mut State| st.ctx = None);
@@ -6022,7 +6038,9 @@ fn new_menu_overlay(s: &State, tk: TokenTable) -> Option<El> {
     s.new_menu_open.then_some(())?;
     let t = s.t();
     let menu = col().key("new-menu").w(190.0).padding(6.0).gap(2.0)
-        .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+        .radius(radius::SM).fill(tk.card)
+        // Paper softening: bottom hairline instead of a full outline.
+        .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
         .transition(Transition::scale(0.98))
         .transition_motion(enter_in(), exit_out())
         .modal(false, |st: &mut State| st.new_menu_open = false)
@@ -6060,7 +6078,8 @@ fn rename_overlay(s: &State, tk: TokenTable) -> Option<El> {
             .center()
             .child(
                 el().key("rename-card").w_full().max_w(420.0).padding(16.0).gap(8.0)
-                    .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+                    .radius(radius::SM).fill(tk.card)
+                    // Paper softening: no full outline on dialog cards.
                     .transition(Transition::scale(0.98))
                     .transition_motion(enter_in(), exit_out())
                     .modal(false, |st: &mut State| st.rename = None)
@@ -6102,7 +6121,8 @@ fn mkdir_overlay(s: &State, tk: TokenTable) -> Option<El> {
                 el().key("mkdir-card").w_full().max_w(420.0).padding(16.0).gap(8.0)
                     .transition(Transition::scale(0.98))
                     .transition_motion(enter_in(), exit_out())
-                    .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+                    .radius(radius::SM).fill(tk.card)
+                    // Paper softening: no full outline on dialog cards.
                     .modal(false, |st: &mut State| st.mkdir = None)
                     .child(text(t.new_dir_title).key("mkdir-title")
                         .font(type_::SECTION).color(tk.text_secondary))
@@ -6557,7 +6577,7 @@ fn plugins_overlay(s: &State, tk: TokenTable) -> Option<El> {
     if s.plugins_menu_open {
         let p = crate::plugins::lock_plugins(&s.plugins);
         let mut card = col().key("plugins-menu").w_full().padding(8.0).gap(6.0)
-            .radius(radius::MD).fill(tk.card)
+            .radius(radius::SM).fill(tk.card)
             .child(text(t.plugins_sec).key("plugins-menu-title")
                 .font(type_::SECTION).color(tk.text_secondary));
         let cmds = p.enabled_commands();
@@ -6585,7 +6605,7 @@ fn plugins_overlay(s: &State, tk: TokenTable) -> Option<El> {
     }
     if let Some(msg) = toast {
         body = body.child(text(msg).key("toast").font(type_::LABEL).color(tk.text)
-            .px(10.0).py(6.0).radius(radius::MD).fill(tk.card)
+            .px(10.0).py(6.0).radius(radius::SM).fill(tk.card)
             .border(1.0, tk.border));
     }
     Some(body)
@@ -6626,7 +6646,8 @@ fn search_overlay(s: &State, tk: TokenTable) -> El {
     }
     let card = col().key("search-card").role("dialog").label(t.search_title)
         .w(520.0).max_w_full().h(420.0).padding(12.0).gap(8.0)
-        .radius(radius::MD).fill(tk.card).border(1.0, tk.border)
+        .radius(radius::SM).fill(tk.card)
+        // Paper softening: the shadow layers the dialog; no full outline.
         .shadow(4.0, 24.0, Color::BLACK.alpha(0.35))
         .transition(Transition::scale(0.98))
         .transition_motion(enter_in(), exit_out())

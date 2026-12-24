@@ -65,7 +65,7 @@ fn palette(tk: &TokenTable) -> Palette {
         code_text: tk.text,
         code_bg: tk.control_track.mix(tk.text, 0.10),
         link: tk.text_secondary,
-        done: tk.sync_ok,
+        done: tk.text_secondary,
         quote_bar: tk.text_secondary.alpha(0.55),
     }
 }
@@ -506,7 +506,9 @@ See [docs](https://example.com) here.
     }
 
     /// Task lines: away from the caret the `- ` dash is concealed and the
-    /// `[ ]`/`[x]` checkbox gets the neutral/open tone and the done green; a done line's content
+    /// `[ ]`/`[x]` checkbox keeps the neutral ink tone (the done green was
+    /// removed with the paper-workshop amber-noise pass; done state reads
+    /// from the muted content); a done line's content
     /// is muted. The caret's line keeps the raw markers.
     #[test]
     fn task_prefix_conceals_the_dash_and_tints_the_checkbox() {
