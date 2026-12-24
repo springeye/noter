@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Layout matched to the EdgeEver reference geometry: sidebar and list columns widened to 305 px (~1:1:3+ against the editor), tightened sidebar header spacing, 17 px/700 list titles with count subtitles, pill-shaped search fields, edge-to-edge cards with full-row selection bars
 - Unified row hover: rows share an accent-tinted hover (7%, the same hue family as the 14% selection tint) across tree rows, list cards, outline and todo rows
 - Motion polish: hover transitions on interactive chrome and a pulsing opacity loop on the syncing status dot (held at full opacity under Reduce Motion)
+- "Paper workspace" visual direction: the built-in light/dark themes move off the EdgeEver-derived cold-charcoal palette to a warm paper canvas (#FAF8F3 light) with ink-colored text and a single warm amber accent reserved for the New-note primary button; selection uses a soft light-amber fill with a 3 px left color bar, overlays are borderless with hairline separation, corner radii are tightened to 4-6 px, sort/segmented controls are toned down to neutral ink, the filter input becomes a sunken borderless field, cards use an airy density with content-driven heights (single-line when no excerpt), completed checklist markers switch from green to a neutral secondary color, all hardcoded colors in `lib.rs` are eliminated (everything goes through tokens), and the full WCAG contrast gate passes
+- Serif titles: window and pane headings use a serif CSS stack (Source Han Serif SC → Noto Serif CJK SC → SimSun → Georgia → serif), loading DirectWrite-installed fonts on demand with a sans fallback on wasm and zero bundled fonts
 
 ### Fixed
 
