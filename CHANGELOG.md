@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Themed popup menus: `PopupMenuStyle` is wired to the app's theme tokens
 - Live sidebar and list-pane search: the search fields are real text inputs with case-insensitive live filtering (tree rows by label, notes by title); the fake open-search buttons are gone and Ctrl+K keeps its overlay semantics
 - Notebook creation entry points: the All Notes root row gained a right-click "New notebook" menu item, and ghost directories gained the sub-notebook menu item
+- Per-item permanent delete: the trash context menu gains a destructive "Delete permanently" action (two-step anchored confirmation, native popup and wasm fallback alike); `DiskBackend.purge_path` removes a trashed entry with all of its `.N` versions and prunes emptied directories, `IndexedDbBackend` deletes its single latest record; empty-trash is unchanged
 
 ### Changed
 
