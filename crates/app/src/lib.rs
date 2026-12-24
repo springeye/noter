@@ -773,6 +773,9 @@ struct State {
     dir_del_arm: bool,
     /// Right-press "delete note" (card context menu) two-step confirm armed?
     card_del_arm: bool,
+    /// Trash context menu "delete permanently" two-step confirm armed for
+    /// this path? (Anchored re-open pattern, same as the other arms.)
+    trash_del_arm: Option<String>,
     /// Tree row id currently hovered by an in-app directory drag (drives
     /// the drop-target ring; cleared on leave/drop).
     drag_over: Option<String>,
@@ -1909,6 +1912,7 @@ fn init_desktop() -> Option<State> {
         mkdir: None,
         dir_del_arm: false,
         card_del_arm: false,
+        trash_del_arm: None,
         drag_over: None,
         drag_over_at: None,
         dark: std::cell::Cell::new(false),
@@ -2002,6 +2006,7 @@ impl State {
             mkdir: None,
             dir_del_arm: false,
             card_del_arm: false,
+            trash_del_arm: None,
             drag_over: None,
             drag_over_at: None,
             dark: std::cell::Cell::new(false),
@@ -2635,10 +2640,31 @@ impl State {
             .on_event(noter_plugin_api::EventSubscription::NoteChanged);
     }
 
+    /// Permanently delete one soft-deleted note from the trash
+    /// (per-path hard delete). Refreshes the trash listing.
+    /// Disk backend removes every `.N` version; idb removes its record.
+    #[cfg_attr(not(desktop), allow(unused_variables))]
+    fn purge_note(&mut self, path: String) {
+        #[cfg(desktop)]
+        {
+            let Some(save) = &self.save else { return };
+            let ok = match save.lock() {
+                Ok(core) => core.rt.block_on(core.backend.purge_path(&path)).is_ok(),
+                Err(_) => false,
+            };
+            if !ok {
+                eprintln!("noter: purge {path} failed");
+            }
+            if self.trash_open {
+                self.trash_load();
+            }
+        }
+    }
+
     /// Empty the whole trash (`DiskBackend::purge`). Two-step confirm: the
     /// first press only arms the button ("Confirm?"), the second executes.
-    /// Per-item hard delete is not offered: the backend only exposes a
-    /// whole-trash purge (deferred until it gains a per-path variant).
+    /// Per-item hard delete lives in the trash context menu (`purge_note`),
+    /// which uses the backend's per-path variant.
     #[cfg(desktop)]
     fn empty_trash(&mut self) {
         if !self.trash_confirm_empty {
@@ -3030,6 +3056,7 @@ impl State {
         }
         self.dir_del_arm = false;
         self.card_del_arm = false;
+        self.trash_del_arm = None;
         let (target, _) = tree_ctx_target(self, id);
         #[cfg(desktop)]
         {
@@ -5785,8 +5812,11 @@ fn ctx_popup_menu(s: &State, target: &Ctx) -> PopupMenu {
                 .item(PopupItem::new("ctx-delete", card_delete_label(s))
                     .destructive(true));
         }
-        Ctx::TrashItem(_) => {
+        Ctx::TrashItem(p) => {
             menu = menu.item(PopupItem::new("ctx-restore", t.restore));
+            menu = menu
+                .item(PopupItem::new("ctx-purge", trash_purge_label(s, p))
+                    .destructive(true));
         }
     }
     crate::theme_styled(menu, s.dark.get())
@@ -5813,6 +5843,17 @@ fn card_delete_label(s: &State) -> String {
         String::from(s.t().confirm_q)
     } else {
         String::from(s.t().ctx_delete)
+    }
+}
+
+/// The trash-item "delete permanently" entry's title: armed two-step confirm
+/// repeats the question (same anchored re-open pattern as the card delete).
+#[cfg(desktop)]
+fn trash_purge_label(s: &State, path: &str) -> String {
+    if s.trash_del_arm.as_deref() == Some(path) {
+        String::from(s.t().confirm_q)
+    } else {
+        String::from(s.t().delete_permanently)
     }
 }
 
@@ -5889,6 +5930,20 @@ fn run_ctx_pick(st: &mut State, target: Ctx, picked: Option<&str>, tx: &mut Tx, 
             }
         }
         (Ctx::TrashItem(p), "ctx-restore") => st.ctx_restore_note(p.clone()),
+        (Ctx::TrashItem(p), "ctx-purge") => {
+            if st.trash_del_arm.as_deref() == Some(p.as_str()) {
+                st.trash_del_arm = None;
+                st.purge_note(p.clone());
+            } else {
+                // First pick: re-open the menu armed (same anchor).
+                st.trash_del_arm = Some(p.clone());
+                let p = p.clone();
+                let menu = ctx_popup_menu(st, &Ctx::TrashItem(p.clone()));
+                tx.popup_menu(menu, at, move |st: &mut State, picked, tx: &mut Tx| {
+                    run_ctx_pick(st, Ctx::TrashItem(p), picked, tx, at);
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -6046,7 +6101,29 @@ fn ctx_overlay(s: &State, tk: TokenTable) -> Option<El> {
                 .child(ctx_item(String::from(t.restore), "ctx-restore", tk, {
                     let p = p.clone();
                     move |st: &mut State, _| st.ctx_restore_note(p.clone())
-                }));
+                }))
+                .child(ctx_item(
+                    if s.trash_del_arm.as_deref() == Some(p.as_str()) {
+                        String::from(t.confirm_q)
+                    } else {
+                        String::from(t.delete_permanently)
+                    },
+                    "ctx-purge",
+                    tk,
+                    {
+                        let p = p.clone();
+                        move |st: &mut State, _| {
+                            if st.trash_del_arm.as_deref() == Some(p.as_str()) {
+                                st.trash_del_arm = None;
+                                st.purge_note(p.clone());
+                            } else {
+                                // First press: re-open the menu armed.
+                                st.trash_del_arm = Some(p.clone());
+                                st.ctx = Some(Ctx::TrashItem(p.clone()));
+                            }
+                        }
+                    },
+                ));
         }
     }
     Some(

@@ -186,6 +186,8 @@ pub struct Tr {
     pub confirm_q: &'static str,
     pub empty_trash_btn: &'static str,
     pub restore: &'static str,
+    /// Trash context menu: hard-delete one entry (desktop, two-step confirm).
+    pub delete_permanently: &'static str,
     // -- AI panel -------------------------------------------------------------------------------
     pub ai_configure: &'static str,
     pub ai_empty_hint: &'static str,
@@ -503,6 +505,7 @@ pub const EN: Tr = Tr {
     confirm_q: "Confirm?",
     empty_trash_btn: "Empty",
     restore: "Restore",
+    delete_permanently: "Delete permanently",
     ai_configure: "Configure AI in Settings",
     ai_empty_hint: "Chat with noter, or use the quick actions below; they run on the current note or selection.",
     you: "You",
@@ -724,6 +727,7 @@ pub const ZH: Tr = Tr {
     confirm_q: "确认？",
     empty_trash_btn: "清空",
     restore: "恢复",
+    delete_permanently: "永久删除",
     ai_configure: "请先在设置中配置 AI",
     ai_empty_hint: "与 noter 对话，或使用下方快捷操作；它们作用于当前笔记或选区。",
     you: "你",

@@ -11,7 +11,8 @@
 //!   `read`/`stat`/`delete` on the original path behave as if the file is gone
 //!   (NotFound) — the trash is only reachable through the dedicated
 //!   [`DiskBackend`] methods: [`DiskBackend::list_trash`],
-//!   [`DiskBackend::restore`] and [`DiskBackend::purge`].
+//!   [`DiskBackend::restore`], [`DiskBackend::purge`] and
+//!   [`DiskBackend::purge_path`].
 //!
 //! Any path that escapes the root (`..` segments resolving outside, or
 //! absolute paths) is rejected with [`StorageError::NotFound`] carrying the
@@ -133,6 +134,52 @@ impl DiskBackend {
             collect_files(&trash, &trash, &mut files)?;
             let n = files.len();
             std::fs::remove_dir_all(&trash).map_err(|e| StorageError::Io(e.to_string()))?;
+            Ok(n)
+        })
+        .await
+        .map_err(|e| StorageError::Io(e.to_string()))?
+    }
+
+    /// Permanently delete one soft-deleted path: removes the base trash file
+    /// **and** every `.N` collision variant for it. Fails with `NotFound` if
+    /// nothing soft-deleted matches. Returns the number of files removed.
+    pub async fn purge_path(&self, path: &str) -> StorageResult<usize> {
+        let clean = Self::normalize(path)?;
+        let trash_path = self.resolve_trash(&clean)?;
+        tokio::task::spawn_blocking(move || {
+            // Collect base + all `.N` variants sharing the file stem.
+            let mut victims = Vec::new();
+            if trash_path.is_file() {
+                victims.push(trash_path.clone());
+            }
+            let stem = trash_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Some(parent) = trash_path.parent() {
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    for e in entries.filter_map(|e| e.ok()) {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if let Some(rest) = name.strip_prefix(&stem).and_then(|r| r.strip_prefix('.')) {
+                            if rest.parse::<u32>().is_ok() {
+                                victims.push(e.path());
+                            }
+                        }
+                    }
+                }
+            }
+            if victims.is_empty() {
+                return Err(StorageError::NotFound(clean));
+            }
+            let n = victims.len();
+            for v in victims {
+                std::fs::remove_file(&v).map_err(|e| StorageError::Io(e.to_string()))?;
+            }
+            // Prune directories that only held this entry (never above the
+            // trash root's own structure top — mirrors restore's cleanup).
+            if let Some(parent) = trash_path.parent() {
+                remove_empty_dirs(parent);
+            }
             Ok(n)
         })
         .await
@@ -444,6 +491,52 @@ mod tests {
         assert_eq!(n, 2);
         assert!(b.list_trash().await.unwrap().is_empty());
         assert!(!_t.path().join(".trash").exists());
+    }
+
+    #[tokio::test]
+    async fn purge_path_removes_entry_and_all_versions() {
+        let (_t, b) = backend();
+        b.write("x.md", b"one").await.unwrap();
+        b.delete("x.md").await.unwrap();
+        b.write("x.md", b"two").await.unwrap();
+        b.delete("x.md").await.unwrap();
+        // Two collision variants exist for the same path.
+        assert!(_t.path().join(".trash/x.md").is_file());
+        assert!(_t.path().join(".trash/x.md.1").is_file());
+        b.write("keep.md", b"").await.unwrap();
+        b.delete("keep.md").await.unwrap();
+
+        let n = b.purge_path("x.md").await.unwrap();
+        assert_eq!(n, 2, "base + .1 variant removed");
+        assert!(!_t.path().join(".trash/x.md").exists());
+        assert!(!_t.path().join(".trash/x.md.1").exists());
+        // Sibling entry untouched.
+        assert_eq!(b.list_trash().await.unwrap(), vec!["keep.md"]);
+
+        // Second purge of the same path is NotFound.
+        assert!(matches!(
+            b.purge_path("x.md").await,
+            Err(StorageError::NotFound(p)) if p == "x.md"
+        ));
+    }
+
+    #[tokio::test]
+    async fn purge_path_missing_errors() {
+        let (_t, b) = backend();
+        assert!(matches!(
+            b.purge_path("nope.md").await,
+            Err(StorageError::NotFound(p)) if p == "nope.md"
+        ));
+    }
+
+    #[tokio::test]
+    async fn purge_path_nested_prunes_empty_dirs() {
+        let (_t, b) = backend();
+        b.write("a/b/n.md", b"").await.unwrap();
+        b.delete("a/b/n.md").await.unwrap();
+        b.purge_path("a/b/n.md").await.unwrap();
+        assert!(b.list_trash().await.unwrap().is_empty());
+        assert!(!_t.path().join(".trash/a").exists(), "empty dirs pruned");
     }
 
     #[tokio::test]

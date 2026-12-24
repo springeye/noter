@@ -20,8 +20,7 @@ Known TODOs and upstream gaps, organized by category. Each entry includes its so
 
 | Item | Source | Impact |
 |------|--------|--------|
-| DiskBackend lacks per-path permanent delete from trash (only purge-all); single-item hard delete deferred | Trash UI | Users cannot selectively hard-delete a single trashed note on disk backend; data-retention hygiene gap. Medium priority. |
-| IndexedDB trash keeps only latest deletion version (disk keeps `.N` versions) — behavioral difference documented | idb backend | Known backend asymmetry, already documented. Acceptable for now; revisit if multi-version restore in trash is ever productized. |
+| IndexedDB trash keeps only latest deletion version (disk keeps `.N` versions) — behavioral difference documented | idb backend | Known backend asymmetry, already documented. Acceptable for now; revisit if multi-version restore in trash is ever productized. Note: per-path permanent delete (`purge_path`) is implemented on both backends (2026-12-24); on idb it removes the single (latest) trash record. |
 
 ## Deferred product items (see docs/design.md M2)
 

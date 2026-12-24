@@ -12,7 +12,8 @@
 //! path). Unlike [`DiskBackend`]'s `.N`-suffixed copies, only the latest
 //! deleted version of a path is kept; restore overwrites any live file at the
 //! same path. Trash is only reachable through [`IndexedDbBackend::list_trash`],
-//! [`IndexedDbBackend::restore`] and [`IndexedDbBackend::purge`].
+//! [`IndexedDbBackend::restore`], [`IndexedDbBackend::purge`] and
+//! [`IndexedDbBackend::purge_path`].
 //!
 //! Path validation is shared with the desktop backends ([`crate::path`]):
 //! absolute paths, `..` escapes and empty paths are rejected with
@@ -273,6 +274,20 @@ impl IndexedDbBackend {
         trash.clear().map_err(js_err)?;
         wait_tx(&tx).await?;
         Ok(keys.len())
+    }
+
+    /// Permanently delete one soft-deleted path. The trash store keeps only
+    /// the newest deleted version per path, so this is a single record
+    /// delete. Fails with `NotFound` if nothing soft-deleted matches.
+    pub async fn purge_path(&self, path_str: &str) -> StorageResult<()> {
+        let key = path::normalize(path_str)?;
+        self.get_record(TRASH_STORE, &key)
+            .await?
+            .ok_or_else(|| StorageError::NotFound(key.clone()))?;
+        let tx = self.tx(&[TRASH_STORE], IdbTransactionMode::Readwrite)?;
+        let trash = tx.object_store(TRASH_STORE).map_err(js_err)?;
+        trash.delete(&JsValue::from_str(&key)).map_err(js_err)?;
+        wait_tx(&tx).await
     }
 }
 
