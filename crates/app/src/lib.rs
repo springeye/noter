@@ -27,7 +27,33 @@ mod wysiwyg;
 
 use noter_markdown::{Block, Document, Inline, ListItem, extract_tasks, toggle_task_at_line};
 
-use rune::tok::{radius, type_, TextStyle};
+use rune::tok::{radius, type_, Family, TextStyle};
+
+// ---------------------------------------------------------------------------
+// Paper-workshop heading typography (Batch 4)
+//
+// Serif contrast for title-layer text: the note-list card titles, the editor
+// pane header, and the large empty-state headings render in a serif family
+// while body/UI text stays on the default sans slot.
+//
+// `Family::Named` accepts a comma-separated CSS family list tried in order
+// before the sans-slot fallback (rune-core/src/tok.rs). DirectWrite exposes
+// installed families by their en-US name first
+// (rune-text-fonts/src/fonts/system_fonts/direct_write.rs
+// `localized_family_name`), so the Windows serif fallback uses "SimSun"
+// (NSimSun's public name) rather than the localized name. Source Han Serif /
+// Noto Serif CJK are tried first when installed; "Georgia" covers Latin-only
+// titles on systems without a CJK serif.
+// ---------------------------------------------------------------------------
+
+/// CSS family list for heading-layer text (see the module comment above).
+pub(crate) const FAMILY_HEADING: &str =
+    "Source Han Serif SC, Noto Serif CJK SC, SimSun, Georgia, serif";
+
+/// Base sans `TextStyle` re-faced with the heading serif family.
+pub(crate) const fn heading(style: TextStyle) -> TextStyle {
+    style.family(Family::Named(FAMILY_HEADING))
+}
 // Native pop-up menus are a macOS/Windows shell capability; wasm keeps the
 // centered modal fallback, so the menu types are desktop-only imports.
 #[cfg(desktop)]
@@ -4294,7 +4320,7 @@ fn settings_pane(s: &State, tk: TokenTable, dark: bool) -> El {
     let header = row().key("settings-head").w_full().gap(10.0).center_y()
         .child(el::icon(icons::user::get(), 16.0).color(tk.text))
         .child(text(t.settings_title).key("settings-title")
-            .font(settings::PAGE_TITLE).color(tk.text))
+            .font(heading(settings::PAGE_TITLE)).color(tk.text))
         .child(el().key("settings-head-spacer").grow(1.0))
         .child(text(t.close).key("settings-close").font(type_::LABEL)
             .color(tk.text_secondary).px(10.0).py(4.0).radius(radius::SM)
@@ -5511,7 +5537,7 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
                 .border_dash(4.0, 4.0).border(1.0, tk.border)
                 .items_center()
                 .child(text(t.list_empty_title).key("list-empty-title")
-                    .font(TextStyle::new(14.0, 600.0)).color(tk.text))
+                    .font(heading(TextStyle::new(14.0, 600.0))).color(tk.text))
                 .child(text(t.list_empty_desc).key("list-empty-desc")
                     .font(type_::BODY).color(tk.text_secondary).max_w(260.0))
                 // The spec's solid "New note" CTA: the same single-use
@@ -5601,9 +5627,9 @@ fn notes_list_pane(s: &State, tk: TokenTable) -> El {
             c
         };
         let mut card = if compact {
-            card_base(TextStyle::new(13.5, 600.0), true)
+            card_base(heading(TextStyle::new(13.5, 600.0)), true)
         } else {
-            card_base(TextStyle::new(14.0, 600.0), false)
+            card_base(heading(TextStyle::new(14.0, 600.0)), false)
         };
         if in_trash_scope {
             // Trash cards carry an inline Restore affordance next to the
@@ -6186,7 +6212,7 @@ fn editor_pane(s: &State, tk: TokenTable) -> El {
                 .fill(tk.card)
                 .border_sides([0.0, 0.0, 1.0, 0.0], tk.border)
                 .child(text(s.editor_title()).key("editor-title")
-                    .font(TextStyle::new(22.0, 700.0)).color(tk.text)
+                    .font(heading(TextStyle::new(22.0, 700.0))).color(tk.text)
                     .truncate().min_w(0.0))
                 .child(
                     row().key("editor-meta").w_full().gap(8.0).center_y()
